@@ -267,7 +267,7 @@ function Complete-LauncherUiAppDataExport {
         Show-LauncherAppDataNotice $message 'App-data export complete'
     }catch{
         $cancelled=[IO.File]::Exists($task.StopPath)
-        $message=if($cancelled){'App-data export cancelled. Partial output stays in its .incomplete folder.'}else{'App-data export did not finish: '+$_.Exception.Message}
+        $message=if($cancelled){'App-data export cancelled. Partial output is kept and marked incomplete in export.json.'}else{'App-data export did not finish: '+$_.Exception.Message}
         Add-LauncherUiLog ($message+"`r`n")
         if(-not $cancelled){Show-LauncherAppDataNotice $message 'App-data export' -Failure}
     }finally{
@@ -284,6 +284,7 @@ function Start-LauncherUiAppDataImport {
     $dialog=[Windows.Forms.FolderBrowserDialog]::new();$dialog.Description='Select the completed app-data-export folder';$dialog.SelectedPath=$Ui.Directory
     try{if($dialog.ShowDialog($Ui.Form) -ne [Windows.Forms.DialogResult]::OK){return};$selected=$dialog.SelectedPath}finally{$dialog.Dispose()}
     $plan=Get-LauncherAppImportPlan $settings $selected
+    if($plan.Recovered){Add-LauncherUiLog "Recovered the old export: all archives verified. Its existing folder name was kept.`r`n"}
     $message="Import $($plan.Plans.Count) emulators as IDs 1-$($plan.Plans.Count) from LDPlayer 0?`r`n`r`nSaved backups, excluded IDs and queues will be reset. LDPlayer 0 and the selected export are kept. All emulators stay closed."
     if([Windows.Forms.MessageBox]::Show($Ui.Form,$message,'Import app data',[Windows.Forms.MessageBoxButtons]::YesNo,[Windows.Forms.MessageBoxIcon]::Warning) -ne [Windows.Forms.DialogResult]::Yes){return}
     $text=[IO.File]::ReadAllText($Ui.LauncherPath);$marker=':LAUNCHER_'+'POWERSHELL';$tokens=$null;$errors=$null;$ast=[Management.Automation.Language.Parser]::ParseInput($text.Substring($text.LastIndexOf($marker)+$marker.Length),[ref]$tokens,[ref]$errors);if($errors.Count){throw 'The import worker could not be prepared.'}
@@ -320,8 +321,9 @@ function Invoke-LauncherAppDataExport {
         $vmsRoot=[IO.Path]::GetFullPath($vms).TrimEnd('\')
         if($destinationRoot.TrimEnd('\').Equals($vmsRoot,[StringComparison]::OrdinalIgnoreCase) -or $destinationRoot.StartsWith($vmsRoot+'\',[StringComparison]::OrdinalIgnoreCase)){throw 'Choose an export folder outside the LDPlayer vms folder.'}
         $name='app-data-export-'+[datetime]::Now.ToString('yyyyMMdd-HHmmss')+'-'+[guid]::NewGuid().ToString('N').Substring(0,8)
-        $final=Join-Path $destinationRoot $name;$stage=$final+'.incomplete'
+        $final=Join-Path $destinationRoot $name;$stage=$final
         $null=[IO.Directory]::CreateDirectory($stage);Protect-DiskBackupDirectory $stage
+        [IO.File]::WriteAllText((Join-Path $stage 'export.incomplete'),'Export is incomplete. Do not import unless export.json is marked Complete.',[Text.UTF8Encoding]::new($false))
         $manifest=@{Version=3;Kind='EmulatorAppDataExport';Profile='SessionPreferencesNoKnownAssetsV1';State='Exporting';StartedUtc=[datetime]::UtcNow.ToString('o');EmulatorIds=$ids;Packages=@($Settings.GamePackages);Source='Saved backup data.vmdk files';Apps=@()}
         Write-TemplateStageManifest (Join-Path $stage 'export.json') $manifest
         $total=$ids.Count*$Settings.GamePackages.Count;$done=0
@@ -347,7 +349,7 @@ function Invoke-LauncherAppDataExport {
         $readme="App data exported from saved backup data.vmdk files.`r`n`r`nEach emulator ID/app package folder contains app-data.tar. Login data, databases, preferences, script workspaces and files of uncertain purpose are retained. Known app/code/WebView caches, decompressed Roblox model caches, game logs, native libraries and OBB game assets are excluded. Preference files and script/workspace folders inside a cache are retained. Android paths inside the archives are relative to the data partition; permissions, owners and symbolic links are preserved.`r`n`r`nOnly files stored in data.vmdk are included. Separate sdcard.vmdk contents and unrelated shared folders are not included. These archives can contain account sessions and private app data. Keep this folder private.`r`n`r`nexport.json lists the exported archives and SHA-256 hashes. No emulator was opened, no root/ADB command was used, and source disks were not changed.`r`n"
         [IO.File]::WriteAllText((Join-Path $stage 'README.txt'),$readme,[Text.UTF8Encoding]::new($false))
         $manifest.State='Complete';$manifest.CompletedUtc=[datetime]::UtcNow.ToString('o');Write-TemplateStageManifest (Join-Path $stage 'export.json') $manifest
-        [IO.Directory]::Move($stage,$final)
+        try{[IO.File]::Delete((Join-Path $stage 'export.incomplete'))}catch{Write-Host 'Export verified. The old incomplete marker could not be removed; export.json confirms completion.'}
         Write-Host "App-data export complete: $done apps from $($ids.Count) emulators."
         return @{Directory=$final;Emulators=$ids.Count;Apps=$done}
     }catch{
@@ -365,7 +367,8 @@ function Get-LauncherAppImportPlan {
     $path=Join-Path $root 'export.json';Assert-InstanceReplacementDirectory $path $root
     if(-not [IO.File]::Exists($path)){throw 'Select a completed app-data-export folder containing export.json.'}
     $manifest=ConvertFrom-Json ([IO.File]::ReadAllText($path))
-    if($manifest.State -cne 'Complete' -or $manifest.Kind -notin @('EmulatorAppDataExport','CurrentEmulatorAppDataExport') -or $manifest.Version -notin @(1,2,3)){throw 'This export is incomplete or unsupported.'}
+    $recover=$manifest.State -ceq 'Incomplete' -and [bool]$manifest.CompletedUtc -and [IO.Path]::GetFileName($root).EndsWith('.incomplete',[StringComparison]::OrdinalIgnoreCase)
+    if(($manifest.State -cne 'Complete' -and -not $recover) -or $manifest.Kind -notin @('EmulatorAppDataExport','CurrentEmulatorAppDataExport') -or $manifest.Version -notin @(1,2,3)){throw 'This export is incomplete or unsupported.'}
     $groups=@{};$seen=@{}
     foreach($app in $manifest.Apps){
         if([string]$app.EmulatorId -notmatch '^(0|[1-9][0-9]{0,8})$' -or $Settings.GamePackages -notcontains [string]$app.Package){throw 'Exported IDs/packages do not match this launcher configuration.'}
@@ -379,7 +382,13 @@ function Get-LauncherAppImportPlan {
     if(-not $groups.Count -or $groups.Count -gt 1000){throw 'The export must contain between 1 and 1000 emulators.'}
     $plans=@();$target=0
     foreach($id in @($groups.Keys|Sort-Object)){if($groups[$id].Count -ne $Settings.GamePackages.Count){throw "Export $id does not contain both configured apps."};$target++;$plans+=@{SourceId=$id;TargetId=$target;Apps=$groups[$id];Done=$false;Phase='Pending';Hashes=@{}}}
-    return @{Directory=$root;ManifestHash=(Get-FileHash -LiteralPath $path).Hash;Plans=$plans}
+    if($recover){
+        if(((@($manifest.EmulatorIds|ForEach-Object{[int]$_}|Sort-Object) -join ',') -cne (@($groups.Keys|Sort-Object) -join ',')) -or ((@($manifest.Packages|Sort-Object) -join ',') -cne (@($Settings.GamePackages|Sort-Object) -join ','))){throw 'The old export has missing or inconsistent app records. It cannot be recovered.'}
+        foreach($row in $plans){foreach($app in $row.Apps){if((Get-FileHash -LiteralPath $app.Archive).Hash -ine $app.Hash){throw 'An archive in the old export failed verification. It was left incomplete.'}}}
+        $manifest.State='Complete';$manifest|Add-Member NoteProperty RecoveredUtc ([datetime]::UtcNow.ToString('o')) -Force;$manifest|Add-Member NoteProperty Error '' -Force
+        Write-TemplateStageManifest $path $manifest
+    }
+    return @{Directory=$root;ManifestHash=(Get-FileHash -LiteralPath $path).Hash;Plans=$plans;Recovered=$recover}
 }
 function Show-LauncherAppDataNotice {
     param([string]$Message,[string]$Title,[switch]$Failure)
