@@ -26,25 +26,23 @@ exit /b %flowExit%
     if(($Ui.Process -and -not $Ui.Process.HasExited) -or (Test-LauncherRunning $Ui.Directory) -or $Ui.ForceClosePending -or $Ui.ForceCloseTask -or $Ui.ArrangeTask){throw 'Stop the tool and wait for other operations before exporting app data.'}
     $settings=Read-FlowConfig $Ui.ConfigPath
     Assert-AllBackupEmulatorsClosed $settings
-    $dialog=[Windows.Forms.FolderBrowserDialog]::new();$dialog.Description="Choose a folder for both apps' data from every included emulator. Emulators must stay closed."
-    try{if($dialog.ShowDialog($Ui.Form) -ne [Windows.Forms.DialogResult]::OK){return};$destination=$dialog.SelectedPath}finally{$dialog.Dispose()}
     $text=[IO.File]::ReadAllText($Ui.LauncherPath);$marker=':LAUNCHER_'+'POWERSHELL';$tokens=$null;$errors=$null
     $ast=[Management.Automation.Language.Parser]::ParseInput($text.Substring($text.LastIndexOf($marker)+$marker.Length),[ref]$tokens,[ref]$errors)
     if($errors.Count){throw 'The launcher could not prepare the export worker.'}
     $definitions=$ast.FindAll({param($n)$n -is [Management.Automation.Language.FunctionDefinitionAst]},$true).Extent.Text -join "`n"
     $worker=[Management.Automation.PowerShell]::Create();$stop=Join-Path ([IO.Path]::GetTempPath()) ('launcher-export-'+[guid]::NewGuid().ToString('N')+'.stop')
     try{
-        $code='param($Definitions,$Settings,$Destination,$StopPath) $ErrorActionPreference="Stop"; . ([scriptblock]::Create($Definitions)); $Config=$Settings; Initialize-OfflineDiskNative; Invoke-LauncherAppDataExport $Settings $Destination $StopPath'
-        $null=$worker.AddScript($code).AddArgument($definitions).AddArgument($settings).AddArgument($destination).AddArgument($stop)
+        $code='param($Definitions,$Settings,$StopPath) $ErrorActionPreference="Stop"; . ([scriptblock]::Create($Definitions)); $Config=$Settings; Initialize-OfflineDiskNative; Invoke-LauncherAppDataExport $Settings $StopPath'
+        $null=$worker.AddScript($code).AddArgument($definitions).AddArgument($settings).AddArgument($stop)
         $handle=$worker.BeginInvoke();$Ui.ExportTask=@{Worker=$worker;Handle=$handle;StopPath=$stop}
         Set-LauncherUiProperty $Ui.ExportData Text 'Cancel export'
         if($Ui.Tabs){$Ui.Tabs.SelectedTab=$Ui.LogTab}
-        Add-LauncherUiLog "Exporting app data from current data.vmdk files. Emulators stay closed.`r`n"
+        Add-LauncherUiLog "Exporting login data and preferences beside the launcher; known game assets are excluded. Emulators stay closed.`r`n"
         Update-LauncherUi
     }catch{$worker.Dispose();throw}
 }
 function Invoke-LauncherAppDataExport {
-    param($Settings,[string]$Destination,[string]$StopPath)
+    param($Settings,[string]$StopPath)
     $Config=$Settings;$directory=[IO.Path]::GetDirectoryName($Settings.ConfigFilePath)
     $paths=Get-LauncherRunPaths $directory
     $mutex=[Threading.Mutex]::new($false,$paths.MutexName);$held=$false
@@ -66,15 +64,15 @@ function Invoke-LauncherAppDataExport {
             if(-not [IO.File]::Exists($disk) -or ([IO.FileInfo]$disk).Length -le 0){throw "LDPlayer $id has no readable data.vmdk. No export was started."}
             $sources[[int]$id]=$disk
         }
-        $destinationRoot=[IO.Path]::GetFullPath($Destination)
-        if(-not [IO.Directory]::Exists($destinationRoot)){throw 'Choose an existing export folder.'}
+        $destinationRoot=[IO.Path]::GetFullPath($directory)
+        if(-not [IO.Directory]::Exists($destinationRoot)){throw 'The launcher folder is unavailable.'}
         Assert-InstanceReplacementDirectory $destinationRoot ([IO.Path]::GetPathRoot($destinationRoot))
         $vmsRoot=[IO.Path]::GetFullPath($vms).TrimEnd('\')
         if($destinationRoot.TrimEnd('\').Equals($vmsRoot,[StringComparison]::OrdinalIgnoreCase) -or $destinationRoot.StartsWith($vmsRoot+'\',[StringComparison]::OrdinalIgnoreCase)){throw 'Choose an export folder outside the LDPlayer vms folder.'}
         $name='app-data-export-'+[datetime]::Now.ToString('yyyyMMdd-HHmmss')+'-'+[guid]::NewGuid().ToString('N').Substring(0,8)
         $final=Join-Path $destinationRoot $name;$stage=$final+'.incomplete'
         $null=[IO.Directory]::CreateDirectory($stage);Protect-DiskBackupDirectory $stage
-        $manifest=@{Version=1;Kind='CurrentEmulatorAppDataExport';State='Exporting';StartedUtc=[datetime]::UtcNow.ToString('o');EmulatorIds=$ids;Packages=@($Settings.GamePackages);Source='Current data.vmdk files';Apps=@()}
+        $manifest=@{Version=2;Kind='CurrentEmulatorAppDataExport';Profile='SessionPreferencesNoKnownAssetsV1';State='Exporting';StartedUtc=[datetime]::UtcNow.ToString('o');EmulatorIds=$ids;Packages=@($Settings.GamePackages);Source='Current data.vmdk files';Apps=@()}
         Write-TemplateStageManifest (Join-Path $stage 'export.json') $manifest
         $total=$ids.Count*$Settings.GamePackages.Count;$done=0
         foreach($id in $ids){
@@ -97,7 +95,7 @@ function Invoke-LauncherAppDataExport {
         }
         Assert-AllBackupEmulatorsClosed $Settings
         if([IO.File]::Exists($StopPath)){throw [OperationCanceledException]::new('App-data export cancelled.')}
-        $readme="App data exported from the current closed emulators' data.vmdk files.`r`n`r`nEach emulator ID/app package folder contains app-data.tar. It preserves the app's files, empty directories, permissions, owners and symbolic links. Preferences, databases and caches are included. Android paths inside the archives are relative to the data partition.`r`n`r`nOnly files stored in data.vmdk are included. Separate sdcard.vmdk contents and unrelated shared folders are not included. These archives can contain account sessions and private app data. Keep this folder private.`r`n`r`nexport.json lists the exported archives and SHA-256 hashes. No emulator was opened, no root/ADB command was used, and source disks were not changed.`r`n"
+        $readme="App data exported from the current closed emulators' data.vmdk files.`r`n`r`nEach emulator ID/app package folder contains app-data.tar. Login data, databases, preferences, script workspaces and files of uncertain purpose are retained. Known app/code/WebView caches, decompressed Roblox model caches, game logs, native libraries and OBB game assets are excluded. Preference files and script/workspace folders inside a cache are retained. Android paths inside the archives are relative to the data partition; permissions, owners and symbolic links are preserved.`r`n`r`nOnly files stored in data.vmdk are included. Separate sdcard.vmdk contents and unrelated shared folders are not included. These archives can contain account sessions and private app data. Keep this folder private.`r`n`r`nexport.json lists the exported archives and SHA-256 hashes. No emulator was opened, no root/ADB command was used, and source disks were not changed.`r`n"
         [IO.File]::WriteAllText((Join-Path $stage 'README.txt'),$readme,[Text.UTF8Encoding]::new($false))
         $manifest.State='Complete';$manifest.CompletedUtc=[datetime]::UtcNow.ToString('o');Write-TemplateStageManifest (Join-Path $stage 'export.json') $manifest
         [IO.Directory]::Move($stage,$final)
@@ -1034,6 +1032,7 @@ public sealed partial class LauncherOfflineDisk {
     sealed class ExportExtent {public long Logical,Physical,Count;public bool Empty;}
     sealed class ExportState {
         public Stream Output;public string Stop;public long Files,Directories,Links,Bytes;
+        public string Package;
         public System.Collections.Generic.HashSet<uint> Active=new System.Collections.Generic.HashSet<uint>();
     }
     static void ExportCheck(string stop){if(!String.IsNullOrEmpty(stop)&&File.Exists(stop))throw new OperationCanceledException("App-data export cancelled. Partial files were kept in its incomplete folder.");}
@@ -1118,9 +1117,30 @@ public sealed partial class LauncherOfflineDisk {
     }
     static void ExportPadding(Stream output,long size){int count=(int)((512-size%512)%512);if(count>0)output.Write(new byte[count],0,count);}
     static void ExportLong(Stream output,string value,char type){byte[] bytes=Encoding.UTF8.GetBytes(value+"\0");ExportHeader(output,"././@LongLink","",type,bytes.Length,420,0,0,0);output.Write(bytes,0,bytes.Length);ExportPadding(output,bytes.Length);}
-    void ExportTree(uint number,string path,int depth,ExportState state){
+    static bool ExportProtected(string name){
+        string value=name.ToLowerInvariant();
+        if(value=="workspace"||value=="workspaces"||value=="scripts"||value=="autoexec"||value=="autoexecute")return true;
+        if(value=="cookies"||value.StartsWith("cookies-",StringComparison.Ordinal)||value.EndsWith(".db",StringComparison.Ordinal)||value.EndsWith(".db-wal",StringComparison.Ordinal)||value.EndsWith(".db-shm",StringComparison.Ordinal))return true;
+        return (value.EndsWith(".json",StringComparison.Ordinal)||value.EndsWith(".xml",StringComparison.Ordinal))&&(value.Contains("preference")||value.Contains("prefs")||value.Contains("settings"));
+    }
+    static bool ExportDisposable(string path,string package){
+        string relative=null;
+        foreach(string root in new[]{"data/","user/0/","user_de/0/","media/0/Android/data/","media/0/Android/media/"}){
+            string prefix=root+package+"/";if(path.StartsWith(prefix,StringComparison.Ordinal)){relative=path.Substring(prefix.Length);break;}
+        }
+        if(relative==null)return false;
+        foreach(string prefix in new[]{"cache","code_cache","lib","app_webview/Default/Cache","app_webview/Default/Code Cache","app_webview/Default/GPUCache","app_webview/GPUCache","app_webview/ShaderCache","app_webview/GrShaderCache","files/ota_rbxm_decompressed_cache","files/appData/logs"}){
+            if(relative.Equals(prefix,StringComparison.Ordinal)||relative.StartsWith(prefix+"/",StringComparison.Ordinal))return true;
+        }
+        return false;
+    }
+    void ExportTree(uint number,string path,int depth,ExportState state,bool disposable,bool protect){
         ExportCheck(state.Stop);if(depth>128||path.Length>32768)throw new IOException("App data exceeds supported directory depth.");
         byte[] inode=Inode(number);int fullMode=U16(inode,0),kind=fullMode&0xf000;
+        string leaf=path.Substring(path.LastIndexOf('/')+1);
+        protect=protect||ExportProtected(leaf);
+        disposable=!protect&&(disposable||ExportDisposable(path,state.Package));
+        if(disposable&&kind!=0x4000)return;
         if((U32(inode,32)&0x10000000)!=0)throw new IOException("Encrypted app files cannot be exported offline.");
         long uid=U16(inode,2)+(inode.Length>=122?(long)U16(inode,120)*65536:0),gid=U16(inode,24)+(inode.Length>=124?(long)U16(inode,122)*65536:0);
         long size=U32(inode,4)+(kind==0x8000?(long)U32(inode,108)*4294967296L:0),modified=U32(inode,16);
@@ -1132,7 +1152,7 @@ public sealed partial class LauncherOfflineDisk {
         else if(kind==0xa000){state.Links++;}
         else{
             state.Directories++;if(!state.Active.Add(number))throw new IOException("A repeated app directory prevented a complete export.");
-            foreach(var child in ExportChildren(number))ExportTree(child.Inode,path+"/"+child.Name,depth+1,state);
+            foreach(var child in ExportChildren(number))ExportTree(child.Inode,path+"/"+child.Name,depth+1,state,disposable,protect);
             state.Active.Remove(number);
         }
     }
@@ -1142,13 +1162,13 @@ public sealed partial class LauncherOfflineDisk {
         string privatePath="data/"+package;
         try{privateRoot=ExportResolve(privatePath,0);}catch(FileNotFoundException){privatePath="user/0/"+package;privateRoot=ExportResolve(privatePath,0);}
         if((U16(Inode(privateRoot),0)&0xf000)!=0x4000)throw new IOException("The app private-data directory is missing.");
-        var state=new ExportState{Stop=stop};var roots=new System.Collections.Generic.List<string>{privatePath};
-        foreach(string root in new[]{"user_de/0/","media/0/Android/data/","media/0/Android/obb/","media/0/Android/media/"}){
+        var state=new ExportState{Stop=stop,Package=package};var roots=new System.Collections.Generic.List<string>{privatePath};
+        foreach(string root in new[]{"user_de/0/","media/0/Android/data/","media/0/Android/media/"}){
             string path=root+package;try{uint ino=ExportResolve(path,0);if((U16(Inode(ino),0)&0xf000)==0x4000)roots.Add(path);else throw new IOException("An app-data root is not a directory.");}catch(FileNotFoundException){}
         }
         using(var output=new FileStream(archive,FileMode.CreateNew,FileAccess.Write,FileShare.Read,1048576,FileOptions.SequentialScan)){
-            state.Output=output;ExportTree(privateRoot,privatePath,0,state);
-            for(int i=1;i<roots.Count;i++)ExportTree(ExportResolve(roots[i],0),roots[i],0,state);
+            state.Output=output;ExportTree(privateRoot,privatePath,0,state,false,false);
+            for(int i=1;i<roots.Count;i++)ExportTree(ExportResolve(roots[i],0),roots[i],0,state,false,false);
             output.Write(new byte[1024],0,1024);output.Flush(true);
         }
         string hash;
