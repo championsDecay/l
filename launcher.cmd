@@ -21,11 +21,145 @@ powershell.exe -NoProfile -STA -NonInteractive %flowWindow% -Command "$content =
 set "flowExit=%ERRORLEVEL%"
 if not "%flowExit%"=="0" pause
 exit /b %flowExit%
-:LAUNCHER_POWERSHELLfunction Start-LauncherUiAppDataExport {
+:LAUNCHER_POWERSHELLfunction Initialize-LauncherOfflineImportTools {
+    param($Settings,[string]$StopPath)
+    $directory=[IO.Path]::GetDirectoryName($Settings.ConfigFilePath);$tools=Join-Path $directory 'offline-tools'
+    $expected=ConvertFrom-Json @'
+{
+  "Files": {
+    "cygblkid-1.dll": "876BFF927AC5F50BE592153599F2A24B3EAC7D857AE208294580325AADCDF6A1",
+    "cygz.dll": "1307A368724FA505FAC71AB0551B969F2E0AB38ECED3CEB962D3F88835E57A05",
+    "cygwin1.dll": "ED9D5379061E5DE79C3375CC62246C2142EA1C97D94F4D16BFBEA6FB1B7FC889",
+    "cyge2p-2.dll": "78AC95572CFC877698BB0B5387B01923BF6E5681B3C6BD8335BEC1E54A595389",
+    "cygss-2.dll": "EBFFB56BEB6059CB3970C288E157ADA1168079E6825BF438C16A451F67051720",
+    "cygzstd-1.dll": "7A77D0ACB90FB238515E570C4A8D9C16D190FB75CC334478BE0D589C1FB1E8AC",
+    "cygintl-8.dll": "898D8279DA22F88FAD04EE2ED9A82572A6BC6B425893849BCB8ECAC76148FE48",
+    "e2fsprogs-NOTICE.txt": "5DA5EF153E559C1D990D4C3EEDBEDD4442DB892D37EAE1F35FFF069DE8EC9020",
+    "cyguuid-1.dll": "9ABD4A72F3144C9AA9D7B61BF4D57794859434067D93AC998EECF911BCFE6B47",
+    "e2fsck.exe": "AADFCFBB1F69E2E4AF9980C566F718D34177ACB4529A6AE29AF4F2F01984F378",
+    "cyggcc_s-seh-1.dll": "2AA1CB02F63B828C7FDBF0C23E7CC7832047184913C7D81DB5D5102CAEF0A4EB",
+    "cygext2fs-2.dll": "B958E08A0C03BB5C48905F2360E97BAC82379EA038EFC946490BC9D91BB34778",
+    "debugfs.exe": "CB2228400B88B60E685D7CA8815B7F3D7773AEB53F2943586545B66568DD745A",
+    "cygiconv-2.dll": "EF60AC449EC718C1724BAD21C9E0C9904659ADA9644F3AC7EA8AD5D5B8D8140E",
+    "cygcom_err-2.dll": "00AE02A58608150CD8769E63516107E48536405B39034C906740BDC2594FCED5"
+  }
+}
+'@
+    $valid=$true
+    foreach($property in $expected.Files.PSObject.Properties){$path=Join-Path $tools $property.Name;Assert-InstanceReplacementDirectory $path $directory;if(-not [IO.File]::Exists($path) -or (Get-FileHash -LiteralPath $path).Hash -ine $property.Value){$valid=$false;break}}
+    if(-not $valid){
+        $packages=ConvertFrom-Json @'
+[
+  {
+    "name": "e2fsprogs",
+    "path": "x86_64/release/e2fsprogs/e2fsprogs-1.44.5-1.tar.xz",
+    "size": 783804,
+    "sha512": "32730dee0384e1dd8557982133c98e896ceda8e445e0a794413cda32349ac429997dbc7a338d34480b22bafe624a83454fb8d22fbb3b90c771eb95ed345814e1"
+  },
+  {
+    "name": "cygwin",
+    "path": "x86_64/release/cygwin/cygwin-3.6.12-1-x86_64.tar.xz",
+    "size": 1621132,
+    "sha512": "c2ceaed3f6fb6c52c30c3fc06fe0ace4b5d9c452dc0a20fd31ffbeb46fd3f98cdea82136ff2feb6d889cb56731336808925f93b85bd9315f5fd544848a2bc582"
+  },
+  {
+    "name": "libext2fs2",
+    "path": "x86_64/release/e2fsprogs/libext2fs2/libext2fs2-1.44.5-1.tar.xz",
+    "size": 126164,
+    "sha512": "55e1ccb30354f84ac88762db54efc4d4d8d7475062935214795a26a48b7a72e897d4a870ff72c82ae3a7cd6924ff903ec52773f0b004d490a759b2cb2d7907ce"
+  },
+  {
+    "name": "libcom_err2",
+    "path": "x86_64/release/e2fsprogs/libcom_err2/libcom_err2-1.44.5-1.tar.xz",
+    "size": 4132,
+    "sha512": "3344fbc09364d789e92a81af5ba1e830dd47cef3392a1ee389a2fd49a9cc56a63afc78bebefb92c025d8222e6e454c114d572f0f395e5e20ede2b2266b0fe709"
+  },
+  {
+    "name": "libe2p2",
+    "path": "x86_64/release/e2fsprogs/libe2p2/libe2p2-1.44.5-1.tar.xz",
+    "size": 10024,
+    "sha512": "9d56cd56ffc2488806588bce243761ce5a8719492ee974b6140a09253024a3e35242b398b92c80e873799ed7b909a14bb8d0f410879d83ab457d6db5dbb14430"
+  },
+  {
+    "name": "libss2",
+    "path": "x86_64/release/e2fsprogs/libss2/libss2-1.44.5-1.tar.xz",
+    "size": 8132,
+    "sha512": "a434560c0b52e5a13ee035346a6d3217d8d39026abe9f4f3cfafed7a16daef33c1322a18bbd99fcfd89fd702812e3463fafa521e78617f478600846a46c5ca9e"
+  },
+  {
+    "name": "libintl8",
+    "path": "x86_64/release/gettext/libintl8/libintl8-0.26-1-x86_64.tar.xz",
+    "size": 60324,
+    "sha512": "7366bfe8a92c8992bc8d428143b3664d8b87f566060910efb4c4d37bba65026faeac4bcd93d67b6e0390b8d82bf787d9fec4bbbea488d10fd349f238e54ff9e2"
+  },
+  {
+    "name": "libiconv2",
+    "path": "x86_64/release/libiconv/libiconv2/libiconv2-1.19-2-x86_64.tar.xz",
+    "size": 555664,
+    "sha512": "a1b23e24e0a495e7163923bcf40a4b933403e0826cfc0d9bde785bc92c909b8c4fb94b1e6b2c0242f4328a723855e72ff3baab9f557ef855b7fe7a7d901b0943"
+  },
+  {
+    "name": "libblkid1",
+    "path": "x86_64/release/util-linux/libblkid1/libblkid1-2.40.2-2.tar.xz",
+    "size": 120936,
+    "sha512": "d931c47cce5a7caf18799a16ed526e0f0d0f82c0f6d0af952420d50d88f1e0f0ea9d6c07be72f9d0baa06a3299b2db8c3bd3c43d13d94400edc816e7c00da148"
+  },
+  {
+    "name": "libuuid1",
+    "path": "x86_64/release/util-linux/libuuid1/libuuid1-2.40.2-2.tar.xz",
+    "size": 12532,
+    "sha512": "3ba0c5d5a401c88796077e9f45164532408882f2f5d9f0ab99b2fdf6eb915917250124cde3653a7c53b648866e091aa3baf3304d0b243337f0d4e254a7631f55"
+  },
+  {
+    "name": "libgcc1",
+    "path": "x86_64/release/gcc/libgcc1/libgcc1-14.4.0-1-x86_64.tar.zst",
+    "size": 59166,
+    "sha512": "5ac8a56e5eee285efcd6dbd05a473e795e181021d7194b8a98dfe2fa201a71f0abe2908e0b4c81490eb5ef472efaeac8e56a61a5f289eee4ad6e90e52a844ff8"
+  },
+  {
+    "name": "libzstd1",
+    "path": "x86_64/release/zstd/libzstd1/libzstd1-1.6.0-1-x86_64.tar.zst",
+    "size": 258475,
+    "sha512": "3a29498017396777ca93f0f595cf44f912bbd6f4bba733e4f78870fae0893cdc2d22fa5b97ab980182010781499e20a6d19fa2bb8e647ff91f7e182f4fb6e844"
+  },
+  {
+    "name": "zlib0",
+    "path": "x86_64/release/zlib/zlib0/zlib0-1.4-1-x86_64.tar.zst",
+    "size": 46925,
+    "sha512": "2aa35b5560283f6ace3f53af7df5feab55de5f3bed4edbb4ee8da9d2a498ff9c031b3276a8267cc963fe717f5ee25c6440ec42103b6cc92f7ecc387f9f0bb63c"
+  }
+]
+'@
+        $seven=Join-Path $Settings.LdPlayerInstallPath '7za.exe';if(-not [IO.File]::Exists($seven)){throw 'LDPlayer 7za.exe is missing; portable import tools could not be prepared.'}
+        $stage=Join-Path $directory ('offline-tools-download-'+[guid]::NewGuid().ToString('N'));$null=[IO.Directory]::CreateDirectory($stage)
+        $null=[IO.Directory]::CreateDirectory($tools)
+        [Net.ServicePointManager]::SecurityProtocol=[Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        try{
+            foreach($package in $packages){
+                if([IO.File]::Exists($StopPath)){throw [OperationCanceledException]::new('Import preparation cancelled.')}
+                Write-Host ('Preparing offline tool: '+$package.name)
+                $layer=Join-Path $stage $package.name;$null=[IO.Directory]::CreateDirectory($layer);$archive=Join-Path $layer 'package.tar.xz'
+                $client=[Net.WebClient]::new();try{$job=$client.DownloadFileTaskAsync(('https://mirrors.kernel.org/sourceware/cygwin/'+$package.path),$archive);$watch=[Diagnostics.Stopwatch]::StartNew();while(-not $job.IsCompleted){if([IO.File]::Exists($StopPath) -or $watch.Elapsed.TotalSeconds -gt 60){$client.CancelAsync();throw 'Portable tool download stopped. No emulator was changed.'};Start-Sleep -Milliseconds 100};$job.GetAwaiter().GetResult()}finally{$client.Dispose()}
+                if((Get-FileHash -LiteralPath $archive -Algorithm SHA512).Hash -ine $package.sha512){throw 'Portable tool package verification failed.'}
+                $result=Invoke-LauncherOfflineTool $seven @('x','-y',('-o'+$layer),$archive) $stage $StopPath
+                if($result.ExitCode){throw 'Portable tool decompression failed.'}
+                $tar=Join-Path $layer 'package.tar'
+                $result=Invoke-LauncherOfflineTool $seven @('e','-y',('-o'+$tools),$tar,'usr/bin/*.dll','usr/sbin/debugfs.exe','usr/sbin/e2fsck.exe','usr/share/doc/e2fsprogs/NOTICE') $stage $StopPath
+                if($result.ExitCode){throw 'Portable tool extraction failed.'}
+            }
+            $notice=Join-Path $tools 'NOTICE';if([IO.File]::Exists($notice)){[IO.File]::Copy($notice,(Join-Path $tools 'e2fsprogs-NOTICE.txt'),$true);[IO.File]::Delete($notice)}
+        }finally{Assert-InstanceReplacementDirectory $stage $directory;if([IO.Directory]::Exists($stage)){foreach($item in @(Get-ChildItem -LiteralPath $stage -Recurse -Force)){Assert-InstanceReplacementDirectory $item.FullName $directory};[IO.Directory]::Delete($stage,$true)}}
+    }
+    foreach($property in $expected.Files.PSObject.Properties){$path=Join-Path $tools $property.Name;if(-not [IO.File]::Exists($path) -or (Get-FileHash -LiteralPath $path).Hash -ine $property.Value){throw 'Portable offline tool files did not verify.'}}
+    $version=Invoke-LauncherOfflineTool (Join-Path $tools 'debugfs.exe') @('-V') $tools $StopPath
+    if($version.ExitCode -or ($version.Output+$version.Error) -notmatch 'debugfs 1[.]44[.]5'){throw 'The portable filesystem tool is incompatible with this PC.'}
+    return $tools
+}
+function Start-LauncherUiAppDataExport {
+    if($Ui.ImportTask){throw 'Wait for app-data import to finish or cancel it first.'}
     if($Ui.ExportTask){[IO.File]::WriteAllText($Ui.ExportTask.StopPath,'stop');Set-LauncherUiProperty $Ui.ExportData Text 'Cancelling export...';Set-LauncherUiProperty $Ui.ExportData Enabled $false;return}
     if(($Ui.Process -and -not $Ui.Process.HasExited) -or (Test-LauncherRunning $Ui.Directory) -or $Ui.ForceClosePending -or $Ui.ForceCloseTask -or $Ui.ArrangeTask){throw 'Stop the tool and wait for other operations before exporting app data.'}
     $settings=Read-FlowConfig $Ui.ConfigPath
-    Assert-AllBackupEmulatorsClosed $settings
     $text=[IO.File]::ReadAllText($Ui.LauncherPath);$marker=':LAUNCHER_'+'POWERSHELL';$tokens=$null;$errors=$null
     $ast=[Management.Automation.Language.Parser]::ParseInput($text.Substring($text.LastIndexOf($marker)+$marker.Length),[ref]$tokens,[ref]$errors)
     if($errors.Count){throw 'The launcher could not prepare the export worker.'}
@@ -37,9 +171,125 @@ exit /b %flowExit%
         $handle=$worker.BeginInvoke();$Ui.ExportTask=@{Worker=$worker;Handle=$handle;StopPath=$stop}
         Set-LauncherUiProperty $Ui.ExportData Text 'Cancel export'
         if($Ui.Tabs){$Ui.Tabs.SelectedTab=$Ui.LogTab}
-        Add-LauncherUiLog "Exporting login data and preferences beside the launcher; known game assets are excluded. Emulators stay closed.`r`n"
+        Add-LauncherUiLog "Exporting login data and preferences from saved backups; known game assets are excluded.`r`n"
         Update-LauncherUi
     }catch{$worker.Dispose();throw}
+}
+function Invoke-LauncherImportPackage {
+    param($Settings,[string]$DiskPath,[string]$Package,[LauncherImportEntry[]]$Entries,[string]$Work,[string]$Tools,[string]$StopPath)
+    $quote={param($value)[LauncherImportArchive]::Quote(([string]$value).Replace('\','/'))}
+    $raw=Join-Path $Work 'partition.ext4';$context=Join-Path $Work 'context.bin';$commands=Join-Path $Work 'commands.txt'
+    $before=[IO.FileInfo]$DiskPath;$sourceLength=$before.Length;$sourceTicks=$before.LastWriteTimeUtc.Ticks
+    $disk=[LauncherOfflineDisk]::new($DiskPath)
+    try{$owners=$disk.ImportOwners($Package);$removals=$disk.ImportRemovalList($Package);$disk.CreateEditablePartition($raw,$StopPath)}finally{$disk.Dispose()}
+    $checker=Join-Path $Tools 'e2fsck.exe';$debug=Join-Path $Tools 'debugfs.exe'
+    $check=Invoke-LauncherOfflineTool $checker @('-p','-f',$raw) $Work $StopPath
+    if($check.ExitCode -gt 2){throw 'Template filesystem check failed. Its source was not changed.'}
+    $getContext='ea_get -f '+(& $quote $context)+' '+(& $quote ('/data/'+$Package))+' security.selinux'
+    [IO.File]::WriteAllText($commands,$getContext+"`n",[Text.UTF8Encoding]::new($false))
+    $label=Invoke-LauncherOfflineTool $debug @('-f',$commands,$raw) $Work $StopPath
+    if($label.ExitCode -or -not [IO.File]::Exists($context) -or ([IO.FileInfo]$context).Length -le 0){throw "LDPlayer 0 has no readable SELinux context for $Package. Initialize both apps once in template 0, then close it before importing."}
+    $labels=@{};$labels['data/'+$Package]=$context
+    foreach($root in @(('user_de/0/'+$Package),('media/0/Android/data/'+$Package),('media/0/Android/media/'+$Package),('media/0/Android/obb/'+$Package))){
+        if(-not @($Entries|Where-Object {$_.Path -ceq $root -or $_.Path.StartsWith($root+'/',[StringComparison]::Ordinal)}).Count){continue}
+        $probe=Join-Path $Work ('context-'+$labels.Count+'.bin');$reader=[LauncherOfflineDisk]::new($DiskPath)
+        try{$candidate=$root;while(-not $reader.ImportPathExists($candidate) -and $candidate.Contains('/')){$candidate=$candidate.Substring(0,$candidate.LastIndexOf('/'))}}finally{$reader.Dispose()}
+        $command='ea_get -f '+(& $quote $probe)+' '+(& $quote ('/'+$candidate))+' security.selinux';[IO.File]::WriteAllText($commands,$command+"`n",[Text.UTF8Encoding]::new($false))
+        $null=Invoke-LauncherOfflineTool $debug @('-f',$commands,$raw) $Work $StopPath
+        if(-not [IO.File]::Exists($probe) -or ([IO.FileInfo]$probe).Length -le 0){throw "Template security labels for $root are unavailable. Import remains incomplete."}
+        $labels[$root]=$probe
+    }
+    $lines=[Collections.Generic.List[string]]::new();foreach($line in $removals){$lines.Add($line)}
+    $known=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $reader=[LauncherOfflineDisk]::new($DiskPath)
+    try{
+        foreach($entry in $Entries){$parent=$entry.Path;while($parent.Contains('/')){$parent=$parent.Substring(0,$parent.LastIndexOf('/'));if($reader.ImportPathExists($parent)){$null=$known.Add($parent)}}}
+    }finally{$reader.Dispose()}
+    foreach($prefix in @('data/','user_de/0/','media/0/Android/data/','media/0/Android/media/','media/0/Android/obb/')){$root=$prefix+$Package;foreach($path in @($known)){if($path -ceq $root -or $path.StartsWith($root+'/',[StringComparison]::Ordinal)){$null=$known.Remove($path)}}}
+    foreach($entry in @($Entries|Sort-Object {$_.Path.Split('/').Count},Path)){
+        $parts=$entry.Path.Split('/');$parent=''
+        for($i=0;$i -lt $parts.Count-1;$i++){$parent=if($parent){$parent+'/'+$parts[$i]}else{$parts[$i]};if($known.Add($parent)){$lines.Add('mkdir '+(& $quote ('/'+$parent)))}}
+        $destination=& $quote ('/'+$entry.Path)
+        if($entry.Type -eq '5'){if($known.Add($entry.Path)){$lines.Add('mkdir '+$destination)}}
+        elseif($entry.Type -eq '2'){$lines.Add('symlink '+$destination+' '+(& $quote $entry.Link))}
+        else{$at=$entry.Path.LastIndexOf('/');$lines.Add('cd '+(& $quote ('/'+$entry.Path.Substring(0,$at))));$lines.Add('write '+(& $quote $entry.Content)+' '+(& $quote $entry.Path.Substring($at+1)));$lines.Add('cd /')}
+    }
+    $sourceRoot=@($Entries|Where-Object {$_.Path -ceq ('data/'+$Package)})[0]
+    foreach($entry in $Entries){
+        $destination=& $quote ('/'+$entry.Path);$uid=if($entry.Uid -eq $sourceRoot.Uid){$owners[0]}else{$entry.Uid};$gid=if($entry.Gid -eq $sourceRoot.Gid){$owners[1]}else{$entry.Gid}
+        foreach($field in @(@('mode',('0'+[Convert]::ToString(($entry.Mode -bor $(if($entry.Type -eq '5'){0x4000}elseif($entry.Type -eq '2'){0xa000}else{0x8000})),8))),@('uid',[string]$uid),@('gid',[string]$gid),@('mtime',[string]$entry.Modified))){$lines.Add('set_inode_field '+$destination+' '+$field[0]+' '+$field[1])}
+        $labelRoot=@($labels.Keys|Where-Object {$entry.Path -ceq $_ -or $entry.Path.StartsWith($_+'/',[StringComparison]::Ordinal)}|Sort-Object Length -Descending|Select-Object -First 1)
+        if($labelRoot.Count){$lines.Add('ea_set -f '+(& $quote $labels[$labelRoot[0]])+' '+$destination+' security.selinux')}
+    }
+    [IO.File]::WriteAllText($commands,($lines -join "`n")+"`n",[Text.UTF8Encoding]::new($false))
+    $result=Invoke-LauncherOfflineTool $debug @('-w','-f',$commands,$raw) $Work $StopPath
+    if($result.ExitCode){throw 'The offline app-data write failed.'}
+    $check=Invoke-LauncherOfflineTool $checker @('-p','-f',$raw) $Work $StopPath
+    if($check.ExitCode -gt 2){throw 'The restored filesystem did not pass verification.'}
+    $now=[IO.FileInfo]$DiskPath;if($now.Length -ne $sourceLength -or $now.LastWriteTimeUtc.Ticks -ne $sourceTicks){throw 'The target disk changed while import was preparing. Keep every emulator closed and resume this import.'}
+    [LauncherOfflineDisk]::ApplyEditablePartition($DiskPath,$raw,$StopPath)
+    $reader=[LauncherOfflineDisk]::new($DiskPath)
+    try{
+        $reader.VerifyImported($Entries,$Package,$owners[0],$owners[1],$StopPath)
+        $actual=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal);foreach($line in $reader.ImportRemovalList($Package)){$null=$actual.Add($line)}
+        $expected=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal);foreach($entry in $Entries){$null=$expected.Add($(if($entry.Type -eq '5'){'rmdir '}else{'rm '})+(& $quote ('/'+$entry.Path)))}
+        if(-not $actual.SetEquals($expected)){throw 'Old template app data remained or restored files were missing. This import was not marked complete.'}
+    }finally{$reader.Dispose()}
+    foreach($file in @($raw,$commands)+@($labels.Values)){if([IO.File]::Exists($file)){[IO.File]::Delete($file)}}
+}
+function Invoke-LauncherOfflineTool {
+    param([string]$File,[string[]]$Arguments,[string]$Directory,[string]$StopPath,[int]$Timeout=300)
+    $info=[Diagnostics.ProcessStartInfo]::new();$info.FileName=$File;$info.Arguments=(@($Arguments|ForEach-Object{ConvertTo-NativeArgument $_}) -join ' ')
+    $info.WorkingDirectory=$Directory;$info.UseShellExecute=$false;$info.CreateNoWindow=$true;$info.RedirectStandardOutput=$true;$info.RedirectStandardError=$true
+    $info.EnvironmentVariables['PATH']=[IO.Path]::GetDirectoryName($File)+';'+$env:PATH;$info.EnvironmentVariables['LC_ALL']='C.UTF-8'
+    $process=[Diagnostics.Process]::new();$process.StartInfo=$info
+    try{
+        if(-not $process.Start()){throw 'The offline filesystem tool could not start.'}
+        $output=$process.StandardOutput.ReadToEndAsync();$errors=$process.StandardError.ReadToEndAsync();$watch=[Diagnostics.Stopwatch]::StartNew()
+        while(-not $process.WaitForExit(100)){
+            if([IO.File]::Exists($StopPath)){try{$process.Kill();$process.WaitForExit()}catch{};throw [OperationCanceledException]::new('Import stopped. The incomplete copy remains blocked from normal startup.')}
+            if($watch.Elapsed.TotalSeconds -gt $Timeout){try{$process.Kill();$process.WaitForExit()}catch{};throw 'The offline filesystem operation timed out. Import remains incomplete.'}
+        }
+        return @{ExitCode=$process.ExitCode;Output=$output.GetAwaiter().GetResult();Error=$errors.GetAwaiter().GetResult()}
+    }finally{$process.Dispose()}
+}
+function Complete-LauncherUiAppDataExport {
+    $task=$Ui.ExportTask;if(-not $task -or $task.Completing){return}
+    foreach($entry in @($task.Worker.Streams.Information.ReadAll())){if($entry.MessageData){Add-LauncherUiLog ([string]$entry.MessageData+"`r`n")}}
+    if(-not $task.Handle.IsCompleted){return}
+    $task.Completing=$true
+    try{
+        $result=@($task.Worker.EndInvoke($task.Handle))
+        if($task.Worker.Streams.Error.Count){throw $task.Worker.Streams.Error[0].Exception}
+        if(-not $result.Count -or -not $result[-1].Directory){throw 'The exporter returned no completed output folder.'}
+        $export=$result[-1];$message="Exported $($export.Apps) apps from $($export.Emulators) emulators.`r`n$($export.Directory)"
+        Add-LauncherUiLog ($message+"`r`n")
+        Show-LauncherAppDataNotice $message 'App-data export complete'
+    }catch{
+        $cancelled=[IO.File]::Exists($task.StopPath)
+        $message=if($cancelled){'App-data export cancelled. Partial output stays in its .incomplete folder.'}else{'App-data export did not finish: '+$_.Exception.Message}
+        Add-LauncherUiLog ($message+"`r`n")
+        if(-not $cancelled){Show-LauncherAppDataNotice $message 'App-data export' -Failure}
+    }finally{
+        $task.Worker.Dispose();if([IO.File]::Exists($task.StopPath)){[IO.File]::Delete($task.StopPath)}
+        $Ui.ExportTask=$null;Set-LauncherUiProperty $Ui.ExportData Text 'Export app data';Set-LauncherUiProperty $Ui.ExportData Enabled $true
+    }
+}
+function Start-LauncherUiAppDataImport {
+    if($Ui.ImportTask){[IO.File]::WriteAllText($Ui.ImportTask.StopPath,'stop');Set-LauncherUiProperty $Ui.ImportData Text 'Cancelling import...';return}
+    if($Ui.ExportTask -or ($Ui.Process -and -not $Ui.Process.HasExited) -or (Test-LauncherRunning $Ui.Directory) -or $Ui.ForceClosePending -or $Ui.ForceCloseTask -or $Ui.ArrangeTask){throw 'Stop other launcher operations before importing.'}
+    $settings=Read-FlowConfig $Ui.ConfigPath;$reset=Get-LauncherResetSettings $Ui.ConfigPath;foreach($key in $reset.Keys){$settings[$key]=$reset[$key]}
+    if(-not [IO.File]::Exists((Join-Path $Ui.Directory 'launcher-import.pending.json'))){$null=Assert-LauncherResetOnlyTemplate $settings}
+    Assert-AllBackupEmulatorsClosed $settings
+    $dialog=[Windows.Forms.FolderBrowserDialog]::new();$dialog.Description='Select the completed app-data-export folder';$dialog.SelectedPath=$Ui.Directory
+    try{if($dialog.ShowDialog($Ui.Form) -ne [Windows.Forms.DialogResult]::OK){return};$selected=$dialog.SelectedPath}finally{$dialog.Dispose()}
+    $plan=Get-LauncherAppImportPlan $settings $selected
+    $message="Import $($plan.Plans.Count) emulators as IDs 1-$($plan.Plans.Count) from LDPlayer 0?`r`n`r`nSaved backups, excluded IDs and queues will be reset. LDPlayer 0 and the selected export are kept. All emulators stay closed."
+    if([Windows.Forms.MessageBox]::Show($Ui.Form,$message,'Import app data',[Windows.Forms.MessageBoxButtons]::YesNo,[Windows.Forms.MessageBoxIcon]::Warning) -ne [Windows.Forms.DialogResult]::Yes){return}
+    $text=[IO.File]::ReadAllText($Ui.LauncherPath);$marker=':LAUNCHER_'+'POWERSHELL';$tokens=$null;$errors=$null;$ast=[Management.Automation.Language.Parser]::ParseInput($text.Substring($text.LastIndexOf($marker)+$marker.Length),[ref]$tokens,[ref]$errors);if($errors.Count){throw 'The import worker could not be prepared.'}
+    $definitions=$ast.FindAll({param($node)$node -is [Management.Automation.Language.FunctionDefinitionAst]},$true).Extent.Text -join "`n"
+    $worker=[Management.Automation.PowerShell]::Create();$stop=Join-Path ([IO.Path]::GetTempPath()) ('launcher-import-'+[guid]::NewGuid().ToString('N')+'.stop')
+    try{$null=$worker.AddScript('param($Definitions,$Settings,$Selected,$Stop) $ErrorActionPreference="Stop";. ([scriptblock]::Create($Definitions));Invoke-LauncherAppDataImport $Settings $Selected $Stop').AddArgument($definitions).AddArgument($settings).AddArgument($selected).AddArgument($stop);$handle=$worker.BeginInvoke();$Ui.ImportTask=@{Worker=$worker;Handle=$handle;StopPath=$stop};Set-LauncherUiProperty $Ui.ImportData Text 'Cancel import';$Ui.Tabs.SelectedTab=$Ui.LogTab;Update-LauncherUi}catch{$worker.Dispose();throw}
 }
 function Invoke-LauncherAppDataExport {
     param($Settings,[string]$StopPath)
@@ -52,17 +302,17 @@ function Invoke-LauncherAppDataExport {
         try{$held=$mutex.WaitOne(0)}catch [Threading.AbandonedMutexException]{$held=$true}
         try{$commitHeld=$commit.WaitOne(0)}catch [Threading.AbandonedMutexException]{$commitHeld=$true}
         if(-not $held -or -not $commitHeld){throw 'Stop the tool and wait for instance replacement to finish before exporting.'}
-        Assert-AllBackupEmulatorsClosed $Settings
+        Initialize-OfflineDiskNative
         Initialize-LauncherAppExportNative
-        $inventory=Get-BootInventory $Settings
-        $ids=@($inventory.Keys|Where-Object{$Settings.ExcludedLdPlayerIds -notcontains [int]$_}|Sort-Object {[int]$_})
-        if(-not $ids.Count){throw 'No included emulator was found. Check excluded IDs.'}
+        $backupRoot=Get-DiskBackupRoot $Settings
+        $ids=@(Get-ChildItem -LiteralPath $backupRoot -Directory -ErrorAction Stop|Where-Object{$_.Name -match '^(0|[1-9][0-9]*)$' -and $Settings.ExcludedLdPlayerIds -notcontains [int]$_.Name}|ForEach-Object{[int]$_.Name}|Sort-Object)
+        if(-not $ids.Count){throw 'No included emulator backup was found. Check the backup folder and excluded IDs.'}
         $vms=Join-Path $Settings.LdPlayerInstallPath 'vms'
         $sources=@{}
         foreach($id in $ids){
-            $disk=Join-Path $vms "leidian$id\data.vmdk";Assert-InstanceReplacementDirectory $disk $vms
-            if(-not [IO.File]::Exists($disk) -or ([IO.FileInfo]$disk).Length -le 0){throw "LDPlayer $id has no readable data.vmdk. No export was started."}
-            $sources[[int]$id]=$disk
+            $backup=Get-DiskBackupEntry $Settings $id
+            if(-not $backup){throw "Backup $id is incomplete. No export was started."}
+            $sources[[int]$id]=@{Path=(Join-Path $backup.Directory 'data.vmdk');Hash=$backup.Manifest.Files.'data.vmdk'.Sha256}
         }
         $destinationRoot=[IO.Path]::GetFullPath($directory)
         if(-not [IO.Directory]::Exists($destinationRoot)){throw 'The launcher folder is unavailable.'}
@@ -72,14 +322,14 @@ function Invoke-LauncherAppDataExport {
         $name='app-data-export-'+[datetime]::Now.ToString('yyyyMMdd-HHmmss')+'-'+[guid]::NewGuid().ToString('N').Substring(0,8)
         $final=Join-Path $destinationRoot $name;$stage=$final+'.incomplete'
         $null=[IO.Directory]::CreateDirectory($stage);Protect-DiskBackupDirectory $stage
-        $manifest=@{Version=2;Kind='CurrentEmulatorAppDataExport';Profile='SessionPreferencesNoKnownAssetsV1';State='Exporting';StartedUtc=[datetime]::UtcNow.ToString('o');EmulatorIds=$ids;Packages=@($Settings.GamePackages);Source='Current data.vmdk files';Apps=@()}
+        $manifest=@{Version=3;Kind='EmulatorAppDataExport';Profile='SessionPreferencesNoKnownAssetsV1';State='Exporting';StartedUtc=[datetime]::UtcNow.ToString('o');EmulatorIds=$ids;Packages=@($Settings.GamePackages);Source='Saved backup data.vmdk files';Apps=@()}
         Write-TemplateStageManifest (Join-Path $stage 'export.json') $manifest
         $total=$ids.Count*$Settings.GamePackages.Count;$done=0
         foreach($id in $ids){
             if([IO.File]::Exists($StopPath)){throw [OperationCanceledException]::new('App-data export cancelled.')}
-            Assert-AllBackupEmulatorsClosed $Settings
-            $disk=[LauncherOfflineDisk]::new($sources[[int]$id])
+            $source=$sources[[int]$id];$disk=[LauncherOfflineDisk]::new($source.Path)
             try{
+                if((Get-FileHash -LiteralPath $source.Path).Hash -ine $source.Hash){throw "Backup $id data.vmdk failed verification. No complete export was published."}
                 foreach($package in $Settings.GamePackages){
                     if([IO.File]::Exists($StopPath)){throw [OperationCanceledException]::new('App-data export cancelled.')}
                     Write-Host "Exporting LDPlayer $id / $package ($($done+1)/$total)..."
@@ -93,9 +343,8 @@ function Invoke-LauncherAppDataExport {
                 }
             }finally{$disk.Dispose()}
         }
-        Assert-AllBackupEmulatorsClosed $Settings
         if([IO.File]::Exists($StopPath)){throw [OperationCanceledException]::new('App-data export cancelled.')}
-        $readme="App data exported from the current closed emulators' data.vmdk files.`r`n`r`nEach emulator ID/app package folder contains app-data.tar. Login data, databases, preferences, script workspaces and files of uncertain purpose are retained. Known app/code/WebView caches, decompressed Roblox model caches, game logs, native libraries and OBB game assets are excluded. Preference files and script/workspace folders inside a cache are retained. Android paths inside the archives are relative to the data partition; permissions, owners and symbolic links are preserved.`r`n`r`nOnly files stored in data.vmdk are included. Separate sdcard.vmdk contents and unrelated shared folders are not included. These archives can contain account sessions and private app data. Keep this folder private.`r`n`r`nexport.json lists the exported archives and SHA-256 hashes. No emulator was opened, no root/ADB command was used, and source disks were not changed.`r`n"
+        $readme="App data exported from saved backup data.vmdk files.`r`n`r`nEach emulator ID/app package folder contains app-data.tar. Login data, databases, preferences, script workspaces and files of uncertain purpose are retained. Known app/code/WebView caches, decompressed Roblox model caches, game logs, native libraries and OBB game assets are excluded. Preference files and script/workspace folders inside a cache are retained. Android paths inside the archives are relative to the data partition; permissions, owners and symbolic links are preserved.`r`n`r`nOnly files stored in data.vmdk are included. Separate sdcard.vmdk contents and unrelated shared folders are not included. These archives can contain account sessions and private app data. Keep this folder private.`r`n`r`nexport.json lists the exported archives and SHA-256 hashes. No emulator was opened, no root/ADB command was used, and source disks were not changed.`r`n"
         [IO.File]::WriteAllText((Join-Path $stage 'README.txt'),$readme,[Text.UTF8Encoding]::new($false))
         $manifest.State='Complete';$manifest.CompletedUtc=[datetime]::UtcNow.ToString('o');Write-TemplateStageManifest (Join-Path $stage 'export.json') $manifest
         [IO.Directory]::Move($stage,$final)
@@ -108,42 +357,150 @@ function Invoke-LauncherAppDataExport {
         throw
     }finally{if($commitHeld){$commit.ReleaseMutex()};$commit.Dispose();if($held){$mutex.ReleaseMutex()};$mutex.Dispose()}
 }
-function Complete-LauncherUiAppDataExport {
-    $task=$Ui.ExportTask;if(-not $task){return}
-    foreach($entry in @($task.Worker.Streams.Information.ReadAll())){if($entry.MessageData){Add-LauncherUiLog ([string]$entry.MessageData+"`r`n")}}
-    if(-not $task.Handle.IsCompleted){return}
-    try{
-        $result=@($task.Worker.EndInvoke($task.Handle))
-        if($task.Worker.Streams.Error.Count){throw $task.Worker.Streams.Error[0].Exception}
-        if(-not $result.Count -or -not $result[-1].Directory){throw 'The exporter returned no completed output folder.'}
-        $export=$result[-1];$message="Exported $($export.Apps) apps from $($export.Emulators) emulators.`r`n$($export.Directory)"
-        Add-LauncherUiLog ($message+"`r`n")
-        [Windows.Forms.MessageBox]::Show($Ui.Form,$message,'App-data export complete',[Windows.Forms.MessageBoxButtons]::OK,[Windows.Forms.MessageBoxIcon]::Information)|Out-Null
-    }catch{
-        $cancelled=[IO.File]::Exists($task.StopPath)
-        $message=if($cancelled){'App-data export cancelled. Partial output stays in its .incomplete folder.'}else{'App-data export did not finish: '+$_.Exception.Message}
-        Add-LauncherUiLog ($message+"`r`n")
-        if(-not $cancelled){[Windows.Forms.MessageBox]::Show($Ui.Form,$message,'App-data export',[Windows.Forms.MessageBoxButtons]::OK,[Windows.Forms.MessageBoxIcon]::Warning)|Out-Null}
-    }finally{
-        $task.Worker.Dispose();if([IO.File]::Exists($task.StopPath)){[IO.File]::Delete($task.StopPath)}
-        $Ui.ExportTask=$null;Set-LauncherUiProperty $Ui.ExportData Text 'Export app data';Set-LauncherUiProperty $Ui.ExportData Enabled $true
+function Get-LauncherAppImportPlan {
+    param($Settings,[string]$ExportDirectory)
+    $root=[IO.Path]::GetFullPath($ExportDirectory).TrimEnd('\');Assert-InstanceReplacementDirectory $root ([IO.Path]::GetPathRoot($root))
+    $launcher=[IO.Path]::GetDirectoryName($Settings.ConfigFilePath)
+    foreach($folder in @('backup','restore','app-data')){$cleared=[IO.Path]::GetFullPath((Join-Path $launcher $folder));if($root -ieq $cleared -or $root.StartsWith($cleared+'\',[StringComparison]::OrdinalIgnoreCase)){throw 'Keep the selected export outside backup, restore and app-data because import resets those folders.'}}
+    $path=Join-Path $root 'export.json';Assert-InstanceReplacementDirectory $path $root
+    if(-not [IO.File]::Exists($path)){throw 'Select a completed app-data-export folder containing export.json.'}
+    $manifest=ConvertFrom-Json ([IO.File]::ReadAllText($path))
+    if($manifest.State -cne 'Complete' -or $manifest.Kind -notin @('EmulatorAppDataExport','CurrentEmulatorAppDataExport') -or $manifest.Version -notin @(1,2,3)){throw 'This export is incomplete or unsupported.'}
+    $groups=@{};$seen=@{}
+    foreach($app in $manifest.Apps){
+        if([string]$app.EmulatorId -notmatch '^(0|[1-9][0-9]{0,8})$' -or $Settings.GamePackages -notcontains [string]$app.Package){throw 'Exported IDs/packages do not match this launcher configuration.'}
+        $id=[int]$app.EmulatorId;$package=[string]$app.Package;$key="$id/$package";$relative="$key/app-data.tar"
+        if($seen.ContainsKey($key) -or [string]$app.Archive -cne $relative -or [string]$app.Sha256 -notmatch '^[A-Fa-f0-9]{64}$'){throw 'Export contains duplicate or invalid archive records.'}
+        $seen[$key]=$true;$archive=Join-Path $root $relative;Assert-InstanceReplacementDirectory $archive $root
+        if(-not [IO.File]::Exists($archive)){throw "Exported archive is missing: $relative"}
+        if(-not $groups.ContainsKey($id)){$groups[$id]=@()}
+        $groups[$id]+=@{Package=$package;Archive=$archive;Hash=[string]$app.Sha256}
     }
+    if(-not $groups.Count -or $groups.Count -gt 1000){throw 'The export must contain between 1 and 1000 emulators.'}
+    $plans=@();$target=0
+    foreach($id in @($groups.Keys|Sort-Object)){if($groups[$id].Count -ne $Settings.GamePackages.Count){throw "Export $id does not contain both configured apps."};$target++;$plans+=@{SourceId=$id;TargetId=$target;Apps=$groups[$id];Done=$false;Phase='Pending';Hashes=@{}}}
+    return @{Directory=$root;ManifestHash=(Get-FileHash -LiteralPath $path).Hash;Plans=$plans}
 }
-function Initialize-LauncherAppExportNative {
-    if('LauncherAppExportResult' -as [type]){return}
-    throw 'The app-data exporter is unavailable. Reopen the updated launcher.'
+function Show-LauncherAppDataNotice {
+    param([string]$Message,[string]$Title,[switch]$Failure)
+    $icon=if($Failure){[Windows.Forms.MessageBoxIcon]::Warning}else{[Windows.Forms.MessageBoxIcon]::Information}
+    [Windows.Forms.MessageBox]::Show($Ui.Form,$Message,$Title,[Windows.Forms.MessageBoxButtons]::OK,$icon)|Out-Null
+}
+function Invoke-LauncherAppDataImport {
+    param($Settings,[string]$ExportDirectory,[string]$StopPath)
+    $Config=$Settings;$Config.StopFilePath=$StopPath;$directory=[IO.Path]::GetDirectoryName($Settings.ConfigFilePath)
+    $paths=Get-LauncherRunPaths $directory;$run=[Threading.Mutex]::new($false,$paths.MutexName);$reset=[Threading.Mutex]::new($false,$Settings.ResetMutexName);$commit=[Threading.Mutex]::new($false,($Settings.RestoreMutexName+'-NewInstance'));$held=@($false,$false,$false)
+    $journalPath=Join-Path $directory 'launcher-import.pending.json';$journal=$null;$stage=''
+    try{
+        $index=0;foreach($mutex in @($run,$reset,$commit)){try{$held[$index]=$mutex.WaitOne(0)}catch [Threading.AbandonedMutexException]{$held[$index]=$true};if(-not $held[$index]){throw 'Another launcher operation is active. Import did not start.'};$index++}
+        Initialize-OfflineDiskNative
+        $plan=Get-LauncherAppImportPlan $Settings $ExportDirectory
+        if([IO.File]::Exists($journalPath)){
+            $journal=ConvertFrom-Json ([IO.File]::ReadAllText($journalPath))
+            if($journal.Version -ne 1 -or $journal.ExportDirectory -ine $plan.Directory -or $journal.ManifestHash -ine $plan.ManifestHash -or $journal.Token -notmatch '^[a-f0-9]{32}$'){throw 'A different import is incomplete. Select its original export to resume.'}
+        }else{
+            $null=Assert-LauncherResetOnlyTemplate $Settings;Assert-AllBackupEmulatorsClosed $Settings
+            if([IO.File]::Exists($Settings.ResetPendingPath)){throw 'A reset is incomplete. Finish or clear it before importing.'}
+            $journal=@{Version=1;Token=[guid]::NewGuid().ToString('N');ExportDirectory=$plan.Directory;ManifestHash=$plan.ManifestHash;Plans=$plan.Plans;Phase='Preflight';StateCleared=$false}
+        }
+        $null=Assert-LauncherResetClosed;Assert-AllBackupEmulatorsClosed $Settings;Test-LauncherResetBackup
+        $existing=Get-LauncherResetInventory;$allowed=@(0)+@($plan.Plans.TargetId)
+        foreach($id in $existing.Keys){if($allowed -notcontains [int]$id){throw "LDPlayer $id is outside the saved import plan. It was left unchanged."}}
+        $tools=Initialize-LauncherOfflineImportTools $Settings $StopPath
+        $stage=Join-Path $Settings.RestoreStateDirectory ('import-'+$journal.Token);Assert-InstanceReplacementDirectory $stage $directory;$null=[IO.Directory]::CreateDirectory($stage);Protect-DiskBackupDirectory $stage
+        $entries=@{}
+        foreach($row in $plan.Plans){foreach($app in $row.Apps){
+            Assert-LauncherResetContinue
+            $lock=[IO.File]::Open($app.Archive,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
+            try{
+                if((Get-FileHash -LiteralPath $app.Archive).Hash -ine $app.Hash){throw "Export $($row.SourceId) / $($app.Package) failed archive verification. No reset was performed."}
+                $work=Join-Path $stage "$($row.TargetId)-$($app.Package)";Assert-InstanceReplacementDirectory $work $stage
+                if([IO.Directory]::Exists($work)){foreach($item in @(Get-ChildItem -LiteralPath $work -Recurse -Force)){Assert-InstanceReplacementDirectory $item.FullName $stage};[IO.Directory]::Delete($work,$true)}
+                $null=[IO.Directory]::CreateDirectory($work);$entries["$($row.TargetId)/$($app.Package)"]=[LauncherImportArchive]::Prepare($app.Archive,$app.Package,$work,$StopPath)
+            }finally{$lock.Dispose()}
+        }}
+        $sourceLocks=[Collections.Generic.List[object]]::new()
+        try{
+            $template=Get-LauncherResetTemplateFiles $Settings;foreach($file in $template.Files){$sourceLocks.Add([IO.File]::Open($file,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read))}
+            foreach($package in $Settings.GamePackages){$reader=[LauncherOfflineDisk]::new($template.DataFile);try{$null=$reader.ImportOwners($package)}finally{$reader.Dispose()}}
+            if(-not $journal.StateCleared){
+                $preflight=Join-Path $stage 'template-check.ext4';if([IO.File]::Exists($preflight)){[IO.File]::Delete($preflight)}
+                $reader=[LauncherOfflineDisk]::new($template.DataFile);try{$reader.CreateEditablePartition($preflight,$StopPath)}finally{$reader.Dispose()}
+                $check=Invoke-LauncherOfflineTool (Join-Path $tools 'e2fsck.exe') @('-n','-f',$preflight) $stage $StopPath
+                if($check.ExitCode -ne 0){throw 'LDPlayer 0 filesystem is not clean or supported. No saved backups were reset.'}
+                [IO.File]::Delete($preflight)
+            }
+            if(-not [IO.File]::Exists($journalPath)){Write-TemplateStageManifest $journalPath $journal}
+            if(-not $journal.StateCleared){Assert-AllBackupEmulatorsClosed $Settings;Assert-LauncherResetContinue;Write-Host 'Export and template validated. Resetting saved backups, exclusions and queues...';Clear-LauncherResetState;Set-LauncherConfigValues $Settings.ConfigFilePath @{ExcludedLdPlayerIds='0';ResetInstanceCount=[string]$plan.Plans.Count} -Automatic;$journal.StateCleared=$true;$journal.Phase='Importing';Write-TemplateStageManifest $journalPath $journal}
+            $script:ResetNativeIds=@{}
+            foreach($row in $journal.Plans){
+                Assert-LauncherResetContinue;Assert-AllBackupEmulatorsClosed $Settings
+                $id=[int]$row.TargetId;$target=Join-Path $Settings.LdPlayerInstallPath "vms\leidian$id";$owner=Join-Path $target '.launcher-import-owner.json';Assert-InstanceReplacementDirectory $owner (Join-Path $Settings.LdPlayerInstallPath 'vms')
+                $reservation=Join-Path $Settings.LdPlayerInstallPath ("vms\.launcher-import-reserved-$id.json");Assert-InstanceReplacementDirectory $reservation (Join-Path $Settings.LdPlayerInstallPath 'vms')
+                if([IO.Directory]::Exists($target)){
+                    if(-not [IO.File]::Exists($owner) -and $row.Phase -eq 'Creating' -and [IO.File]::Exists($reservation)){
+                        $reserved=ConvertFrom-Json ([IO.File]::ReadAllText($reservation))
+                        $nativeConfig=Join-Path $Settings.LdPlayerInstallPath "vms\config\leidian$id.config";Assert-InstanceReplacementDirectory $nativeConfig (Join-Path $Settings.LdPlayerInstallPath 'vms')
+                        $native=ConvertFrom-Json ([IO.File]::ReadAllText($nativeConfig))
+                        if($reserved.Token -cne $journal.Token -or $reserved.SourceId -ne $row.SourceId -or $reserved.TargetId -ne $id -or $native.'statusSettings.playerName' -cne "LDPlayer-$id"){throw "The partial native instance $id does not match this import's reservation. Its files were kept."}
+                        foreach($name in @('data.vmdk','sdcard.vmdk')){$nativeDisk=Join-Path $target $name;Assert-InstanceReplacementDirectory $nativeDisk (Join-Path $Settings.LdPlayerInstallPath 'vms');$null=Get-TemplateDiskDescriptor $nativeDisk}
+                        Write-TemplateStageManifest $owner @{Token=$journal.Token;SourceId=$row.SourceId;TargetId=$id}
+                    }
+                    if(-not [IO.File]::Exists($owner) -or (ConvertFrom-Json ([IO.File]::ReadAllText($owner))).Token -cne $journal.Token){throw "LDPlayer $id is not owned by this import. Its files were left unchanged."}
+                    if($row.Done){foreach($name in @('data.vmdk','sdcard.vmdk','leidian.vbox')){if((Get-FileHash -LiteralPath (Join-Path $target $name)).Hash -ine $row.Hashes.$name){throw "Imported LDPlayer $id was changed after verification. It was left unchanged."}};continue}
+                    $script:ResetNativeIds[$id]=$true
+                }else{
+                    $row.Phase='Creating';Write-TemplateStageManifest $journalPath $journal
+                    Write-TemplateStageManifest $reservation @{Token=$journal.Token;SourceId=$row.SourceId;TargetId=$id}
+                    $null=New-LauncherNativeResetInstance $id;Write-TemplateStageManifest $owner @{Token=$journal.Token;SourceId=$row.SourceId;TargetId=$id}
+                }
+                Write-Host "Import $($row.SourceId) -> LDPlayer $id : copying template 0, root OFF."
+                Copy-LauncherResetInstanceFiles $id
+                foreach($package in $Settings.GamePackages){
+                    Assert-LauncherResetContinue;$null=Assert-LauncherResetClosed
+                    Write-Host "Import $($row.SourceId) -> LDPlayer $id / $package : restoring and verifying app data..."
+                    Invoke-LauncherImportPackage $Settings (Join-Path $target 'data.vmdk') $package $entries["$id/$package"] (Join-Path $stage "$id-$package") $tools $StopPath
+                }
+                $hashes=@{};foreach($name in @('data.vmdk','sdcard.vmdk','leidian.vbox')){$hashes[$name]=(Get-FileHash -LiteralPath (Join-Path $target $name)).Hash}
+                $row.Hashes=$hashes;$row.Done=$true;$row.Phase='Verified';Write-TemplateStageManifest $journalPath $journal
+                if([IO.File]::Exists($reservation)){[IO.File]::Delete($reservation)}
+                Write-Host "LDPlayer $id import verified."
+            }
+            $inventory=Assert-LauncherResetClosed
+            if((($inventory.Keys|Sort-Object) -join ',') -cne ((0..$plan.Plans.Count) -join ',')){throw 'The imported instance IDs do not match the plan.'}
+            $journal.Phase='Complete';Write-TemplateStageManifest (Join-Path $directory 'last-app-data-import.json') $journal
+            foreach($item in @(Get-ChildItem -LiteralPath $stage -Recurse -Force)){Assert-InstanceReplacementDirectory $item.FullName $directory};[IO.Directory]::Delete($stage,$true)
+            [IO.File]::Delete($journalPath)
+            return @{Emulators=$plan.Plans.Count;Apps=$plan.Plans.Count*$Settings.GamePackages.Count;Directory=$plan.Directory}
+        }finally{foreach($lock in $sourceLocks){$lock.Dispose()}}
+    }finally{for($i=2;$i -ge 0;$i--){$mutex=@($run,$reset,$commit)[$i];if($held[$i]){$mutex.ReleaseMutex()};$mutex.Dispose()}}
+}
+function Complete-LauncherUiAppDataImport {
+    $task=$Ui.ImportTask;if(-not $task -or $task.Completing){return}
+    foreach($entry in @($task.Worker.Streams.Information.ReadAll())){if($entry.MessageData){Add-LauncherUiLog ([string]$entry.MessageData+"`r`n")}}
+    if(-not $task.Handle.IsCompleted){return};$task.Completing=$true
+    try{$result=@($task.Worker.EndInvoke($task.Handle));if($task.Worker.Streams.Error.Count){throw $task.Worker.Streams.Error[0].Exception};if(-not $result.Count -or -not $result[-1].Emulators){throw 'Import returned no completed result.'};$message="Imported $($result[-1].Apps) apps into $($result[-1].Emulators) new emulators. Root is OFF; all instances remain closed.";Add-LauncherUiLog ($message+"`r`n");Read-LauncherUiSettings;Read-LauncherUiAccounts;Show-LauncherAppDataNotice $message 'App-data import complete'}
+    catch{$message='Import did not finish: '+$_.Exception.Message+'. Select the same export to resume.';Add-LauncherUiLog ($message+"`r`n");Show-LauncherAppDataNotice $message 'App-data import' -Failure}
+    finally{$task.Worker.Dispose();if([IO.File]::Exists($task.StopPath)){[IO.File]::Delete($task.StopPath)};$Ui.ImportTask=$null;Set-LauncherUiProperty $Ui.ImportData Text 'Import app data'}
 }
 function Update-LauncherUiAppDataExport {
     Complete-LauncherUiAppDataExport
+    Complete-LauncherUiAppDataImport
     if(-not $Ui.ExportData){return}
-    $active=[bool]$Ui.ExportTask
+    $active=[bool]($Ui.ExportTask -or $Ui.ImportTask)
     Set-LauncherUiProperty $Ui.ExportData Enabled ([bool]($active -or (-not ($Ui.Process -and -not $Ui.Process.HasExited) -and -not (Test-LauncherRunning $Ui.Directory) -and -not $Ui.ForceClosePending -and -not $Ui.ForceCloseTask -and -not $Ui.ArrangeTask)))
     if($active){
         foreach($name in @('Start','Save','Reload','Reset','ResetCount','SkipRepair','ForceClose','StopClose','Arrange','Stop')){Set-LauncherUiProperty $Ui[$name] Enabled $false}
         Set-LauncherUiProperty $Ui.Settings ReadOnly $true;Set-LauncherUiProperty $Ui.ServerLinks ReadOnly $true
-        Set-LauncherUiProperty $Ui.Status Text 'Exporting app data - emulators must stay closed'
+        Set-LauncherUiProperty $Ui.Status Text 'Exporting app data from saved backups'
         Set-LauncherUiProperty $Ui.Workers Text 'Workers: stopped during app-data export'
     }
+    if($Ui.ImportData){Set-LauncherUiProperty $Ui.ImportData Enabled ([bool]($Ui.ImportTask -or (-not $active -and $Ui.ExportData.Enabled)))}
+    if($Ui.ImportTask){Set-LauncherUiProperty $Ui.ExportData Enabled $false;Set-LauncherUiProperty $Ui.Status Text 'Importing app data - all emulators must remain closed';Set-LauncherUiProperty $Ui.Workers Text 'Workers: stopped during offline import'}
+}
+function Initialize-LauncherAppExportNative {
+    if('LauncherAppExportResult' -as [type]){return}
+    throw 'The app-data exporter is unavailable. Reopen the updated launcher.'
 }
 function Initialize-LauncherLogUiNative {
     if('LauncherLogView' -as [type]){return}
@@ -869,8 +1226,9 @@ public sealed partial class LauncherOfflineDisk : IDisposable {
     static ushort U16(byte[] b,int p){return BitConverter.ToUInt16(b,p);}
     static uint U32(byte[] b,int p){return BitConverter.ToUInt32(b,p);}
     static long U64(byte[] b,int p){ulong n=BitConverter.ToUInt64(b,p);if(n>Int64.MaxValue)throw new IOException("Disk offset exceeds supported range.");return (long)n;}
-    public LauncherOfflineDisk(string path){
-        file=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read);
+    public LauncherOfflineDisk(string path):this(path,false){}
+    LauncherOfflineDisk(string path,bool writable){
+        file=new FileStream(path,FileMode.Open,writable?FileAccess.ReadWrite:FileAccess.Read,writable?FileShare.None:FileShare.Read);
         try {
             byte[] h=Physical(0,80);
             if(Encoding.ASCII.GetString(h,0,4)!="KDMV"||(U32(h,8)&0x10000)!=0)throw new IOException("Unsupported VMDK layout.");
@@ -1179,6 +1537,115 @@ public sealed partial class LauncherOfflineDisk {
         }
         ExportCheck(stop);
         return new LauncherAppExportResult{Package=package,Archive=archive,Sha256=hash,Files=state.Files,Directories=state.Directories,Links=state.Links,Bytes=state.Bytes,ArchiveBytes=new FileInfo(archive).Length};
+    }
+}
+
+public sealed class LauncherImportEntry {
+    public string Path,Content,Hash,Link;public char Type;public long Size,Uid,Gid,Modified;public int Mode;
+}
+public sealed partial class LauncherOfflineDisk {
+    [DllImport("kernel32.dll",SetLastError=true)]static extern bool DeviceIoControl(Microsoft.Win32.SafeHandles.SafeFileHandle file,uint code,byte[] input,int inputSize,byte[] output,int outputSize,out int returned,IntPtr overlapped);
+    long PartitionLength(){byte[] sb=Read(fsBase+1024,1024);long blocks=U32(sb,4);if((U32(sb,96)&128)!=0)blocks+=(long)U32(sb,336)*4294967296L;long length=checked(blocks*blockSize);if(length<=0||length>capacity-fsBase)throw new IOException("Invalid data-partition length.");return length;}
+    uint GrainSector(long number){long gdi=number/entries;byte[] table;if(!tables.TryGetValue(gdi,out table)){uint sector=U32(Physical(directory+gdi*4,4),0);table=sector==0?new byte[entries*4]:Physical((long)sector*512,entries*4);if(tables.Count>=256)tables.Clear();tables[gdi]=table;}return U32(table,(int)(number%entries)*4);}
+    public void CreateEditablePartition(string output,string stop){
+        long length=PartitionLength();int returned;
+        using(var target=new FileStream(output,FileMode.CreateNew,FileAccess.ReadWrite,FileShare.None)){
+            if(!DeviceIoControl(target.SafeFileHandle,0x900c4,null,0,null,0,out returned,IntPtr.Zero))throw new IOException("Offline import needs a local disk that supports sparse files (NTFS).");
+            target.SetLength(length);
+            for(long pos=fsBase;pos<fsBase+length;){ExportCheck(stop);long number=pos/grain;int count=(int)Math.Min(grain-pos%grain,fsBase+length-pos);uint sector=GrainSector(number);
+                if(sector>1){byte[] data=Physical((long)sector*512+pos%grain,count);bool nonzero=false;foreach(byte b in data)if(b!=0){nonzero=true;break;}if(nonzero){target.Position=pos-fsBase;target.Write(data,0,data.Length);}}
+                pos+=count;
+            }target.Flush(true);
+        }
+    }
+    void Put(long offset,byte[] bytes){file.Position=offset;file.Write(bytes,0,bytes.Length);}
+    uint Allocate(byte[] data){long at=checked((file.Length+511)/512*512);if(at/512>UInt32.MaxValue)throw new IOException("VMDK allocation exceeds supported range.");file.SetLength(at+data.Length);Put(at,data);return (uint)(at/512);}
+    long EnsureGrainTable(long root,long index){uint sector=U32(Physical(root+index*4,4),0);if(sector==0){sector=Allocate(new byte[entries*4]);Put(root+index*4,BitConverter.GetBytes(sector));}return (long)sector*512;}
+    void PutGrain(long number,byte[] data){
+        uint sector=GrainSector(number);long index=number/entries,entry=(number%entries)*4;
+        if(sector<=1){sector=Allocate(data);long primary=EnsureGrainTable(directory,index);Put(primary+entry,BitConverter.GetBytes(sector));
+            long redundant=U64(Physical(48,8),0)*512;if(redundant>0){long second=EnsureGrainTable(redundant,index);Put(second+entry,BitConverter.GetBytes(sector));}tables.Remove(index);
+        }else Put((long)sector*512,data);
+    }
+    public static void ApplyEditablePartition(string disk,string partition,string stop){
+        using(var target=new LauncherOfflineDisk(disk,true))using(var input=new FileStream(partition,FileMode.Open,FileAccess.Read,FileShare.Read)){
+            long length=target.PartitionLength();if(input.Length!=length)throw new IOException("Edited partition length changed.");long start=0,last=-1;byte[] output=new byte[16*4096];
+            while(start<length){ExportCheck(stop);byte[] request=new byte[16];Buffer.BlockCopy(BitConverter.GetBytes(start),0,request,0,8);Buffer.BlockCopy(BitConverter.GetBytes(length-start),0,request,8,8);int returned;
+                bool ok=DeviceIoControl(input.SafeFileHandle,0x940cf,request,16,output,output.Length,out returned,IntPtr.Zero);int error=Marshal.GetLastWin32Error();if(!ok&&error!=234)throw new IOException("Cannot enumerate sparse import data: "+error);
+                if(returned%16!=0)throw new IOException("Invalid sparse-file range list.");if(returned==0)break;
+                long next=start;
+                for(int p=0;p<returned;p+=16){long offset=BitConverter.ToInt64(output,p),count=BitConverter.ToInt64(output,p+8);if(offset<start||count<=0||offset>length-count)throw new IOException("Invalid sparse-file range.");next=offset+count;
+                    for(long number=(target.fsBase+offset)/target.grain;number<=(target.fsBase+offset+count-1)/target.grain;number++){
+                        if(number==last)continue;last=number;ExportCheck(stop);long virtualStart=number*target.grain,low=Math.Max(virtualStart,target.fsBase),high=Math.Min(virtualStart+target.grain,target.fsBase+length);
+                        byte[] before=target.Read(virtualStart,(int)Math.Min(target.grain,target.capacity-virtualStart)),after=(byte[])before.Clone();input.Position=low-target.fsBase;int wanted=(int)(high-low),done=0;
+                        while(done<wanted){int n=input.Read(after,(int)(low-virtualStart)+done,wanted-done);if(n==0)throw new EndOfStreamException();done+=n;}
+                        bool changed=false;for(int i=0;i<before.Length;i++)if(before[i]!=after[i]){changed=true;break;}if(changed)target.PutGrain(number,after);
+                    }
+                }if(next<=start)throw new IOException("Sparse-file range query did not advance.");start=next;if(ok)break;
+            }target.file.Flush(true);
+        }
+    }
+    public string[] ImportRemovalList(string package){
+        var result=new List<string>();foreach(string root in new[]{"data/"+package,"user_de/0/"+package,"media/0/Android/data/"+package,"media/0/Android/obb/"+package,"media/0/Android/media/"+package}){
+            try{uint number=ExportResolve(root,0);ImportRemoval(number,root,result,new HashSet<uint>(),0);}catch(FileNotFoundException){}
+        }return result.ToArray();
+    }
+    void ImportRemoval(uint number,string path,List<string> result,HashSet<uint> active,int depth){
+        if(depth>128)throw new IOException("Template app data is too deeply nested.");int kind=U16(Inode(number),0)&0xf000;
+        if(kind==0x4000){if(!active.Add(number))throw new IOException("Template app data contains a directory cycle.");foreach(var child in ExportChildren(number))ImportRemoval(child.Inode,path+"/"+child.Name,result,active,depth+1);active.Remove(number);}
+        result.Add((kind==0x4000?"rmdir ":"rm ")+LauncherImportArchive.Quote("/"+path));
+    }
+    public long[] ImportOwners(string package){byte[] node=Inode(ExportResolve("data/"+package,0));if((U16(node,0)&0xf000)!=0x4000)throw new IOException("Initialize both apps in LDPlayer 0 once before importing.");return new[]{(long)U16(node,2)+(long)U16(node,120)*65536,(long)U16(node,24)+(long)U16(node,122)*65536};}
+    public bool ImportPathExists(string path){try{ExportResolve(path,0);return true;}catch(FileNotFoundException){return false;}}
+    public void VerifyImported(LauncherImportEntry[] entries,string package,long uid,long gid,string stop){
+        long sourceUid=-1,sourceGid=-1;foreach(var e in entries)if(e.Path=="data/"+package){sourceUid=e.Uid;sourceGid=e.Gid;}
+        foreach(var e in entries){ExportCheck(stop);uint number=ExportResolveWithoutFinalLink(e.Path);byte[] inode=Inode(number);int kind=U16(inode,0)&0xf000;int expected=e.Type=='5'?0x4000:e.Type=='2'?0xa000:0x8000;
+            if(kind!=expected||(U16(inode,0)&0xfff)!=(e.Mode&0xfff))throw new IOException("Imported entry type/permissions differ: "+e.Path);
+            long actualUid=U16(inode,2)+(long)U16(inode,120)*65536,actualGid=U16(inode,24)+(long)U16(inode,122)*65536;
+            if(actualUid!=(e.Uid==sourceUid?uid:e.Uid)||actualGid!=(e.Gid==sourceGid?gid:e.Gid))throw new IOException("Imported ownership differs: "+e.Path);
+            if(e.Type=='2'){if(new UTF8Encoding(false,true).GetString(Data(number))!=e.Link)throw new IOException("Imported symbolic link differs.");}
+            else if(e.Type=='0')using(var sha=SHA256.Create())using(var sink=new ImportHashStream(sha)){long size=U32(inode,4)+(long)U32(inode,108)*4294967296L;if(size!=e.Size)throw new IOException("Imported file length differs: "+e.Path);ExportFile(number,inode,size,new ExportState{Output=sink,Stop=stop});sha.TransformFinalBlock(new byte[0],0,0);if(BitConverter.ToString(sha.Hash).Replace("-","")!=e.Hash)throw new IOException("Imported file content differs: "+e.Path);}
+        }
+    }
+    uint ExportResolveWithoutFinalLink(string path){int slash=path.LastIndexOf('/');return Child(ExportResolve(path.Substring(0,slash),0),path.Substring(slash+1));}
+    sealed class ImportHashStream:Stream{readonly HashAlgorithm hash;public ImportHashStream(HashAlgorithm h){hash=h;}public override void Write(byte[] b,int o,int n){hash.TransformBlock(b,o,n,b,o);}public override bool CanRead{get{return false;}}public override bool CanSeek{get{return false;}}public override bool CanWrite{get{return true;}}public override long Length{get{throw new NotSupportedException();}}public override long Position{get{throw new NotSupportedException();}set{throw new NotSupportedException();}}public override void Flush(){}public override int Read(byte[] b,int o,int n){throw new NotSupportedException();}public override long Seek(long o,SeekOrigin s){throw new NotSupportedException();}public override void SetLength(long n){throw new NotSupportedException();}}
+}
+public static class LauncherImportArchive {
+    public static string Quote(string value){if(value.IndexOfAny(new[]{'\0','\r','\n','"','\\'})>=0)throw new IOException("An import path contains unsupported control or quoting characters.");return "\""+value+"\"";}
+    static string Text(byte[] b,int p,int n){return new UTF8Encoding(false,true).GetString(b,p,n).TrimEnd('\0');}
+    static long Octal(byte[] b,int p,int n){string value=Encoding.ASCII.GetString(b,p,n).Trim('\0',' ');return value.Length==0?0:Convert.ToInt64(value,8);}
+    static void Exact(Stream s,byte[] b,int count){int done=0;while(done<count){int n=s.Read(b,done,count-done);if(n==0)throw new EndOfStreamException("The app-data archive is incomplete.");done+=n;}}
+    static string Normalize(string path,string package){
+        path=path.TrimEnd('/');Quote(path);if(path.StartsWith("/",StringComparison.Ordinal)||path.Length>32768)throw new IOException("Unsafe archive path.");foreach(string part in path.Split('/'))if(part==""||part=="."||part=="..")throw new IOException("Unsafe archive path.");
+        foreach(string root in new[]{"data/","user/0/","user_de/0/","media/0/Android/data/","media/0/Android/media/","media/0/Android/obb/"}){string allowed=root+package;if(path==allowed||path.StartsWith(allowed+"/",StringComparison.Ordinal)){if(root=="user/0/")return "data/"+package+path.Substring(allowed.Length);return path;}}
+        throw new IOException("Archive contains a path outside the selected app: "+path);
+    }
+    public static LauncherImportEntry[] Prepare(string archive,string package,string destination,string stop){
+        if(!System.Text.RegularExpressions.Regex.IsMatch(package,@"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$"))throw new IOException("Invalid import package name.");
+        var result=new List<LauncherImportEntry>();var paths=new Dictionary<string,char>(StringComparer.Ordinal);string longName=null,longLink=null;bool end=false;
+        using(var input=File.OpenRead(archive)){
+            byte[] header=new byte[512],buffer=new byte[1048576];
+            while(input.Position<input.Length){if(File.Exists(stop))throw new OperationCanceledException("Import cancelled.");Exact(input,header,512);bool zero=true;foreach(byte value in header)if(value!=0){zero=false;break;}if(zero){end=true;break;}
+                long checksum=0;for(int i=0;i<512;i++)checksum+=(i>=148&&i<156)?32:header[i];if(checksum!=Octal(header,148,8))throw new IOException("Archive header checksum differs.");
+                long size=Octal(header,124,12);if(size<0||size>input.Length-input.Position)throw new IOException("Invalid archive file size.");char type=(char)header[156];
+                if(type=='L'||type=='K'){if(size>131072)throw new IOException("Archive name is too long.");byte[] name=new byte[(int)size];Exact(input,name,name.Length);string value=new UTF8Encoding(false,true).GetString(name).TrimEnd('\0');if(type=='L')longName=value;else longLink=value;}
+                else{
+                    if(type=='\0')type='0';if(type!='0'&&type!='2'&&type!='5')throw new IOException("Unsupported archive entry type.");if(type!='0'&&size!=0)throw new IOException("Invalid directory/link archive size.");
+                    string name=longName??Text(header,0,100);if(longName==null){string prefix=Text(header,345,155);if(prefix.Length>0)name=prefix+"/"+name;}name=Normalize(name,package);string link=longLink??Text(header,157,100);longName=null;longLink=null;if(type=='2')Quote(link);
+                    if(paths.ContainsKey(name))throw new IOException("Repeated archive entry.");paths.Add(name,type);
+                    var e=new LauncherImportEntry{Path=name,Type=type,Size=size,Link=link,Mode=(int)Octal(header,100,8),Uid=Octal(header,108,8),Gid=Octal(header,116,8),Modified=Octal(header,136,12)};
+                    if(type=='0'){
+                        e.Content=System.IO.Path.Combine(destination,result.Count.ToString("D8")+".bin");using(var output=new FileStream(e.Content,FileMode.CreateNew,FileAccess.Write,FileShare.None))using(var sha=SHA256.Create()){
+                            for(long left=size;left>0;){if(File.Exists(stop))throw new OperationCanceledException("Import cancelled.");int count=(int)Math.Min(left,buffer.Length);Exact(input,buffer,count);output.Write(buffer,0,count);sha.TransformBlock(buffer,0,count,buffer,0);left-=count;}sha.TransformFinalBlock(new byte[0],0,0);e.Hash=BitConverter.ToString(sha.Hash).Replace("-","");output.Flush(true);
+                        }
+                    }result.Add(e);if(result.Count>1000000)throw new IOException("Archive has too many entries.");
+                }
+                long padding=(512-size%512)%512;if(input.Position>input.Length-padding)throw new IOException("Archive padding is incomplete.");input.Position+=padding;
+            }
+        }
+        if(!end||longName!=null||longLink!=null||!paths.ContainsKey("data/"+package)||paths["data/"+package]!='5')throw new IOException("Archive has no complete app-data root.");
+        foreach(var e in result){string parent=e.Path;while(parent.LastIndexOf('/')>0){parent=parent.Substring(0,parent.LastIndexOf('/'));char kind;if(paths.TryGetValue(parent,out kind)&&kind!='5')throw new IOException("Archive places files beneath a non-directory.");}}
+        return result.ToArray();
     }
 }
 
@@ -6559,7 +7026,7 @@ function Invoke-LauncherCloseRunningInstances {
 }
 
 function Start-LauncherUiStopAndClose {
-    if($Ui.ExportTask){throw 'Wait for app-data export to finish or cancel it first.'}
+    if($Ui.ExportTask -or $Ui.ImportTask){throw 'Wait for app-data export/import to finish or cancel it first.'}
     if($Ui.ForceClosePending -or $Ui.ForceCloseTask){return}
     $Ui.CloseCancelPath=Join-Path ([IO.Path]::GetTempPath()) ('launcher-close-'+[guid]::NewGuid().ToString('N')+'.stop')
     $Ui.CloseCancelRequested=$false;$Ui.CloseInstances=$true;$Ui.ForceClosePending=$true
@@ -6571,7 +7038,7 @@ function Start-LauncherUiStopAndClose {
 }
 
 function Confirm-LauncherUiForceClose {
-    if($Ui.ExportTask){throw 'Wait for app-data export to finish or cancel it first.'}
+    if($Ui.ExportTask -or $Ui.ImportTask){throw 'Wait for app-data export/import to finish or cancel it first.'}
     if($Ui.ForceClosePending -or $Ui.ForceCloseTask){return}
     $message="Force close ALL running dnplayer.exe, ld9boxheadless.exe, ld9BoxSVC.exe and adb.exe processes?`r`n`r`nThis affects every LDPlayer instance, including excluded instances. Unsaved app progress may be lost.`r`n`r`nThe tool will stop its workers and finish any active disk operation before force closing these processes."
     $answer=[Windows.Forms.MessageBox]::Show($Ui.Form,$message,'Force close LDPlayer',[Windows.Forms.MessageBoxButtons]::YesNo,[Windows.Forms.MessageBoxIcon]::Warning,[Windows.Forms.MessageBoxDefaultButton]::Button2)
@@ -6653,7 +7120,7 @@ function Get-LauncherWindowLayoutSettings {
 }
 
 function Start-LauncherUiWindowArrangement {
-    if($Ui.ExportTask){throw 'Wait for app-data export to finish or cancel it first.'}
+    if($Ui.ExportTask -or $Ui.ImportTask){throw 'Wait for app-data export/import to finish or cancel it first.'}
     if($Ui.ForceClosePending -or $Ui.ForceCloseTask){throw 'Wait for force close to finish.'}
     if($Ui.ArrangeTask){return}
     $busy=($Ui.Process -and -not $Ui.Process.HasExited) -or (Test-LauncherRunning $Ui.Directory)
@@ -6931,6 +7398,7 @@ function Get-LauncherResetSettings {
 function Assert-LauncherResetNotPending {
     param([string]$Directory)
     if([IO.File]::Exists((Join-Path $Directory 'launcher-reset.pending.json'))){throw 'The previous reset did not finish. Use Reset emulators again to finish rebuilding before starting the tool.'}
+    if([IO.File]::Exists((Join-Path $Directory 'launcher-import.pending.json'))){throw 'An app-data import is incomplete. Use Import app data with its original export to resume.'}
 }
 
 function Invoke-LauncherResetNative {
@@ -7330,7 +7798,7 @@ function Invoke-LauncherGeneralReset {
 }
 
 function Confirm-LauncherUiReset {
-    if($Ui.ExportTask){throw 'Wait for app-data export to finish or cancel it first.'}
+    if($Ui.ExportTask -or $Ui.ImportTask){throw 'Wait for app-data export/import to finish or cancel it first.'}
     if($Ui.ForceClosePending -or $Ui.ForceCloseTask){throw 'Wait for force close to finish.'}
     if(($Ui.Process -and -not $Ui.Process.HasExited) -or (Test-LauncherRunning $Ui.Directory)){throw 'Stop the tool before creating emulator copies.'}
     if($Ui.ArrangeTask){throw 'Wait for window arrangement to finish.'}
@@ -7413,7 +7881,7 @@ function New-LauncherWorkerStartInfo {
 
 function Start-LauncherUiRun {
     param([ValidateSet('Run','Reset')][string]$Operation='Run')
-    if($Ui.ExportTask){throw 'Wait for app-data export to finish or cancel it first.'}
+    if($Ui.ExportTask -or $Ui.ImportTask){throw 'Wait for app-data export/import to finish or cancel it first.'}
     if($Ui.ForceClosePending -or $Ui.ForceCloseTask){throw 'Wait for force close to finish.'}
     if($Ui.Process -and -not $Ui.Process.HasExited){throw 'The previous run is still stopping. Wait until the status says Stopped.'}
     if(Test-LauncherRunning $Ui.Directory){throw 'The tool is already running from this folder.'}
@@ -7510,7 +7978,7 @@ function Update-LauncherUi {
     Complete-LauncherUiForceClose
     if($Ui.OutputSink){Add-LauncherUiLog ($Ui.OutputSink.Drain())}
     $ownRunning=$Ui.Process -and -not $Ui.Process.HasExited
-    $busy=[bool]($ownRunning -or (-not $Ui.ExportTask -and (Test-LauncherRunning $Ui.Directory)))
+    $busy=[bool]($ownRunning -or (-not $Ui.ExportTask -and -not $Ui.ImportTask -and (Test-LauncherRunning $Ui.Directory)))
     $forceBusy=[bool]($Ui.ForceClosePending -or $Ui.ForceCloseTask)
     if($busy -and -not $Ui.LastWasBusy){$null=$Ui.Settings.EndEdit()}
     Set-LauncherUiProperty $Ui.Settings ReadOnly ([bool]($busy -or $forceBusy))
@@ -7781,10 +8249,14 @@ function Show-LauncherUi {
     $exportData=New-Object LauncherDarkButton;$Ui.ExportData=$exportData;$exportData.Text='Export app data'
     $exportData.Size=[Drawing.Size]::new(142,36);$exportData.Margin=[Windows.Forms.Padding]::new(0,4,8,4);$actions.Controls.Add($exportData)
     $exportData.Add_Click({try{Start-LauncherUiAppDataExport}catch{Add-LauncherUiLog ($_.Exception.Message+"`r`n");[Windows.Forms.MessageBox]::Show($Ui.Form,$_.Exception.Message,'App-data export',[Windows.Forms.MessageBoxButtons]::OK,[Windows.Forms.MessageBoxIcon]::Warning)|Out-Null}})
+    $importData=New-Object LauncherDarkButton;$Ui.ImportData=$importData;$importData.Text='Import app data'
+    $importData.Size=[Drawing.Size]::new(142,36);$importData.Margin=[Windows.Forms.Padding]::new(0,4,8,4);$actions.Controls.Add($importData)
+    $importData.Add_Click({try{Start-LauncherUiAppDataImport}catch{Add-LauncherUiLog ($_.Exception.Message+"`r`n");Show-LauncherAppDataNotice $_.Exception.Message 'App-data import' -Failure}})
     $actions.Add_SizeChanged({if($Ui.Form.IsHandleCreated -and -not $Ui.Form.IsDisposed){$null=$Ui.Form.BeginInvoke([Action]{Update-LauncherUiToolbarHeight})}})
     $form.Add_Shown({Update-LauncherUiInputSizes;Update-LauncherUiToolbarHeight});$form.Add_Resize({Update-LauncherUiInputSizes;Update-LauncherUiToolbarHeight})
     $form.Add_FormClosing({
         param($sender,$event)
+        if($Ui.ImportTask){$event.Cancel=$true;[IO.File]::WriteAllText($Ui.ImportTask.StopPath,'stop');return}
         if($Ui.ExportTask){$event.Cancel=$true;[IO.File]::WriteAllText($Ui.ExportTask.StopPath,'stop');Add-LauncherUiLog 'Cancelling app-data export. Close the launcher after it finishes.';return}
         if($Ui.ForceClosePending -or $Ui.ForceCloseTask){$event.Cancel=$true;[Windows.Forms.MessageBox]::Show('Wait for the current instance-close operation to finish before closing the launcher.','Closing LDPlayer')|Out-Null;return}
         $busy=($Ui.Process -and -not $Ui.Process.HasExited) -or (Test-LauncherRunning $Ui.Directory)
