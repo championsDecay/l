@@ -21,12 +21,46 @@ powershell.exe -NoProfile -STA -NonInteractive %flowWindow% -Command "$content =
 set "flowExit=%ERRORLEVEL%"
 if not "%flowExit%"=="0" pause
 exit /b %flowExit%
-:LAUNCHER_POWERSHELLfunction Get-LauncherOfflineToolError {
-    param($Result,[string]$Step)
-    $detail=([string]$Result.Error+"`n"+[string]$Result.Output).Trim()
-    Write-Host ("$Step (exit $($Result.ExitCode)).`r`n$detail")
-    if($detail.Length -gt 800){$detail=$detail.Substring($detail.Length-800)+"`r`nFull details are in the live log."}
-    return "$Step (exit $($Result.ExitCode)).`r`n$detail"
+:LAUNCHER_POWERSHELLfunction Complete-LauncherUiAppDataImport {
+    $task=$Ui.ImportTask;if(-not $task -or $task.Completing){return}
+    foreach($entry in @($task.Worker.Streams.Information.ReadAll())){if($entry.MessageData){Add-LauncherUiLog ([string]$entry.MessageData+"`r`n")}}
+    if(-not $task.Handle.IsCompleted){return};$task.Completing=$true
+    try{$result=@($task.Worker.EndInvoke($task.Handle));if($task.Worker.Streams.Error.Count){throw $task.Worker.Streams.Error[0].Exception};if(-not $result.Count -or -not $result[-1].Emulators){throw 'Import returned no completed result.'};$message="Imported $($result[-1].Apps) apps into $($result[-1].Emulators) new emulators. Root is OFF; all instances remain closed.";Add-LauncherUiLog ($message+"`r`n");Read-LauncherUiSettings;Read-LauncherUiAccounts;Show-LauncherAppDataNotice $message 'App-data import complete'}
+    catch{$message='Import did not finish: '+(Get-LauncherImportFailureMessage $_)+'. Select the same export to resume.';Add-LauncherUiLog ($message+"`r`n");Show-LauncherAppDataNotice $message 'App-data import' -Failure}
+    finally{$task.Worker.Dispose();if([IO.File]::Exists($task.StopPath)){[IO.File]::Delete($task.StopPath)};$Ui.ImportTask=$null;Set-LauncherUiProperty $Ui.ImportData Text 'Import app data'}
+}
+function Start-LauncherUiAppDataExport {
+    if($Ui.ImportTask){throw 'Wait for app-data import to finish or cancel it first.'}
+    if($Ui.ExportTask){[IO.File]::WriteAllText($Ui.ExportTask.StopPath,'stop');Set-LauncherUiProperty $Ui.ExportData Text 'Cancelling export...';Set-LauncherUiProperty $Ui.ExportData Enabled $false;return}
+    if(($Ui.Process -and -not $Ui.Process.HasExited) -or (Test-LauncherRunning $Ui.Directory) -or $Ui.ForceClosePending -or $Ui.ForceCloseTask -or $Ui.ArrangeTask){throw 'Stop the tool and wait for other operations before exporting app data.'}
+    $settings=Read-FlowConfig $Ui.ConfigPath
+    $text=[IO.File]::ReadAllText($Ui.LauncherPath);$marker=':LAUNCHER_'+'POWERSHELL';$tokens=$null;$errors=$null
+    $ast=[Management.Automation.Language.Parser]::ParseInput($text.Substring($text.LastIndexOf($marker)+$marker.Length),[ref]$tokens,[ref]$errors)
+    if($errors.Count){throw 'The launcher could not prepare the export worker.'}
+    $definitions=$ast.FindAll({param($n)$n -is [Management.Automation.Language.FunctionDefinitionAst]},$true).Extent.Text -join "`n"
+    $worker=[Management.Automation.PowerShell]::Create();$stop=Join-Path ([IO.Path]::GetTempPath()) ('launcher-export-'+[guid]::NewGuid().ToString('N')+'.stop')
+    try{
+        $code='param($Definitions,$Settings,$StopPath) $ErrorActionPreference="Stop"; . ([scriptblock]::Create($Definitions)); $Config=$Settings; Initialize-OfflineDiskNative; Invoke-LauncherAppDataExport $Settings $StopPath'
+        $null=$worker.AddScript($code).AddArgument($definitions).AddArgument($settings).AddArgument($stop)
+        $handle=$worker.BeginInvoke();$Ui.ExportTask=@{Worker=$worker;Handle=$handle;StopPath=$stop}
+        Set-LauncherUiProperty $Ui.ExportData Text 'Cancel export'
+        if($Ui.Tabs){$Ui.Tabs.SelectedTab=$Ui.LogTab}
+        Add-LauncherUiLog "Exporting login data and preferences from saved backups; known game assets are excluded.`r`n"
+        Update-LauncherUi
+    }catch{$worker.Dispose();throw}
+}
+function Receive-LauncherOfflineToolFile {
+    param([string]$Uri,[string]$Destination,[string]$StopPath)
+    $client=[Net.WebClient]::new()
+    try{
+        $job=$client.DownloadFileTaskAsync($Uri,$Destination);$watch=[Diagnostics.Stopwatch]::StartNew()
+        while(-not $job.IsCompleted){
+            if([IO.File]::Exists($StopPath)){$client.CancelAsync();throw [OperationCanceledException]::new('Portable tool download cancelled. No emulator was changed.')}
+            if($watch.Elapsed.TotalSeconds -gt 60){$client.CancelAsync();throw 'Portable tool download timed out. No emulator was changed.'}
+            Start-Sleep -Milliseconds 100
+        }
+        $null=$job.GetAwaiter().GetResult()
+    }finally{$client.Dispose()}
 }
 function Initialize-LauncherOfflineImportTools {
     param($Settings,[string]$StopPath)
@@ -159,25 +193,79 @@ function Initialize-LauncherOfflineImportTools {
     if($version.ExitCode -or ($version.Output+$version.Error) -notmatch 'debugfs 1[.]44[.]5'){throw 'The portable filesystem tool is incompatible with this PC.'}
     return $tools
 }
-function Start-LauncherUiAppDataExport {
-    if($Ui.ImportTask){throw 'Wait for app-data import to finish or cancel it first.'}
-    if($Ui.ExportTask){[IO.File]::WriteAllText($Ui.ExportTask.StopPath,'stop');Set-LauncherUiProperty $Ui.ExportData Text 'Cancelling export...';Set-LauncherUiProperty $Ui.ExportData Enabled $false;return}
-    if(($Ui.Process -and -not $Ui.Process.HasExited) -or (Test-LauncherRunning $Ui.Directory) -or $Ui.ForceClosePending -or $Ui.ForceCloseTask -or $Ui.ArrangeTask){throw 'Stop the tool and wait for other operations before exporting app data.'}
-    $settings=Read-FlowConfig $Ui.ConfigPath
-    $text=[IO.File]::ReadAllText($Ui.LauncherPath);$marker=':LAUNCHER_'+'POWERSHELL';$tokens=$null;$errors=$null
-    $ast=[Management.Automation.Language.Parser]::ParseInput($text.Substring($text.LastIndexOf($marker)+$marker.Length),[ref]$tokens,[ref]$errors)
-    if($errors.Count){throw 'The launcher could not prepare the export worker.'}
-    $definitions=$ast.FindAll({param($n)$n -is [Management.Automation.Language.FunctionDefinitionAst]},$true).Extent.Text -join "`n"
-    $worker=[Management.Automation.PowerShell]::Create();$stop=Join-Path ([IO.Path]::GetTempPath()) ('launcher-export-'+[guid]::NewGuid().ToString('N')+'.stop')
+function Get-LauncherAppImportPlan {
+    param($Settings,[string]$ExportDirectory)
+    $root=[IO.Path]::GetFullPath($ExportDirectory).TrimEnd('\');Assert-InstanceReplacementDirectory $root ([IO.Path]::GetPathRoot($root))
+    $launcher=[IO.Path]::GetDirectoryName($Settings.ConfigFilePath)
+    foreach($folder in @('backup','restore','app-data')){$cleared=[IO.Path]::GetFullPath((Join-Path $launcher $folder));if($root -ieq $cleared -or $root.StartsWith($cleared+'\',[StringComparison]::OrdinalIgnoreCase)){throw 'Keep the selected export outside backup, restore and app-data because import resets those folders.'}}
+    $path=Join-Path $root 'export.json';Assert-InstanceReplacementDirectory $path $root
+    if(-not [IO.File]::Exists($path)){throw 'Select a completed app-data-export folder containing export.json.'}
+    $manifest=ConvertFrom-Json ([IO.File]::ReadAllText($path))
+    $recover=$manifest.State -ceq 'Incomplete' -and [bool]$manifest.CompletedUtc -and [IO.Path]::GetFileName($root).EndsWith('.incomplete',[StringComparison]::OrdinalIgnoreCase)
+    if(($manifest.State -cne 'Complete' -and -not $recover) -or $manifest.Kind -notin @('EmulatorAppDataExport','CurrentEmulatorAppDataExport') -or $manifest.Version -notin @(1,2,3)){throw 'This export is incomplete or unsupported.'}
+    $groups=@{};$seen=@{}
+    foreach($app in $manifest.Apps){
+        if([string]$app.EmulatorId -notmatch '^(0|[1-9][0-9]{0,8})$' -or $Settings.GamePackages -notcontains [string]$app.Package){throw 'Exported IDs/packages do not match this launcher configuration.'}
+        $id=[int]$app.EmulatorId;$package=[string]$app.Package;$key="$id/$package";$relative="$key/app-data.tar"
+        if($seen.ContainsKey($key) -or [string]$app.Archive -cne $relative -or [string]$app.Sha256 -notmatch '^[A-Fa-f0-9]{64}$'){throw 'Export contains duplicate or invalid archive records.'}
+        $seen[$key]=$true;$archive=Join-Path $root $relative;Assert-InstanceReplacementDirectory $archive $root
+        if(-not [IO.File]::Exists($archive)){throw "Exported archive is missing: $relative"}
+        if(-not $groups.ContainsKey($id)){$groups[$id]=@()}
+        $groups[$id]+=@{Package=$package;Archive=$archive;Hash=[string]$app.Sha256}
+    }
+    if(-not $groups.Count -or $groups.Count -gt 1000){throw 'The export must contain between 1 and 1000 emulators.'}
+    $plans=@();$target=0
+    foreach($id in @($groups.Keys|Sort-Object)){if($groups[$id].Count -ne $Settings.GamePackages.Count){throw "Export $id does not contain both configured apps."};$target++;$plans+=@{SourceId=$id;TargetId=$target;Apps=$groups[$id];Done=$false;Phase='Pending';Hashes=@{}}}
+    if($recover){
+        if(((@($manifest.EmulatorIds|ForEach-Object{[int]$_}|Sort-Object) -join ',') -cne (@($groups.Keys|Sort-Object) -join ',')) -or ((@($manifest.Packages|Sort-Object) -join ',') -cne (@($Settings.GamePackages|Sort-Object) -join ','))){throw 'The old export has missing or inconsistent app records. It cannot be recovered.'}
+        foreach($row in $plans){foreach($app in $row.Apps){if((Get-FileHash -LiteralPath $app.Archive).Hash -ine $app.Hash){throw 'An archive in the old export failed verification. It was left incomplete.'}}}
+        $manifest.State='Complete';$manifest|Add-Member NoteProperty RecoveredUtc ([datetime]::UtcNow.ToString('o')) -Force;$manifest|Add-Member NoteProperty Error '' -Force
+        Write-TemplateStageManifest $path $manifest
+    }
+    return @{Directory=$root;ManifestHash=(Get-FileHash -LiteralPath $path).Hash;Plans=$plans;Recovered=$recover}
+}
+function Get-LauncherOfflineToolError {
+    param($Result,[string]$Step)
+    $detail=([string]$Result.Error+"`n"+[string]$Result.Output).Trim()
+    Write-Host ("$Step (exit $($Result.ExitCode)).`r`n$detail")
+    if($detail.Length -gt 800){$detail=$detail.Substring($detail.Length-800)+"`r`nFull details are in the live log."}
+    return "$Step (exit $($Result.ExitCode)).`r`n$detail"
+}
+function Initialize-LauncherZstandardDecoder {
+    param([string]$Tools,[string]$Stage,$Expected,[string]$StopPath)
+    $decoder=Join-Path $Tools 'zstd.exe';$hash=[string]$Expected.Files.'zstd.exe'
+    if($hash -notmatch '^[A-Fa-f0-9]{64}$'){throw 'The Zstandard decoder hash is missing from this launcher.'}
+    if([IO.File]::Exists($decoder) -and (Get-FileHash -LiteralPath $decoder).Hash -ieq $hash){return $decoder}
+    Write-Host 'Preparing Zstandard decompressor...'
+    $zipPath=Join-Path $Stage 'zstd-v1.5.7-win64.zip'
+    Receive-LauncherOfflineToolFile 'https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-v1.5.7-win64.zip' $zipPath $StopPath
+    if((Get-FileHash -LiteralPath $zipPath).Hash -ine 'ACB4E8111511749DC7A3EBEDCA9B04190E37A17AFEB73F55D4425DBF0B90FAD9'){throw 'The standalone Zstandard package failed verification.'}
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $zip=[IO.Compression.ZipFile]::OpenRead($zipPath)
     try{
-        $code='param($Definitions,$Settings,$StopPath) $ErrorActionPreference="Stop"; . ([scriptblock]::Create($Definitions)); $Config=$Settings; Initialize-OfflineDiskNative; Invoke-LauncherAppDataExport $Settings $StopPath'
-        $null=$worker.AddScript($code).AddArgument($definitions).AddArgument($settings).AddArgument($stop)
-        $handle=$worker.BeginInvoke();$Ui.ExportTask=@{Worker=$worker;Handle=$handle;StopPath=$stop}
-        Set-LauncherUiProperty $Ui.ExportData Text 'Cancel export'
-        if($Ui.Tabs){$Ui.Tabs.SelectedTab=$Ui.LogTab}
-        Add-LauncherUiLog "Exporting login data and preferences from saved backups; known game assets are excluded.`r`n"
-        Update-LauncherUi
-    }catch{$worker.Dispose();throw}
+        $entry=$zip.GetEntry('zstd-v1.5.7-win64/zstd.exe')
+        if(-not $entry){throw 'The standalone Zstandard package has no supported decoder.'}
+        $temporary=Join-Path $Stage 'zstd.exe';[IO.Compression.ZipFileExtensions]::ExtractToFile($entry,$temporary,$true)
+        if((Get-FileHash -LiteralPath $temporary).Hash -ine $hash){throw 'The Zstandard decoder failed verification.'}
+        [IO.File]::Copy($temporary,$decoder,$true)
+    }finally{$zip.Dispose()}
+    return $decoder
+}
+function Show-LauncherAppDataNotice {
+    param([string]$Message,[string]$Title,[switch]$Failure)
+    $icon=if($Failure){[Windows.Forms.MessageBoxIcon]::Warning}else{[Windows.Forms.MessageBoxIcon]::Information}
+    [Windows.Forms.MessageBox]::Show($Ui.Form,$Message,$Title,[Windows.Forms.MessageBoxButtons]::OK,$icon)|Out-Null
+}
+function Expand-LauncherOfflineToolPackage {
+    param([string]$Seven,[string]$Archive,[string]$Layer,[string]$Tools,[string]$Stage,$Expected,[string]$PackagePath,[string]$PackageName,[string]$StopPath)
+    $tar=Join-Path $Layer 'package.tar';$format=[IO.Path]::GetExtension($PackagePath).ToLowerInvariant()
+    if($format -eq '.xz'){$result=Invoke-LauncherOfflineTool $Seven @('x','-y','-txz',('-o'+$Layer),$Archive) $Stage $StopPath}
+    elseif($format -eq '.zst'){$decoder=Initialize-LauncherZstandardDecoder $Tools $Stage $Expected $StopPath;$result=Invoke-LauncherOfflineTool $decoder @('-d','-f','--no-progress','-o',$tar,$Archive) $Stage $StopPath}
+    else{throw "Unsupported portable package format for $PackageName : $format"}
+    if($result.ExitCode){throw (Get-LauncherOfflineToolError $result "Could not decompress $PackageName [$format]")}
+    if(-not [IO.File]::Exists($tar)){throw "Decompression returned no TAR file for $PackageName [$format]."}
+    $result=Invoke-LauncherOfflineTool $Seven @('e','-y',('-o'+$Tools),$tar,'usr/bin/*.dll','usr/sbin/debugfs.exe','usr/sbin/e2fsck.exe','usr/share/doc/e2fsprogs/NOTICE') $Stage $StopPath
+    if($result.ExitCode){throw (Get-LauncherOfflineToolError $result "Could not extract $PackageName")}
 }
 function Invoke-LauncherImportPackage {
     param($Settings,[string]$DiskPath,[string]$Package,[LauncherImportEntry[]]$Entries,[string]$Work,[string]$Tools,[string]$StopPath)
@@ -187,8 +275,7 @@ function Invoke-LauncherImportPackage {
     $disk=[LauncherOfflineDisk]::new($DiskPath)
     try{$owners=$disk.ImportOwners($Package);$removals=$disk.ImportRemovalList($Package);$disk.CreateEditablePartition($raw,$StopPath)}finally{$disk.Dispose()}
     $checker=Join-Path $Tools 'e2fsck.exe';$debug=Join-Path $Tools 'debugfs.exe'
-    $check=Invoke-LauncherOfflineTool $checker @('-p','-f',$raw) $Work $StopPath
-    if($check.ExitCode -gt 2){throw 'Template filesystem check failed. Its source was not changed.'}
+    Repair-LauncherImportFilesystemCopy $Tools $raw $Work $StopPath ('Template copy for '+$Package)
     $getContext='ea_get -f '+(& $quote $context)+' '+(& $quote ('/data/'+$Package))+' security.selinux'
     [IO.File]::WriteAllText($commands,$getContext+"`n",[Text.UTF8Encoding]::new($false))
     $label=Invoke-LauncherOfflineTool $debug @('-f',$commands,$raw) $Work $StopPath
@@ -228,8 +315,7 @@ function Invoke-LauncherImportPackage {
     [IO.File]::WriteAllText($commands,($lines -join "`n")+"`n",[Text.UTF8Encoding]::new($false))
     $result=Invoke-LauncherOfflineTool $debug @('-w','-f',$commands,$raw) $Work $StopPath
     if($result.ExitCode){throw 'The offline app-data write failed.'}
-    $check=Invoke-LauncherOfflineTool $checker @('-p','-f',$raw) $Work $StopPath
-    if($check.ExitCode -gt 2){throw 'The restored filesystem did not pass verification.'}
+    Repair-LauncherImportFilesystemCopy $Tools $raw $Work $StopPath ('Restored app data for '+$Package)
     $now=[IO.FileInfo]$DiskPath;if($now.Length -ne $sourceLength -or $now.LastWriteTimeUtc.Ticks -ne $sourceTicks){throw 'The target disk changed while import was preparing. Keep every emulator closed and resume this import.'}
     [LauncherOfflineDisk]::ApplyEditablePartition($DiskPath,$raw,$StopPath)
     $reader=[LauncherOfflineDisk]::new($DiskPath)
@@ -240,49 +326,6 @@ function Invoke-LauncherImportPackage {
         if(-not $actual.SetEquals($expected)){throw 'Old template app data remained or restored files were missing. This import was not marked complete.'}
     }finally{$reader.Dispose()}
     foreach($file in @($raw,$commands)+@($labels.Values)){if([IO.File]::Exists($file)){[IO.File]::Delete($file)}}
-}
-function Invoke-LauncherOfflineTool {
-    param([string]$File,[string[]]$Arguments,[string]$Directory,[string]$StopPath,[int]$Timeout=300)
-    $info=[Diagnostics.ProcessStartInfo]::new();$info.FileName=$File;$info.Arguments=(@($Arguments|ForEach-Object{ConvertTo-NativeArgument $_}) -join ' ')
-    $info.WorkingDirectory=$Directory;$info.UseShellExecute=$false;$info.CreateNoWindow=$true;$info.RedirectStandardOutput=$true;$info.RedirectStandardError=$true
-    $info.EnvironmentVariables['PATH']=[IO.Path]::GetDirectoryName($File)+';'+$env:PATH;$info.EnvironmentVariables['LC_ALL']='C.UTF-8'
-    $process=[Diagnostics.Process]::new();$process.StartInfo=$info
-    try{
-        if(-not $process.Start()){throw 'The offline filesystem tool could not start.'}
-        $output=$process.StandardOutput.ReadToEndAsync();$errors=$process.StandardError.ReadToEndAsync();$watch=[Diagnostics.Stopwatch]::StartNew()
-        while(-not $process.WaitForExit(100)){
-            if([IO.File]::Exists($StopPath)){try{$process.Kill();$process.WaitForExit()}catch{};throw [OperationCanceledException]::new('Import stopped. The incomplete copy remains blocked from normal startup.')}
-            if($watch.Elapsed.TotalSeconds -gt $Timeout){try{$process.Kill();$process.WaitForExit()}catch{};throw 'The offline filesystem operation timed out. Import remains incomplete.'}
-        }
-        return @{ExitCode=$process.ExitCode;Output=$output.GetAwaiter().GetResult();Error=$errors.GetAwaiter().GetResult()}
-    }finally{$process.Dispose()}
-}
-function Complete-LauncherUiAppDataExport {
-    $task=$Ui.ExportTask;if(-not $task -or $task.Completing){return}
-    foreach($entry in @($task.Worker.Streams.Information.ReadAll())){if($entry.MessageData){Add-LauncherUiLog ([string]$entry.MessageData+"`r`n")}}
-    if(-not $task.Handle.IsCompleted){return}
-    $task.Completing=$true
-    try{
-        $result=@($task.Worker.EndInvoke($task.Handle))
-        if($task.Worker.Streams.Error.Count){throw $task.Worker.Streams.Error[0].Exception}
-        if(-not $result.Count -or -not $result[-1].Directory){throw 'The exporter returned no completed output folder.'}
-        $export=$result[-1];$message="Exported $($export.Apps) apps from $($export.Emulators) emulators.`r`n$($export.Directory)"
-        Add-LauncherUiLog ($message+"`r`n")
-        Show-LauncherAppDataNotice $message 'App-data export complete'
-    }catch{
-        $cancelled=[IO.File]::Exists($task.StopPath)
-        $message=if($cancelled){'App-data export cancelled. Partial output is kept and marked incomplete in export.json.'}else{'App-data export did not finish: '+$_.Exception.Message}
-        Add-LauncherUiLog ($message+"`r`n")
-        if(-not $cancelled){Show-LauncherAppDataNotice $message 'App-data export' -Failure}
-    }finally{
-        $task.Worker.Dispose();if([IO.File]::Exists($task.StopPath)){[IO.File]::Delete($task.StopPath)}
-        $Ui.ExportTask=$null;Set-LauncherUiProperty $Ui.ExportData Text 'Export app data';Set-LauncherUiProperty $Ui.ExportData Enabled $true
-    }
-}
-function Show-LauncherAppDataNotice {
-    param([string]$Message,[string]$Title,[switch]$Failure)
-    $icon=if($Failure){[Windows.Forms.MessageBoxIcon]::Warning}else{[Windows.Forms.MessageBoxIcon]::Information}
-    [Windows.Forms.MessageBox]::Show($Ui.Form,$Message,$Title,[Windows.Forms.MessageBoxButtons]::OK,$icon)|Out-Null
 }
 function Invoke-LauncherAppDataExport {
     param($Settings,[string]$StopPath)
@@ -351,36 +394,27 @@ function Invoke-LauncherAppDataExport {
         throw
     }finally{if($commitHeld){$commit.ReleaseMutex()};$commit.Dispose();if($held){$mutex.ReleaseMutex()};$mutex.Dispose()}
 }
-function Get-LauncherAppImportPlan {
-    param($Settings,[string]$ExportDirectory)
-    $root=[IO.Path]::GetFullPath($ExportDirectory).TrimEnd('\');Assert-InstanceReplacementDirectory $root ([IO.Path]::GetPathRoot($root))
-    $launcher=[IO.Path]::GetDirectoryName($Settings.ConfigFilePath)
-    foreach($folder in @('backup','restore','app-data')){$cleared=[IO.Path]::GetFullPath((Join-Path $launcher $folder));if($root -ieq $cleared -or $root.StartsWith($cleared+'\',[StringComparison]::OrdinalIgnoreCase)){throw 'Keep the selected export outside backup, restore and app-data because import resets those folders.'}}
-    $path=Join-Path $root 'export.json';Assert-InstanceReplacementDirectory $path $root
-    if(-not [IO.File]::Exists($path)){throw 'Select a completed app-data-export folder containing export.json.'}
-    $manifest=ConvertFrom-Json ([IO.File]::ReadAllText($path))
-    $recover=$manifest.State -ceq 'Incomplete' -and [bool]$manifest.CompletedUtc -and [IO.Path]::GetFileName($root).EndsWith('.incomplete',[StringComparison]::OrdinalIgnoreCase)
-    if(($manifest.State -cne 'Complete' -and -not $recover) -or $manifest.Kind -notin @('EmulatorAppDataExport','CurrentEmulatorAppDataExport') -or $manifest.Version -notin @(1,2,3)){throw 'This export is incomplete or unsupported.'}
-    $groups=@{};$seen=@{}
-    foreach($app in $manifest.Apps){
-        if([string]$app.EmulatorId -notmatch '^(0|[1-9][0-9]{0,8})$' -or $Settings.GamePackages -notcontains [string]$app.Package){throw 'Exported IDs/packages do not match this launcher configuration.'}
-        $id=[int]$app.EmulatorId;$package=[string]$app.Package;$key="$id/$package";$relative="$key/app-data.tar"
-        if($seen.ContainsKey($key) -or [string]$app.Archive -cne $relative -or [string]$app.Sha256 -notmatch '^[A-Fa-f0-9]{64}$'){throw 'Export contains duplicate or invalid archive records.'}
-        $seen[$key]=$true;$archive=Join-Path $root $relative;Assert-InstanceReplacementDirectory $archive $root
-        if(-not [IO.File]::Exists($archive)){throw "Exported archive is missing: $relative"}
-        if(-not $groups.ContainsKey($id)){$groups[$id]=@()}
-        $groups[$id]+=@{Package=$package;Archive=$archive;Hash=[string]$app.Sha256}
+function Complete-LauncherUiAppDataExport {
+    $task=$Ui.ExportTask;if(-not $task -or $task.Completing){return}
+    foreach($entry in @($task.Worker.Streams.Information.ReadAll())){if($entry.MessageData){Add-LauncherUiLog ([string]$entry.MessageData+"`r`n")}}
+    if(-not $task.Handle.IsCompleted){return}
+    $task.Completing=$true
+    try{
+        $result=@($task.Worker.EndInvoke($task.Handle))
+        if($task.Worker.Streams.Error.Count){throw $task.Worker.Streams.Error[0].Exception}
+        if(-not $result.Count -or -not $result[-1].Directory){throw 'The exporter returned no completed output folder.'}
+        $export=$result[-1];$message="Exported $($export.Apps) apps from $($export.Emulators) emulators.`r`n$($export.Directory)"
+        Add-LauncherUiLog ($message+"`r`n")
+        Show-LauncherAppDataNotice $message 'App-data export complete'
+    }catch{
+        $cancelled=[IO.File]::Exists($task.StopPath)
+        $message=if($cancelled){'App-data export cancelled. Partial output is kept and marked incomplete in export.json.'}else{'App-data export did not finish: '+$_.Exception.Message}
+        Add-LauncherUiLog ($message+"`r`n")
+        if(-not $cancelled){Show-LauncherAppDataNotice $message 'App-data export' -Failure}
+    }finally{
+        $task.Worker.Dispose();if([IO.File]::Exists($task.StopPath)){[IO.File]::Delete($task.StopPath)}
+        $Ui.ExportTask=$null;Set-LauncherUiProperty $Ui.ExportData Text 'Export app data';Set-LauncherUiProperty $Ui.ExportData Enabled $true
     }
-    if(-not $groups.Count -or $groups.Count -gt 1000){throw 'The export must contain between 1 and 1000 emulators.'}
-    $plans=@();$target=0
-    foreach($id in @($groups.Keys|Sort-Object)){if($groups[$id].Count -ne $Settings.GamePackages.Count){throw "Export $id does not contain both configured apps."};$target++;$plans+=@{SourceId=$id;TargetId=$target;Apps=$groups[$id];Done=$false;Phase='Pending';Hashes=@{}}}
-    if($recover){
-        if(((@($manifest.EmulatorIds|ForEach-Object{[int]$_}|Sort-Object) -join ',') -cne (@($groups.Keys|Sort-Object) -join ',')) -or ((@($manifest.Packages|Sort-Object) -join ',') -cne (@($Settings.GamePackages|Sort-Object) -join ','))){throw 'The old export has missing or inconsistent app records. It cannot be recovered.'}
-        foreach($row in $plans){foreach($app in $row.Apps){if((Get-FileHash -LiteralPath $app.Archive).Hash -ine $app.Hash){throw 'An archive in the old export failed verification. It was left incomplete.'}}}
-        $manifest.State='Complete';$manifest|Add-Member NoteProperty RecoveredUtc ([datetime]::UtcNow.ToString('o')) -Force;$manifest|Add-Member NoteProperty Error '' -Force
-        Write-TemplateStageManifest $path $manifest
-    }
-    return @{Directory=$root;ManifestHash=(Get-FileHash -LiteralPath $path).Hash;Plans=$plans;Recovered=$recover}
 }
 function Start-LauncherUiAppDataImport {
     if($Ui.ImportTask){[IO.File]::WriteAllText($Ui.ImportTask.StopPath,'stop');Set-LauncherUiProperty $Ui.ImportData Text 'Cancelling import...';return}
@@ -398,37 +432,6 @@ function Start-LauncherUiAppDataImport {
     $definitions=$ast.FindAll({param($node)$node -is [Management.Automation.Language.FunctionDefinitionAst]},$true).Extent.Text -join "`n"
     $worker=[Management.Automation.PowerShell]::Create();$stop=Join-Path ([IO.Path]::GetTempPath()) ('launcher-import-'+[guid]::NewGuid().ToString('N')+'.stop')
     try{$null=$worker.AddScript('param($Definitions,$Settings,$Selected,$Stop) $ErrorActionPreference="Stop";. ([scriptblock]::Create($Definitions));Invoke-LauncherAppDataImport $Settings $Selected $Stop').AddArgument($definitions).AddArgument($settings).AddArgument($selected).AddArgument($stop);$handle=$worker.BeginInvoke();$Ui.ImportTask=@{Worker=$worker;Handle=$handle;StopPath=$stop};Set-LauncherUiProperty $Ui.ImportData Text 'Cancel import';$Ui.Tabs.SelectedTab=$Ui.LogTab;Update-LauncherUi}catch{$worker.Dispose();throw}
-}
-function Expand-LauncherOfflineToolPackage {
-    param([string]$Seven,[string]$Archive,[string]$Layer,[string]$Tools,[string]$Stage,$Expected,[string]$PackagePath,[string]$PackageName,[string]$StopPath)
-    $tar=Join-Path $Layer 'package.tar';$format=[IO.Path]::GetExtension($PackagePath).ToLowerInvariant()
-    if($format -eq '.xz'){$result=Invoke-LauncherOfflineTool $Seven @('x','-y','-txz',('-o'+$Layer),$Archive) $Stage $StopPath}
-    elseif($format -eq '.zst'){$decoder=Initialize-LauncherZstandardDecoder $Tools $Stage $Expected $StopPath;$result=Invoke-LauncherOfflineTool $decoder @('-d','-f','--no-progress','-o',$tar,$Archive) $Stage $StopPath}
-    else{throw "Unsupported portable package format for $PackageName : $format"}
-    if($result.ExitCode){throw (Get-LauncherOfflineToolError $result "Could not decompress $PackageName [$format]")}
-    if(-not [IO.File]::Exists($tar)){throw "Decompression returned no TAR file for $PackageName [$format]."}
-    $result=Invoke-LauncherOfflineTool $Seven @('e','-y',('-o'+$Tools),$tar,'usr/bin/*.dll','usr/sbin/debugfs.exe','usr/sbin/e2fsck.exe','usr/share/doc/e2fsprogs/NOTICE') $Stage $StopPath
-    if($result.ExitCode){throw (Get-LauncherOfflineToolError $result "Could not extract $PackageName")}
-}
-function Initialize-LauncherZstandardDecoder {
-    param([string]$Tools,[string]$Stage,$Expected,[string]$StopPath)
-    $decoder=Join-Path $Tools 'zstd.exe';$hash=[string]$Expected.Files.'zstd.exe'
-    if($hash -notmatch '^[A-Fa-f0-9]{64}$'){throw 'The Zstandard decoder hash is missing from this launcher.'}
-    if([IO.File]::Exists($decoder) -and (Get-FileHash -LiteralPath $decoder).Hash -ieq $hash){return $decoder}
-    Write-Host 'Preparing Zstandard decompressor...'
-    $zipPath=Join-Path $Stage 'zstd-v1.5.7-win64.zip'
-    Receive-LauncherOfflineToolFile 'https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-v1.5.7-win64.zip' $zipPath $StopPath
-    if((Get-FileHash -LiteralPath $zipPath).Hash -ine 'ACB4E8111511749DC7A3EBEDCA9B04190E37A17AFEB73F55D4425DBF0B90FAD9'){throw 'The standalone Zstandard package failed verification.'}
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
-    $zip=[IO.Compression.ZipFile]::OpenRead($zipPath)
-    try{
-        $entry=$zip.GetEntry('zstd-v1.5.7-win64/zstd.exe')
-        if(-not $entry){throw 'The standalone Zstandard package has no supported decoder.'}
-        $temporary=Join-Path $Stage 'zstd.exe';[IO.Compression.ZipFileExtensions]::ExtractToFile($entry,$temporary,$true)
-        if((Get-FileHash -LiteralPath $temporary).Hash -ine $hash){throw 'The Zstandard decoder failed verification.'}
-        [IO.File]::Copy($temporary,$decoder,$true)
-    }finally{$zip.Dispose()}
-    return $decoder
 }
 function Invoke-LauncherAppDataImport {
     param($Settings,[string]$ExportDirectory,[string]$StopPath)
@@ -469,13 +472,9 @@ function Invoke-LauncherAppDataImport {
         try{
             $template=Get-LauncherResetTemplateFiles $Settings;foreach($file in $template.Files){$sourceLocks.Add([IO.File]::Open($file,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read))}
             foreach($package in $Settings.GamePackages){$reader=[LauncherOfflineDisk]::new($template.DataFile);try{$null=$reader.ImportOwners($package)}finally{$reader.Dispose()}}
-            if(-not $journal.StateCleared){
-                $preflight=Join-Path $stage 'template-check.ext4';if([IO.File]::Exists($preflight)){[IO.File]::Delete($preflight)}
-                $reader=[LauncherOfflineDisk]::new($template.DataFile);try{$reader.CreateEditablePartition($preflight,$StopPath)}finally{$reader.Dispose()}
-                $check=Invoke-LauncherOfflineTool (Join-Path $tools 'e2fsck.exe') @('-n','-f',$preflight) $stage $StopPath
-                if($check.ExitCode -ne 0){throw 'LDPlayer 0 filesystem is not clean or supported. No saved backups were reset.'}
-                [IO.File]::Delete($preflight)
-            }
+            $preflight=Join-Path $stage 'template-check.ext4';if([IO.File]::Exists($preflight)){[IO.File]::Delete($preflight)}
+            $reader=[LauncherOfflineDisk]::new($template.DataFile);try{$reader.CreateEditablePartition($preflight,$StopPath)}finally{$reader.Dispose()}
+            $templateRepaired=$false;Repair-LauncherImportFilesystemCopy $tools $preflight $stage $StopPath 'LDPlayer 0 preflight' ([ref]$templateRepaired)
             if(-not [IO.File]::Exists($journalPath)){Write-TemplateStageManifest $journalPath $journal}
             if(-not $journal.StateCleared){Assert-AllBackupEmulatorsClosed $Settings;Assert-LauncherResetContinue;Write-Host 'Export and template validated. Resetting saved backups, exclusions and queues...';Clear-LauncherResetState;Set-LauncherConfigValues $Settings.ConfigFilePath @{ExcludedLdPlayerIds='0';ResetInstanceCount=[string]$plan.Plans.Count} -Automatic;$journal.StateCleared=$true;$journal.Phase='Importing';Write-TemplateStageManifest $journalPath $journal}
             $script:ResetNativeIds=@{}
@@ -502,6 +501,10 @@ function Invoke-LauncherAppDataImport {
                 }
                 Write-Host "Import $($row.SourceId) -> LDPlayer $id : copying template 0, root OFF."
                 Copy-LauncherResetInstanceFiles $id
+                if($templateRepaired){
+                    Write-Host "LDPlayer $id : applying the verified template repair to this new copy only."
+                    [LauncherOfflineDisk]::ApplyEditablePartition((Join-Path $target 'data.vmdk'),$preflight,$StopPath)
+                }
                 foreach($package in $Settings.GamePackages){
                     Assert-LauncherResetContinue;$null=Assert-LauncherResetClosed
                     Write-Host "Import $($row.SourceId) -> LDPlayer $id / $package : restoring and verifying app data..."
@@ -521,27 +524,6 @@ function Invoke-LauncherAppDataImport {
         }finally{foreach($lock in $sourceLocks){$lock.Dispose()}}
     }finally{for($i=2;$i -ge 0;$i--){$mutex=@($run,$reset,$commit)[$i];if($held[$i]){$mutex.ReleaseMutex()};$mutex.Dispose()}}
 }
-function Complete-LauncherUiAppDataImport {
-    $task=$Ui.ImportTask;if(-not $task -or $task.Completing){return}
-    foreach($entry in @($task.Worker.Streams.Information.ReadAll())){if($entry.MessageData){Add-LauncherUiLog ([string]$entry.MessageData+"`r`n")}}
-    if(-not $task.Handle.IsCompleted){return};$task.Completing=$true
-    try{$result=@($task.Worker.EndInvoke($task.Handle));if($task.Worker.Streams.Error.Count){throw $task.Worker.Streams.Error[0].Exception};if(-not $result.Count -or -not $result[-1].Emulators){throw 'Import returned no completed result.'};$message="Imported $($result[-1].Apps) apps into $($result[-1].Emulators) new emulators. Root is OFF; all instances remain closed.";Add-LauncherUiLog ($message+"`r`n");Read-LauncherUiSettings;Read-LauncherUiAccounts;Show-LauncherAppDataNotice $message 'App-data import complete'}
-    catch{$message='Import did not finish: '+$_.Exception.Message+'. Select the same export to resume.';Add-LauncherUiLog ($message+"`r`n");Show-LauncherAppDataNotice $message 'App-data import' -Failure}
-    finally{$task.Worker.Dispose();if([IO.File]::Exists($task.StopPath)){[IO.File]::Delete($task.StopPath)};$Ui.ImportTask=$null;Set-LauncherUiProperty $Ui.ImportData Text 'Import app data'}
-}
-function Receive-LauncherOfflineToolFile {
-    param([string]$Uri,[string]$Destination,[string]$StopPath)
-    $client=[Net.WebClient]::new()
-    try{
-        $job=$client.DownloadFileTaskAsync($Uri,$Destination);$watch=[Diagnostics.Stopwatch]::StartNew()
-        while(-not $job.IsCompleted){
-            if([IO.File]::Exists($StopPath)){$client.CancelAsync();throw [OperationCanceledException]::new('Portable tool download cancelled. No emulator was changed.')}
-            if($watch.Elapsed.TotalSeconds -gt 60){$client.CancelAsync();throw 'Portable tool download timed out. No emulator was changed.'}
-            Start-Sleep -Milliseconds 100
-        }
-        $null=$job.GetAwaiter().GetResult()
-    }finally{$client.Dispose()}
-}
 function Update-LauncherUiAppDataExport {
     Complete-LauncherUiAppDataExport
     Complete-LauncherUiAppDataImport
@@ -557,9 +539,47 @@ function Update-LauncherUiAppDataExport {
     if($Ui.ImportData){Set-LauncherUiProperty $Ui.ImportData Enabled ([bool]($Ui.ImportTask -or (-not $active -and $Ui.ExportData.Enabled)))}
     if($Ui.ImportTask){Set-LauncherUiProperty $Ui.ExportData Enabled $false;Set-LauncherUiProperty $Ui.Status Text 'Importing app data - all emulators must remain closed';Set-LauncherUiProperty $Ui.Workers Text 'Workers: stopped during offline import'}
 }
+function Repair-LauncherImportFilesystemCopy {
+    param([string]$Tools,[string]$Partition,[string]$Work,[string]$StopPath,[string]$Step,[ref]$WasRepaired)
+    $checker=Join-Path $Tools 'e2fsck.exe';$log=Join-Path $Work 'filesystem-check.log'
+    $check=Invoke-LauncherOfflineTool $checker @('-p','-f',$Partition) $Work $StopPath
+    [IO.File]::AppendAllText($log,("$Step : automatic check (exit $($check.ExitCode))`r`n"+$check.Output+$check.Error+"`r`n"),[Text.UTF8Encoding]::new($false))
+    if($check.ExitCode -notin @(0,1,2)){
+        throw (Get-LauncherOfflineToolError $check ($Step+' could not be repaired on its temporary copy. Original LDPlayer 0 and export were not modified.'))
+    }
+    if($check.ExitCode){Write-Host ($Step+': repaired the temporary filesystem copy; verifying it before continuing.')}
+    $verify=Invoke-LauncherOfflineTool $checker @('-n','-f',$Partition) $Work $StopPath
+    [IO.File]::AppendAllText($log,("$Step : read-only verification (exit $($verify.ExitCode))`r`n"+$verify.Output+$verify.Error+"`r`n"),[Text.UTF8Encoding]::new($false))
+    $uncorrected=($verify.Output+$verify.Error) -match '(?im)(?:\?\s*no\s*$|WARNING:\s*Filesystem still has errors|UNEXPECTED INCONSISTENCY|unsupported (?:feature|filesystem))'
+    if($verify.ExitCode -ne 0 -or $uncorrected){throw (Get-LauncherOfflineToolError $verify ($Step+' did not pass verification after temporary-copy repair. Original LDPlayer 0 and export were not modified.'))}
+    if($WasRepaired){$WasRepaired.Value=[bool]($check.ExitCode -ne 0 -or ($check.Output+$check.Error) -match '(?i)recovering journal|filesystem was modified|file system was modified')}
+}
 function Initialize-LauncherAppExportNative {
     if('LauncherAppExportResult' -as [type]){return}
     throw 'The app-data exporter is unavailable. Reopen the updated launcher.'
+}
+function Invoke-LauncherOfflineTool {
+    param([string]$File,[string[]]$Arguments,[string]$Directory,[string]$StopPath,[int]$Timeout=300)
+    $info=[Diagnostics.ProcessStartInfo]::new();$info.FileName=$File;$info.Arguments=(@($Arguments|ForEach-Object{ConvertTo-NativeArgument $_}) -join ' ')
+    $info.WorkingDirectory=$Directory;$info.UseShellExecute=$false;$info.CreateNoWindow=$true;$info.RedirectStandardOutput=$true;$info.RedirectStandardError=$true
+    $info.EnvironmentVariables['PATH']=[IO.Path]::GetDirectoryName($File)+';'+$env:PATH;$info.EnvironmentVariables['LC_ALL']='C.UTF-8'
+    $process=[Diagnostics.Process]::new();$process.StartInfo=$info
+    try{
+        if(-not $process.Start()){throw 'The offline filesystem tool could not start.'}
+        $output=$process.StandardOutput.ReadToEndAsync();$errors=$process.StandardError.ReadToEndAsync();$watch=[Diagnostics.Stopwatch]::StartNew()
+        while(-not $process.WaitForExit(100)){
+            if([IO.File]::Exists($StopPath)){try{$process.Kill();$process.WaitForExit()}catch{};throw [OperationCanceledException]::new('Import stopped. The incomplete copy remains blocked from normal startup.')}
+            if($watch.Elapsed.TotalSeconds -gt $Timeout){try{$process.Kill();$process.WaitForExit()}catch{};throw 'The offline filesystem operation timed out. Import remains incomplete.'}
+        }
+        return @{ExitCode=$process.ExitCode;Output=$output.GetAwaiter().GetResult();Error=$errors.GetAwaiter().GetResult()}
+    }finally{$process.Dispose()}
+}
+function Get-LauncherImportFailureMessage {
+    param($Failure)
+    $exception=$Failure.Exception
+    if(-not $exception){return [string]$Failure}
+    while($exception.InnerException){$exception=$exception.InnerException}
+    return [string]$exception.Message
 }
 function Initialize-LauncherLogUiNative {
     if('LauncherLogView' -as [type]){return}
