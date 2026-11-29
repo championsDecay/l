@@ -21,19 +21,12 @@ powershell.exe -NoProfile -STA -NonInteractive %flowWindow% -Command "$content =
 set "flowExit=%ERRORLEVEL%"
 if not "%flowExit%"=="0" pause
 exit /b %flowExit%
-:LAUNCHER_POWERSHELLfunction Complete-LauncherUiAppDataImport {
-    $task=$Ui.ImportTask;if(-not $task -or $task.Completing){return}
-    foreach($entry in @($task.Worker.Streams.Information.ReadAll())){if($entry.MessageData){$message=[string]$entry.MessageData;if($message.StartsWith('APP_IMPORT_PROGRESS|',[StringComparison]::Ordinal)){$task.Phase=$message.Substring(20)}else{Add-LauncherUiLog ($message+"`r`n")}}}
-    if(-not $task.Handle.IsCompleted){return};$task.Completing=$true
-    try{$result=@($task.Worker.EndInvoke($task.Handle));if($task.Worker.Streams.Error.Count){throw $task.Worker.Streams.Error[0].Exception};if(-not $result.Count -or -not $result[-1].Emulators){throw 'Import returned no completed result.'};$message="Imported $($result[-1].Apps) apps into $($result[-1].Emulators) new emulators. Root is OFF; all instances remain closed.";Add-LauncherUiLog ($message+"`r`n");Read-LauncherUiSettings;Read-LauncherUiAccounts;Show-LauncherAppDataNotice $message 'App-data import complete'}
-    catch{$message='Import did not finish: '+(Get-LauncherImportFailureMessage $_)+'. Select the same export to resume.';Add-LauncherUiLog ($message+"`r`n");Show-LauncherAppDataNotice $message 'App-data import' -Failure}
-    finally{$task.Worker.Dispose();if([IO.File]::Exists($task.StopPath)){[IO.File]::Delete($task.StopPath)};$Ui.ImportTask=$null;Set-LauncherUiProperty $Ui.ImportData Text 'Import app data'}
-}
-function Start-LauncherUiAppDataExport {
+:LAUNCHER_POWERSHELLfunction Start-LauncherUiAppDataExport {
     if($Ui.ImportTask){throw 'Wait for app-data import to finish or cancel it first.'}
     if($Ui.ExportTask){[IO.File]::WriteAllText($Ui.ExportTask.StopPath,'stop');Set-LauncherUiProperty $Ui.ExportData Text 'Cancelling export...';Set-LauncherUiProperty $Ui.ExportData Enabled $false;return}
     if(($Ui.Process -and -not $Ui.Process.HasExited) -or (Test-LauncherRunning $Ui.Directory) -or $Ui.ForceClosePending -or $Ui.ForceCloseTask -or $Ui.ArrangeTask){throw 'Stop the tool and wait for other operations before exporting app data.'}
     $settings=Read-FlowConfig $Ui.ConfigPath
+    Assert-LauncherAppDataInstancesClosed $settings 'exporting app data'
     $text=[IO.File]::ReadAllText($Ui.LauncherPath);$marker=':LAUNCHER_'+'POWERSHELL';$tokens=$null;$errors=$null
     $ast=[Management.Automation.Language.Parser]::ParseInput($text.Substring($text.LastIndexOf($marker)+$marker.Length),[ref]$tokens,[ref]$errors)
     if($errors.Count){throw 'The launcher could not prepare the export worker.'}
@@ -235,6 +228,27 @@ function Get-LauncherOfflineToolError {
     if($detail.Length -gt 800){$detail=$detail.Substring($detail.Length-800)+"`r`nFull details are in the live log."}
     return "$Step (exit $($Result.ExitCode)).`r`n$detail"
 }
+function Complete-LauncherUiAppDataImport {
+    $task=$Ui.ImportTask;if(-not $task -or $task.Completing){return}
+    foreach($entry in @($task.Worker.Streams.Information.ReadAll())){if($entry.MessageData){$message=[string]$entry.MessageData;if($message.StartsWith('APP_IMPORT_PROGRESS|',[StringComparison]::Ordinal)){$task.Phase=$message.Substring(20)}else{Add-LauncherUiLog ($message+"`r`n")}}}
+    if(-not $task.Handle.IsCompleted){return};$task.Completing=$true
+    try{$result=@($task.Worker.EndInvoke($task.Handle));if($task.Worker.Streams.Error.Count){throw $task.Worker.Streams.Error[0].Exception};if(-not $result.Count -or -not $result[-1].Emulators){throw 'Import returned no completed result.'};$message="Imported $($result[-1].Apps) apps into $($result[-1].Emulators) new emulators. Root is OFF; all instances remain closed.";Add-LauncherUiLog ($message+"`r`n");Read-LauncherUiSettings;Read-LauncherUiAccounts;Show-LauncherAppDataNotice $message 'App-data import complete'}
+    catch{$message='Import did not finish: '+(Get-LauncherImportFailureMessage $_)+'. Select the same export to resume.';Add-LauncherUiLog ($message+"`r`n");Show-LauncherAppDataNotice $message 'App-data import' -Failure}
+    finally{$task.Worker.Dispose();if([IO.File]::Exists($task.StopPath)){[IO.File]::Delete($task.StopPath)};$Ui.ImportTask=$null;Set-LauncherUiProperty $Ui.ImportData Text 'Import app data'}
+}
+function Set-LauncherImportTargetIds {
+    param($Settings,$Plan,$Inventory)
+    $highest=0;$vms=Join-Path $Settings.LdPlayerInstallPath 'vms'
+    foreach($id in $Inventory.Keys){$highest=[math]::Max($highest,[int]$id)}
+    foreach($item in @(Get-ChildItem -LiteralPath $vms -Directory)){
+        if($item.Name -match '^leidian(\d+)$'){$value=0;if(-not [int]::TryParse($Matches[1],[ref]$value)){throw 'An existing emulator ID is too large.'};$highest=[math]::Max($highest,$value)}
+    }
+    foreach($item in @(Get-ChildItem -LiteralPath (Join-Path $vms 'config') -File -Filter 'leidian*.config')){
+        if($item.Name -match '^leidian(\d+)[.]config$'){$value=0;if(-not [int]::TryParse($Matches[1],[ref]$value)){throw 'An existing emulator config ID is too large.'};$highest=[math]::Max($highest,$value)}
+    }
+    if([long]$highest+$Plan.Plans.Count -gt [int]::MaxValue){throw 'There are not enough emulator IDs above the current highest ID.'}
+    foreach($row in $Plan.Plans){$highest++;$row.TargetId=$highest}
+}
 function Initialize-LauncherZstandardDecoder {
     param([string]$Tools,[string]$Stage,$Expected,[string]$StopPath)
     $decoder=Join-Path $Tools 'zstd.exe';$hash=[string]$Expected.Files.'zstd.exe'
@@ -349,6 +363,7 @@ function Invoke-LauncherAppDataExport {
         if(-not $held -or -not $commitHeld){throw 'Stop the tool and wait for instance replacement to finish before exporting.'}
         Initialize-OfflineDiskNative
         Initialize-LauncherAppExportNative
+        Assert-LauncherAppDataInstancesClosed $Settings 'exporting app data'
         $backupRoot=Get-DiskBackupRoot $Settings
         $ids=@(Get-ChildItem -LiteralPath $backupRoot -Directory -ErrorAction Stop|Where-Object{$_.Name -match '^(0|[1-9][0-9]*)$' -and $Settings.ExcludedLdPlayerIds -notcontains [int]$_.Name}|ForEach-Object{[int]$_.Name}|Sort-Object)
         if(-not $ids.Count){throw 'No included emulator backup was found. Check the backup folder and excluded IDs.'}
@@ -427,27 +442,84 @@ function Complete-LauncherUiAppDataExport {
 }
 function Assert-LauncherImportEmulatorsClosed {
     param($Settings)
-    $Config=$Settings;$Config.ImportOfflineActive=$true
-    Initialize-OfflineDiskNative
-    [LauncherOfflineSession]::AssertAllClosed()
-    $null=Assert-LauncherResetClosed
+    Assert-LauncherAppDataInstancesClosed $Settings 'importing app data'
 }
 function Start-LauncherUiAppDataImport {
     if($Ui.ImportTask){[IO.File]::WriteAllText($Ui.ImportTask.StopPath,'stop');Set-LauncherUiProperty $Ui.ImportData Text 'Cancelling import...';return}
     if($Ui.ExportTask -or ($Ui.Process -and -not $Ui.Process.HasExited) -or (Test-LauncherRunning $Ui.Directory) -or $Ui.ForceClosePending -or $Ui.ForceCloseTask -or $Ui.ArrangeTask){throw 'Stop other launcher operations before importing.'}
     $settings=Read-FlowConfig $Ui.ConfigPath;$reset=Get-LauncherResetSettings $Ui.ConfigPath;foreach($key in $reset.Keys){$settings[$key]=$reset[$key]};$settings.ImportOfflineActive=$true
-    if(-not [IO.File]::Exists((Join-Path $Ui.Directory 'launcher-import.pending.json'))){$null=Assert-LauncherResetOnlyTemplate $settings}
     Assert-LauncherImportEmulatorsClosed $settings
     $dialog=[Windows.Forms.FolderBrowserDialog]::new();$dialog.Description='Select the completed app-data-export folder';$dialog.SelectedPath=$Ui.Directory
     try{if($dialog.ShowDialog($Ui.Form) -ne [Windows.Forms.DialogResult]::OK){return};$selected=$dialog.SelectedPath}finally{$dialog.Dispose()}
     $plan=Get-LauncherAppImportPlan $settings $selected
+    $Config=$settings;$pendingPath=Join-Path $Ui.Directory 'launcher-import.pending.json'
+    if([IO.File]::Exists($pendingPath)){
+        $pending=ConvertFrom-Json ([IO.File]::ReadAllText($pendingPath));if($pending.ExportDirectory -ine $plan.Directory -or $pending.ManifestHash -ine $plan.ManifestHash){throw 'Select the original export for the incomplete import.'}
+        foreach($row in $plan.Plans){$saved=@($pending.Plans|Where-Object{$_.SourceId -eq $row.SourceId});if($saved.Count -ne 1){throw 'Saved import mapping is incomplete.'};$row.TargetId=[int]$saved[0].TargetId}
+    }else{$inventory=Get-LauncherResetInventory;if(-not $inventory.ContainsKey(0)){throw 'LDPlayer 0 must exist as the import template.'};Set-LauncherImportTargetIds $settings $plan $inventory}
     if($plan.Recovered){Add-LauncherUiLog "Recovered the old export: all archives verified. Its existing folder name was kept.`r`n"}
-    $message="Import $($plan.Plans.Count) emulators as IDs 1-$($plan.Plans.Count) from LDPlayer 0?`r`n`r`nSaved backups, excluded IDs and queues will be reset. LDPlayer 0 and the selected export are kept. All emulators stay closed."
+    $first=$plan.Plans[0].TargetId;$last=$plan.Plans[-1].TargetId
+    $message="Import $($plan.Plans.Count) emulators as IDs $first-$last from LDPlayer 0?`r`n`r`nExisting emulators and the selected export are kept. Saved backups, excluded IDs and queues will be reset. All emulators must stay closed."
     if([Windows.Forms.MessageBox]::Show($Ui.Form,$message,'Import app data',[Windows.Forms.MessageBoxButtons]::YesNo,[Windows.Forms.MessageBoxIcon]::Warning) -ne [Windows.Forms.DialogResult]::Yes){return}
     $text=[IO.File]::ReadAllText($Ui.LauncherPath);$marker=':LAUNCHER_'+'POWERSHELL';$tokens=$null;$errors=$null;$ast=[Management.Automation.Language.Parser]::ParseInput($text.Substring($text.LastIndexOf($marker)+$marker.Length),[ref]$tokens,[ref]$errors);if($errors.Count){throw 'The import worker could not be prepared.'}
     $definitions=$ast.FindAll({param($node)$node -is [Management.Automation.Language.FunctionDefinitionAst]},$true).Extent.Text -join "`n"
     $worker=[Management.Automation.PowerShell]::Create();$stop=Join-Path ([IO.Path]::GetTempPath()) ('launcher-import-'+[guid]::NewGuid().ToString('N')+'.stop')
     try{$null=$worker.AddScript('param($Definitions,$Settings,$Selected,$Stop) $ErrorActionPreference="Stop";. ([scriptblock]::Create($Definitions));Invoke-LauncherAppDataImport $Settings $Selected $Stop').AddArgument($definitions).AddArgument($settings).AddArgument($selected).AddArgument($stop);$handle=$worker.BeginInvoke();$Ui.ImportTask=@{Worker=$worker;Handle=$handle;StopPath=$stop};Set-LauncherUiProperty $Ui.ImportData Text 'Cancel import';$Ui.Tabs.SelectedTab=$Ui.LogTab;Update-LauncherUi}catch{$worker.Dispose();throw}
+}
+function New-LauncherImportInstance {
+    param($Settings,$Row,[string]$Token)
+    $Config=$Settings;$id=[int]$Row.TargetId;$vms=Join-Path $Settings.LdPlayerInstallPath 'vms'
+    $target=Join-Path $vms "leidian$id";$targetConfig=Join-Path $vms "config\leidian$id.config"
+    $receiptPath=Join-Path $vms ".launcher-import-created-$id.json";$ownerName='.launcher-import-owner.json'
+    foreach($path in @($target,$targetConfig,$receiptPath)){Assert-InstanceReplacementDirectory $path $vms}
+    $tag="launcher-import-$Token-$id";$receipt=$null
+    if([IO.File]::Exists($receiptPath)){
+        $receipt=ConvertFrom-Json ([IO.File]::ReadAllText($receiptPath))
+        if($receipt.Token -cne $Token -or $receipt.TargetId -ne $id -or $receipt.SourceId -ne $Row.SourceId -or $receipt.NativeId -lt 1){throw 'Native import creation receipt belongs to another operation.'}
+    }else{
+        $inventory=Assert-LauncherResetClosed;$candidates=@()
+        foreach($candidate in $inventory.Keys){
+            $path=Join-Path $vms "config\leidian$candidate.config";Assert-InstanceReplacementDirectory $path $vms
+            if([IO.File]::Exists($path)){$value=ConvertFrom-Json ([IO.File]::ReadAllText($path));if($value.'statusSettings.playerName' -ceq $tag){$candidates+=,[int]$candidate}}
+        }
+        if(-not $candidates.Count){
+            if([IO.Directory]::Exists($target) -or [IO.File]::Exists($targetConfig) -or $inventory.ContainsKey($id)){throw "Import target $id is already occupied. No existing emulator was overwritten."}
+            $before=@($inventory.Keys);$nativeError=$null
+            Write-Host "Creating a fresh native instance for LDPlayer $id..."
+            try{$null=Invoke-LauncherResetNative @('add','--name',$tag)}catch{
+                if($_.Exception.Data['NativeCommand'] -cne 'add' -or [int]$_.Exception.Data['NativeExitCode'] -le 0 -or $_.Exception.Data['NativeDiagnosticError']){throw};$nativeError=$_.Exception
+            }
+            $inventory=Assert-LauncherResetClosed;$candidates=@($inventory.Keys|Where-Object{$before -notcontains $_}|ForEach-Object{[int]$_})
+            if($candidates.Count -ne 1){throw 'LDPlayer did not register exactly one fresh native instance. Existing instances were kept.'}
+            if($nativeError){Write-Host "LDPlayer add returned exit $($nativeError.Data['NativeExitCode']); validating its newly created instance before applying template files."}
+        }
+        if($candidates.Count -ne 1 -or $candidates[0] -le 0){throw 'The fresh native instance could not be identified uniquely.'}
+        $nativeId=[int]$candidates[0];$nativeConfig=Join-Path $vms "config\leidian$nativeId.config";Assert-InstanceReplacementDirectory $nativeConfig $vms
+        $value=ConvertFrom-Json ([IO.File]::ReadAllText($nativeConfig));if($value.'statusSettings.playerName' -cne $tag){throw 'The newly registered instance does not match the import creation tag.'}
+        foreach($name in @('data.vmdk','sdcard.vmdk')){$path=Join-Path $vms "leidian$nativeId\$name";Assert-InstanceReplacementDirectory $path $vms;$null=Get-TemplateDiskDescriptor $path}
+        $receipt=@{Token=$Token;SourceId=$Row.SourceId;TargetId=$id;NativeId=$nativeId};Write-TemplateStageManifest $receiptPath $receipt
+    }
+    $nativeId=[int]$receipt.NativeId;$nativeDirectory=Join-Path $vms "leidian$nativeId";$nativeConfig=Join-Path $vms "config\leidian$nativeId.config"
+    foreach($path in @($nativeDirectory,$nativeConfig)){Assert-InstanceReplacementDirectory $path $vms}
+    if($nativeId -ne $id -and [IO.Directory]::Exists($nativeDirectory) -and [IO.Directory]::Exists($target)){throw 'Both native and reserved import directories exist. Neither instance was overwritten.'}
+    $working=if([IO.Directory]::Exists($nativeDirectory)){$nativeDirectory}else{$target};$owner=Join-Path $working $ownerName;Assert-InstanceReplacementDirectory $owner $vms
+    if([IO.File]::Exists($owner)){
+        $owned=ConvertFrom-Json ([IO.File]::ReadAllText($owner));if($owned.Token -cne $Token -or $owned.TargetId -ne $id){throw 'The fresh native directory belongs to another import.'}
+    }elseif($working -ieq $nativeDirectory){
+        $value=ConvertFrom-Json ([IO.File]::ReadAllText($nativeConfig));if($value.'statusSettings.playerName' -cne $tag){throw 'The native directory no longer matches its import tag.'}
+        Write-TemplateStageManifest $owner @{Token=$Token;SourceId=$Row.SourceId;TargetId=$id}
+    }else{throw 'The moved native directory has no valid import owner.'}
+    if($nativeId -ne $id){
+        if([IO.Directory]::Exists($nativeDirectory)){[IO.Directory]::Move($nativeDirectory,$target)}
+        if([IO.File]::Exists($nativeConfig)){
+            if([IO.File]::Exists($targetConfig)){throw 'Both native and reserved import configurations exist. Neither was overwritten.'}
+            $value=ConvertFrom-Json ([IO.File]::ReadAllText($nativeConfig));if($value.'statusSettings.playerName' -cne $tag){throw 'The native config no longer matches the import tag.'}
+            [IO.File]::Move($nativeConfig,$targetConfig)
+        }
+        if(-not [IO.File]::Exists($targetConfig)){throw 'The reserved import configuration is missing.'}
+        Write-Host "Assigned fresh native instance $nativeId to reserved ID $id. Existing emulator IDs were kept."
+    }
+    if($null -eq $script:ResetNativeIds){$script:ResetNativeIds=@{}};$script:ResetNativeIds[$id]=$true
 }
 function Invoke-LauncherAppDataImport {
     param($Settings,[string]$ExportDirectory,[string]$StopPath)
@@ -460,15 +532,19 @@ function Invoke-LauncherAppDataImport {
         $plan=Get-LauncherAppImportPlan $Settings $ExportDirectory
         if([IO.File]::Exists($journalPath)){
             $journal=ConvertFrom-Json ([IO.File]::ReadAllText($journalPath))
-            if($journal.Version -ne 1 -or $journal.ExportDirectory -ine $plan.Directory -or $journal.ManifestHash -ine $plan.ManifestHash -or $journal.Token -notmatch '^[a-f0-9]{32}$'){throw 'A different import is incomplete. Select its original export to resume.'}
+            if($journal.Version -notin @(1,2) -or $journal.ExportDirectory -ine $plan.Directory -or $journal.ManifestHash -ine $plan.ManifestHash -or $journal.Token -notmatch '^[a-f0-9]{32}$'){throw 'A different import is incomplete. Select its original export to resume.'}
+            foreach($row in $plan.Plans){$saved=@($journal.Plans|Where-Object{$_.SourceId -eq $row.SourceId});if($saved.Count -ne 1){throw 'The saved import mapping differs from the export.'};$row.TargetId=[int]$saved[0].TargetId}
         }else{
-            $null=Assert-LauncherResetOnlyTemplate $Settings;Assert-LauncherImportEmulatorsClosed $Settings
+            Assert-LauncherImportEmulatorsClosed $Settings;$initial=Get-LauncherResetInventory
+            if(-not $initial.ContainsKey(0)){throw 'LDPlayer 0 must exist as the import template.'}
+            Set-LauncherImportTargetIds $Settings $plan $initial
             if([IO.File]::Exists($Settings.ResetPendingPath)){throw 'A reset is incomplete. Finish or clear it before importing.'}
-            $journal=@{Version=1;Token=[guid]::NewGuid().ToString('N');ExportDirectory=$plan.Directory;ManifestHash=$plan.ManifestHash;Plans=$plan.Plans;Phase='Preflight';StateCleared=$false}
+            $journal=@{Version=2;Token=[guid]::NewGuid().ToString('N');ExportDirectory=$plan.Directory;ManifestHash=$plan.ManifestHash;Plans=$plan.Plans;ExistingIds=@($initial.Keys|Sort-Object);Phase='Preflight';StateCleared=$false}
         }
         $null=Assert-LauncherResetClosed;Assert-LauncherImportEmulatorsClosed $Settings;Test-LauncherResetBackup
-        $existing=Get-LauncherResetInventory;$allowed=@(0)+@($plan.Plans.TargetId)
-        foreach($id in $existing.Keys){if($allowed -notcontains [int]$id){throw "LDPlayer $id is outside the saved import plan. It was left unchanged."}}
+        $existing=Get-LauncherResetInventory
+        if($journal.Version -eq 1){$originalIds=@(0)}else{$originalIds=@($journal.ExistingIds|ForEach-Object{[int]$_})}
+        foreach($id in $originalIds){if(-not $existing.ContainsKey([int]$id)){throw "Existing emulator $id disappeared during the import. Import was paused."}}
         Write-LauncherImportPhase 'Preparing offline import tools'
         $tools=Initialize-LauncherOfflineImportTools $Settings $StopPath
         if($tools -isnot [string] -or [string]::IsNullOrWhiteSpace($tools) -or -not [IO.Directory]::Exists($tools)){throw 'Offline tool setup returned no valid tools folder. Saved backups were not reset.'}
@@ -504,6 +580,11 @@ function Invoke-LauncherAppDataImport {
                 Assert-LauncherResetContinue;Assert-LauncherImportEmulatorsClosed $Settings
                 $id=[int]$row.TargetId;$target=Join-Path $Settings.LdPlayerInstallPath "vms\leidian$id";$owner=Join-Path $target '.launcher-import-owner.json';Assert-InstanceReplacementDirectory $owner (Join-Path $Settings.LdPlayerInstallPath 'vms')
                 $reservation=Join-Path $Settings.LdPlayerInstallPath ("vms\.launcher-import-reserved-$id.json");Assert-InstanceReplacementDirectory $reservation (Join-Path $Settings.LdPlayerInstallPath 'vms')
+                if($journal.Version -ge 2 -and $row.Phase -in @('Pending','Creating')){
+                    $row.Phase='Creating';Write-TemplateStageManifest $journalPath $journal
+                    New-LauncherImportInstance $Settings $row $journal.Token
+                    $row.Phase='Copying';Write-TemplateStageManifest $journalPath $journal
+                }
                 if([IO.Directory]::Exists($target)){
                     if(-not [IO.File]::Exists($owner) -and $row.Phase -eq 'Creating' -and [IO.File]::Exists($reservation)){
                         $reserved=ConvertFrom-Json ([IO.File]::ReadAllText($reservation))
@@ -517,6 +598,7 @@ function Invoke-LauncherAppDataImport {
                     if($row.Done){foreach($name in @('data.vmdk','sdcard.vmdk','leidian.vbox')){if((Get-FileHash -LiteralPath (Join-Path $target $name)).Hash -ine $row.Hashes.$name){throw "Imported LDPlayer $id was changed after verification. It was left unchanged."}};continue}
                     $script:ResetNativeIds[$id]=$true
                 }else{
+                    if($journal.Version -ge 2){throw "The reserved import instance $id is missing. Its saved progress was kept."}
                     $row.Phase='Creating';Write-TemplateStageManifest $journalPath $journal
                     Write-TemplateStageManifest $reservation @{Token=$journal.Token;SourceId=$row.SourceId;TargetId=$id}
                     $null=New-LauncherNativeResetInstance $id;Write-TemplateStageManifest $owner @{Token=$journal.Token;SourceId=$row.SourceId;TargetId=$id}
@@ -537,10 +619,12 @@ function Invoke-LauncherAppDataImport {
                 $hashes=@{};foreach($name in @('data.vmdk','sdcard.vmdk','leidian.vbox')){$hashes[$name]=(Get-FileHash -LiteralPath (Join-Path $target $name)).Hash}
                 $row.Hashes=$hashes;$row.Done=$true;$row.Phase='Verified';Write-TemplateStageManifest $journalPath $journal
                 if([IO.File]::Exists($reservation)){[IO.File]::Delete($reservation)}
+                $createdReceipt=Join-Path $Settings.LdPlayerInstallPath ("vms\.launcher-import-created-$id.json");Assert-InstanceReplacementDirectory $createdReceipt (Join-Path $Settings.LdPlayerInstallPath 'vms');if([IO.File]::Exists($createdReceipt)){[IO.File]::Delete($createdReceipt)}
                 Write-Host "LDPlayer $id import verified."
             }
             $inventory=Assert-LauncherResetClosed
-            if((($inventory.Keys|Sort-Object) -join ',') -cne ((0..$plan.Plans.Count) -join ',')){throw 'The imported instance IDs do not match the plan.'}
+            $expectedIds=@(@($originalIds)+@($journal.Plans.TargetId)|Sort-Object -Unique)
+            if((($inventory.Keys|Sort-Object) -join ',') -cne ($expectedIds -join ',')){throw 'The final instance list differs from the existing IDs plus the reserved import IDs.'}
             $journal.Phase='Complete';Write-TemplateStageManifest (Join-Path $directory 'last-app-data-import.json') $journal
             foreach($item in @(Get-ChildItem -LiteralPath $stage -Recurse -Force)){Assert-InstanceReplacementDirectory $item.FullName $directory};[IO.Directory]::Delete($stage,$true)
             [IO.File]::Delete($journalPath)
@@ -590,6 +674,15 @@ function Repair-LauncherImportFilesystemCopy {
     $uncorrected=($verify.Output+$verify.Error) -match '(?im)(?:\?\s*no\s*$|WARNING:\s*Filesystem still has errors|UNEXPECTED INCONSISTENCY|unsupported (?:feature|filesystem))'
     if($verify.ExitCode -ne 0 -or $uncorrected){throw (Get-LauncherOfflineToolError $verify ($Step+' did not pass verification after temporary-copy repair. Original LDPlayer 0 and export were not modified.'))}
     if($WasRepaired){$WasRepaired.Value=[bool]($check.ExitCode -ne 0 -or ($check.Output+$check.Error) -match '(?i)recovering journal|filesystem was modified|file system was modified')}
+}
+function Assert-LauncherAppDataInstancesClosed {
+    param($Settings,[string]$Action='continuing')
+    $Config=$Settings;$Config.ImportOfflineActive=$true
+    Initialize-OfflineDiskNative
+    try{[LauncherOfflineSession]::AssertAllClosed()}catch{throw ("Close all running LDPlayer instances before $Action, including LDPlayer 0. No import/export files were changed.")}
+    $inventory=Get-LauncherResetInventory
+    $running=@($inventory.Keys|Where-Object{$inventory[$_].Running}|Sort-Object)
+    if($running.Count){throw ("Close all running LDPlayer instances before $Action. Running IDs: "+($running -join ', ')+'. No import/export files were changed.')}
 }
 function Initialize-LauncherAppExportNative {
     if('LauncherAppExportResult' -as [type]){return}
