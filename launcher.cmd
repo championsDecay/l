@@ -21,7 +21,133 @@ powershell.exe -NoProfile -STA -NonInteractive %flowWindow% -Command "$content =
 set "flowExit=%ERRORLEVEL%"
 if not "%flowExit%"=="0" pause
 exit /b %flowExit%
-:LAUNCHER_POWERSHELLfunction Initialize-LauncherLogUiNative {
+:LAUNCHER_POWERSHELLfunction Start-LauncherUiAppDataExport {
+    if($Ui.ExportTask){[IO.File]::WriteAllText($Ui.ExportTask.StopPath,'stop');Set-LauncherUiProperty $Ui.ExportData Text 'Cancelling export...';Set-LauncherUiProperty $Ui.ExportData Enabled $false;return}
+    if(($Ui.Process -and -not $Ui.Process.HasExited) -or (Test-LauncherRunning $Ui.Directory) -or $Ui.ForceClosePending -or $Ui.ForceCloseTask -or $Ui.ArrangeTask){throw 'Stop the tool and wait for other operations before exporting app data.'}
+    $settings=Read-FlowConfig $Ui.ConfigPath
+    Assert-AllBackupEmulatorsClosed $settings
+    $dialog=[Windows.Forms.FolderBrowserDialog]::new();$dialog.Description="Choose a folder for both apps' data from every included emulator. Emulators must stay closed."
+    try{if($dialog.ShowDialog($Ui.Form) -ne [Windows.Forms.DialogResult]::OK){return};$destination=$dialog.SelectedPath}finally{$dialog.Dispose()}
+    $text=[IO.File]::ReadAllText($Ui.LauncherPath);$marker=':LAUNCHER_'+'POWERSHELL';$tokens=$null;$errors=$null
+    $ast=[Management.Automation.Language.Parser]::ParseInput($text.Substring($text.LastIndexOf($marker)+$marker.Length),[ref]$tokens,[ref]$errors)
+    if($errors.Count){throw 'The launcher could not prepare the export worker.'}
+    $definitions=$ast.FindAll({param($n)$n -is [Management.Automation.Language.FunctionDefinitionAst]},$true).Extent.Text -join "`n"
+    $worker=[Management.Automation.PowerShell]::Create();$stop=Join-Path ([IO.Path]::GetTempPath()) ('launcher-export-'+[guid]::NewGuid().ToString('N')+'.stop')
+    try{
+        $code='param($Definitions,$Settings,$Destination,$StopPath) $ErrorActionPreference="Stop"; . ([scriptblock]::Create($Definitions)); $Config=$Settings; Initialize-OfflineDiskNative; Invoke-LauncherAppDataExport $Settings $Destination $StopPath'
+        $null=$worker.AddScript($code).AddArgument($definitions).AddArgument($settings).AddArgument($destination).AddArgument($stop)
+        $handle=$worker.BeginInvoke();$Ui.ExportTask=@{Worker=$worker;Handle=$handle;StopPath=$stop}
+        Set-LauncherUiProperty $Ui.ExportData Text 'Cancel export'
+        if($Ui.Tabs){$Ui.Tabs.SelectedTab=$Ui.LogTab}
+        Add-LauncherUiLog "Exporting app data from current data.vmdk files. Emulators stay closed.`r`n"
+        Update-LauncherUi
+    }catch{$worker.Dispose();throw}
+}
+function Invoke-LauncherAppDataExport {
+    param($Settings,[string]$Destination,[string]$StopPath)
+    $Config=$Settings;$directory=[IO.Path]::GetDirectoryName($Settings.ConfigFilePath)
+    $paths=Get-LauncherRunPaths $directory
+    $mutex=[Threading.Mutex]::new($false,$paths.MutexName);$held=$false
+    $commit=[Threading.Mutex]::new($false,($Settings.RestoreMutexName+'-NewInstance'));$commitHeld=$false
+    $stage='';$manifest=$null
+    try{
+        try{$held=$mutex.WaitOne(0)}catch [Threading.AbandonedMutexException]{$held=$true}
+        try{$commitHeld=$commit.WaitOne(0)}catch [Threading.AbandonedMutexException]{$commitHeld=$true}
+        if(-not $held -or -not $commitHeld){throw 'Stop the tool and wait for instance replacement to finish before exporting.'}
+        Assert-AllBackupEmulatorsClosed $Settings
+        Initialize-LauncherAppExportNative
+        $inventory=Get-BootInventory $Settings
+        $ids=@($inventory.Keys|Where-Object{$Settings.ExcludedLdPlayerIds -notcontains [int]$_}|Sort-Object {[int]$_})
+        if(-not $ids.Count){throw 'No included emulator was found. Check excluded IDs.'}
+        $vms=Join-Path $Settings.LdPlayerInstallPath 'vms'
+        $sources=@{}
+        foreach($id in $ids){
+            $disk=Join-Path $vms "leidian$id\data.vmdk";Assert-InstanceReplacementDirectory $disk $vms
+            if(-not [IO.File]::Exists($disk) -or ([IO.FileInfo]$disk).Length -le 0){throw "LDPlayer $id has no readable data.vmdk. No export was started."}
+            $sources[[int]$id]=$disk
+        }
+        $destinationRoot=[IO.Path]::GetFullPath($Destination)
+        if(-not [IO.Directory]::Exists($destinationRoot)){throw 'Choose an existing export folder.'}
+        Assert-InstanceReplacementDirectory $destinationRoot ([IO.Path]::GetPathRoot($destinationRoot))
+        $vmsRoot=[IO.Path]::GetFullPath($vms).TrimEnd('\')
+        if($destinationRoot.TrimEnd('\').Equals($vmsRoot,[StringComparison]::OrdinalIgnoreCase) -or $destinationRoot.StartsWith($vmsRoot+'\',[StringComparison]::OrdinalIgnoreCase)){throw 'Choose an export folder outside the LDPlayer vms folder.'}
+        $name='app-data-export-'+[datetime]::Now.ToString('yyyyMMdd-HHmmss')+'-'+[guid]::NewGuid().ToString('N').Substring(0,8)
+        $final=Join-Path $destinationRoot $name;$stage=$final+'.incomplete'
+        $null=[IO.Directory]::CreateDirectory($stage);Protect-DiskBackupDirectory $stage
+        $manifest=@{Version=1;Kind='CurrentEmulatorAppDataExport';State='Exporting';StartedUtc=[datetime]::UtcNow.ToString('o');EmulatorIds=$ids;Packages=@($Settings.GamePackages);Source='Current data.vmdk files';Apps=@()}
+        Write-TemplateStageManifest (Join-Path $stage 'export.json') $manifest
+        $total=$ids.Count*$Settings.GamePackages.Count;$done=0
+        foreach($id in $ids){
+            if([IO.File]::Exists($StopPath)){throw [OperationCanceledException]::new('App-data export cancelled.')}
+            Assert-AllBackupEmulatorsClosed $Settings
+            $disk=[LauncherOfflineDisk]::new($sources[[int]$id])
+            try{
+                foreach($package in $Settings.GamePackages){
+                    if([IO.File]::Exists($StopPath)){throw [OperationCanceledException]::new('App-data export cancelled.')}
+                    Write-Host "Exporting LDPlayer $id / $package ($($done+1)/$total)..."
+                    $folder=Join-Path $stage "$id\$package";$null=[IO.Directory]::CreateDirectory($folder)
+                    $part=Join-Path $folder 'app-data.tar.partial'
+                    $result=$disk.ExportApp($package,$part,$StopPath)
+                    $archive=Join-Path $folder 'app-data.tar';[IO.File]::Move($part,$archive)
+                    $entry=@{EmulatorId=[int]$id;Package=$package;Archive="$id/$package/app-data.tar";Sha256=$result.Sha256;Files=$result.Files;Directories=$result.Directories;Links=$result.Links;Bytes=$result.Bytes;ArchiveBytes=$result.ArchiveBytes}
+                    $manifest.Apps+=@($entry);$done++
+                    Write-TemplateStageManifest (Join-Path $stage 'export.json') $manifest
+                }
+            }finally{$disk.Dispose()}
+        }
+        Assert-AllBackupEmulatorsClosed $Settings
+        if([IO.File]::Exists($StopPath)){throw [OperationCanceledException]::new('App-data export cancelled.')}
+        $readme="App data exported from the current closed emulators' data.vmdk files.`r`n`r`nEach emulator ID/app package folder contains app-data.tar. It preserves the app's files, empty directories, permissions, owners and symbolic links. Preferences, databases and caches are included. Android paths inside the archives are relative to the data partition.`r`n`r`nOnly files stored in data.vmdk are included. Separate sdcard.vmdk contents and unrelated shared folders are not included. These archives can contain account sessions and private app data. Keep this folder private.`r`n`r`nexport.json lists the exported archives and SHA-256 hashes. No emulator was opened, no root/ADB command was used, and source disks were not changed.`r`n"
+        [IO.File]::WriteAllText((Join-Path $stage 'README.txt'),$readme,[Text.UTF8Encoding]::new($false))
+        $manifest.State='Complete';$manifest.CompletedUtc=[datetime]::UtcNow.ToString('o');Write-TemplateStageManifest (Join-Path $stage 'export.json') $manifest
+        [IO.Directory]::Move($stage,$final)
+        Write-Host "App-data export complete: $done apps from $($ids.Count) emulators."
+        return @{Directory=$final;Emulators=$ids.Count;Apps=$done}
+    }catch{
+        if($stage -and [IO.Directory]::Exists($stage) -and $manifest){
+            try{$manifest.State=if([IO.File]::Exists($StopPath)){'Cancelled'}else{'Incomplete'};$manifest.Error=$_.Exception.Message;Write-TemplateStageManifest (Join-Path $stage 'export.json') $manifest}catch{}
+        }
+        throw
+    }finally{if($commitHeld){$commit.ReleaseMutex()};$commit.Dispose();if($held){$mutex.ReleaseMutex()};$mutex.Dispose()}
+}
+function Complete-LauncherUiAppDataExport {
+    $task=$Ui.ExportTask;if(-not $task){return}
+    foreach($entry in @($task.Worker.Streams.Information.ReadAll())){if($entry.MessageData){Add-LauncherUiLog ([string]$entry.MessageData+"`r`n")}}
+    if(-not $task.Handle.IsCompleted){return}
+    try{
+        $result=@($task.Worker.EndInvoke($task.Handle))
+        if($task.Worker.Streams.Error.Count){throw $task.Worker.Streams.Error[0].Exception}
+        if(-not $result.Count -or -not $result[-1].Directory){throw 'The exporter returned no completed output folder.'}
+        $export=$result[-1];$message="Exported $($export.Apps) apps from $($export.Emulators) emulators.`r`n$($export.Directory)"
+        Add-LauncherUiLog ($message+"`r`n")
+        [Windows.Forms.MessageBox]::Show($Ui.Form,$message,'App-data export complete',[Windows.Forms.MessageBoxButtons]::OK,[Windows.Forms.MessageBoxIcon]::Information)|Out-Null
+    }catch{
+        $cancelled=[IO.File]::Exists($task.StopPath)
+        $message=if($cancelled){'App-data export cancelled. Partial output stays in its .incomplete folder.'}else{'App-data export did not finish: '+$_.Exception.Message}
+        Add-LauncherUiLog ($message+"`r`n")
+        if(-not $cancelled){[Windows.Forms.MessageBox]::Show($Ui.Form,$message,'App-data export',[Windows.Forms.MessageBoxButtons]::OK,[Windows.Forms.MessageBoxIcon]::Warning)|Out-Null}
+    }finally{
+        $task.Worker.Dispose();if([IO.File]::Exists($task.StopPath)){[IO.File]::Delete($task.StopPath)}
+        $Ui.ExportTask=$null;Set-LauncherUiProperty $Ui.ExportData Text 'Export app data';Set-LauncherUiProperty $Ui.ExportData Enabled $true
+    }
+}
+function Initialize-LauncherAppExportNative {
+    if('LauncherAppExportResult' -as [type]){return}
+    throw 'The app-data exporter is unavailable. Reopen the updated launcher.'
+}
+function Update-LauncherUiAppDataExport {
+    Complete-LauncherUiAppDataExport
+    if(-not $Ui.ExportData){return}
+    $active=[bool]$Ui.ExportTask
+    Set-LauncherUiProperty $Ui.ExportData Enabled ([bool]($active -or (-not ($Ui.Process -and -not $Ui.Process.HasExited) -and -not (Test-LauncherRunning $Ui.Directory) -and -not $Ui.ForceClosePending -and -not $Ui.ForceCloseTask -and -not $Ui.ArrangeTask)))
+    if($active){
+        foreach($name in @('Start','Save','Reload','Reset','ResetCount','SkipRepair','ForceClose','StopClose','Arrange','Stop')){Set-LauncherUiProperty $Ui[$name] Enabled $false}
+        Set-LauncherUiProperty $Ui.Settings ReadOnly $true;Set-LauncherUiProperty $Ui.ServerLinks ReadOnly $true
+        Set-LauncherUiProperty $Ui.Status Text 'Exporting app data - emulators must stay closed'
+        Set-LauncherUiProperty $Ui.Workers Text 'Workers: stopped during app-data export'
+    }
+}
+function Initialize-LauncherLogUiNative {
     if('LauncherLogView' -as [type]){return}
     Add-Type -ReferencedAssemblies @('System.dll','System.Core.dll','System.Xml.dll','System.Drawing.dll','System.Windows.Forms.dll') -TypeDefinition @'
 using System;
@@ -734,7 +860,7 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Diagnostics;
 
-public sealed class LauncherOfflineDisk : IDisposable {
+public sealed partial class LauncherOfflineDisk : IDisposable {
     readonly FileStream file;
     readonly long capacity, grain, directory;
     readonly int entries;
@@ -895,6 +1021,144 @@ public static class LauncherOfflineSession {
             sha.TransformFinalBlock(new byte[0],0,0);output.Flush(true);if(requireAllClosed)AssertAllClosed();
             return BitConverter.ToString(sha.Hash).Replace("-","");
         }
+    }
+}
+
+public sealed class LauncherAppExportResult {
+    public string Package,Archive,Sha256;
+    public long Files,Directories,Links,Bytes,ArchiveBytes;
+}
+
+public sealed partial class LauncherOfflineDisk {
+    sealed class ExportEntry {public uint Inode;public string Name;}
+    sealed class ExportExtent {public long Logical,Physical,Count;public bool Empty;}
+    sealed class ExportState {
+        public Stream Output;public string Stop;public long Files,Directories,Links,Bytes;
+        public System.Collections.Generic.HashSet<uint> Active=new System.Collections.Generic.HashSet<uint>();
+    }
+    static void ExportCheck(string stop){if(!String.IsNullOrEmpty(stop)&&File.Exists(stop))throw new OperationCanceledException("App-data export cancelled. Partial files were kept in its incomplete folder.");}
+    System.Collections.Generic.List<ExportEntry> ExportChildren(uint number){
+        byte[] bytes=Data(number);var list=new System.Collections.Generic.List<ExportEntry>();var names=new System.Collections.Generic.HashSet<string>(StringComparer.Ordinal);
+        var utf8=new UTF8Encoding(false,true);
+        for(int p=0;p+8<=bytes.Length;){
+            uint ino=U32(bytes,p);int length=U16(bytes,p+4),count=bytes[p+6];
+            if(length<8||p+length>bytes.Length||count>length-8)throw new IOException("An app directory has invalid entries. Export was not marked complete.");
+            if(ino!=0){
+                string name=utf8.GetString(bytes,p+8,count);
+                if(name!="."&&name!=".."){
+                    if(name.Length==0||name.IndexOf('/')>=0||name.IndexOf('\0')>=0||!names.Add(name))throw new IOException("An app directory has an unsafe or repeated entry.");
+                    list.Add(new ExportEntry{Inode=ino,Name=name});
+                }
+            }
+            p+=length;
+        }
+        return list;
+    }
+    uint ExportResolve(string path,int depth){
+        if(depth>8)throw new IOException("Too many symbolic links in the app directory path.");
+        var parts=new System.Collections.Generic.List<string>();
+        foreach(string part in path.Split('/')){if(part==""||part==".")continue;if(part==".."){if(parts.Count==0)throw new IOException("App directory escaped the data partition.");parts.RemoveAt(parts.Count-1);}else parts.Add(part);}
+        uint ino=2;var prefix=new System.Collections.Generic.List<string>();
+        for(int i=0;i<parts.Count;i++){
+            ino=Child(ino,parts[i]);
+            if((U16(Inode(ino),0)&0xf000)==0xa000){
+                string target=new UTF8Encoding(false,true).GetString(Data(ino));
+                if(target.StartsWith("/data/",StringComparison.Ordinal))target=target.Substring(6);
+                else if(target.StartsWith("/",StringComparison.Ordinal))throw new IOException("An app path links outside data.vmdk.");
+                else target=String.Join("/",prefix.ToArray())+"/"+target;
+                for(int j=i+1;j<parts.Count;j++)target+="/"+parts[j];return ExportResolve(target,depth+1);
+            }
+            prefix.Add(parts[i]);
+        }
+        return ino;
+    }
+    void ExportExtents(byte[] tree,System.Collections.Generic.List<ExportExtent> spans,int depth,ExportState state){
+        ExportCheck(state.Stop);
+        if(depth<0||U16(tree,0)!=0xf30a)throw new IOException("Invalid app-file extent tree.");
+        int count=U16(tree,2),level=U16(tree,6);
+        if(12+count*12>tree.Length||level>5)throw new IOException("Invalid app-file extent count.");
+        for(int i=0;i<count;i++){
+            int p=12+i*12;
+            if(level>0){ExportExtents(Block(U32(tree,p+4)+(long)U16(tree,p+8)*4294967296L),spans,depth-1,state);continue;}
+            int encoded=U16(tree,p+4);if(encoded==0)throw new IOException("An app-file extent has no blocks.");
+            bool empty=encoded>32768;long length=empty?encoded-32768:encoded;
+            spans.Add(new ExportExtent{Logical=U32(tree,p),Physical=U32(tree,p+8)+(long)U16(tree,p+6)*4294967296L,Count=length,Empty=empty});
+            if(spans.Count>1000000)throw new IOException("The app-file extent count exceeds the export limit.");
+        }
+    }
+    void ExportFile(uint number,byte[] inode,long size,ExportState state){
+        var spans=new System.Collections.Generic.List<ExportExtent>();
+        bool extents=(U32(inode,32)&0x80000)!=0;
+        if(extents){byte[] tree=new byte[60];Buffer.BlockCopy(inode,40,tree,0,60);ExportExtents(tree,spans,5,state);spans.Sort((a,b)=>a.Logical.CompareTo(b.Logical));}
+        int span=0;byte[] zeros=new byte[blockSize];long per=blockSize/4;
+        for(long logical=0,offset=0;offset<size;logical++,offset+=blockSize){
+            ExportCheck(state.Stop);long physical=0;
+            if(extents){while(span<spans.Count&&spans[span].Logical+spans[span].Count<=logical)span++;if(span<spans.Count&&spans[span].Logical<=logical&&!spans[span].Empty)physical=spans[span].Physical+(logical-spans[span].Logical);}
+            else{
+                long n=logical;
+                if(n<12)physical=U32(inode,40+(int)n*4);
+                else if((n-=12)<per)physical=Indirect(U32(inode,88),n,1);
+                else if((n-=per)<per*per)physical=Indirect(U32(inode,92),n,2);
+                else physical=Indirect(U32(inode,96),n-per*per,3);
+            }
+            byte[] bytes=physical==0?zeros:Block(physical);state.Output.Write(bytes,0,(int)Math.Min(blockSize,size-offset));
+        }
+    }
+    static void ExportOctal(byte[] header,int offset,int length,long number){
+        if(number<0)throw new IOException("Negative file metadata cannot be exported.");
+        string value=Convert.ToString(number,8);
+        if(value.Length>=length)throw new IOException("App-file metadata exceeds the supported TAR format.");
+        byte[] bytes=Encoding.ASCII.GetBytes(value.PadLeft(length-1,'0')+"\0");Buffer.BlockCopy(bytes,0,header,offset,length);
+    }
+    static void ExportText(byte[] header,int offset,int length,string value){byte[] bytes=Encoding.UTF8.GetBytes(value);Buffer.BlockCopy(bytes,0,header,offset,Math.Min(length,bytes.Length));}
+    static void ExportHeader(Stream output,string name,string link,char type,long size,int mode,long uid,long gid,long modified){
+        byte[] header=new byte[512];ExportText(header,0,100,name);ExportOctal(header,100,8,mode&0xfff);ExportOctal(header,108,8,uid);ExportOctal(header,116,8,gid);ExportOctal(header,124,12,size);ExportOctal(header,136,12,modified);
+        for(int i=148;i<156;i++)header[i]=32;header[156]=(byte)type;ExportText(header,157,100,link);ExportText(header,257,6,"ustar\0");ExportText(header,263,2,"00");
+        long sum=0;foreach(byte value in header)sum+=value;ExportText(header,148,8,Convert.ToString(sum,8).PadLeft(6,'0')+"\0 ");output.Write(header,0,512);
+    }
+    static void ExportPadding(Stream output,long size){int count=(int)((512-size%512)%512);if(count>0)output.Write(new byte[count],0,count);}
+    static void ExportLong(Stream output,string value,char type){byte[] bytes=Encoding.UTF8.GetBytes(value+"\0");ExportHeader(output,"././@LongLink","",type,bytes.Length,420,0,0,0);output.Write(bytes,0,bytes.Length);ExportPadding(output,bytes.Length);}
+    void ExportTree(uint number,string path,int depth,ExportState state){
+        ExportCheck(state.Stop);if(depth>128||path.Length>32768)throw new IOException("App data exceeds supported directory depth.");
+        byte[] inode=Inode(number);int fullMode=U16(inode,0),kind=fullMode&0xf000;
+        if((U32(inode,32)&0x10000000)!=0)throw new IOException("Encrypted app files cannot be exported offline.");
+        long uid=U16(inode,2)+(inode.Length>=122?(long)U16(inode,120)*65536:0),gid=U16(inode,24)+(inode.Length>=124?(long)U16(inode,122)*65536:0);
+        long size=U32(inode,4)+(kind==0x8000?(long)U32(inode,108)*4294967296L:0),modified=U32(inode,16);
+        if(kind!=0x4000&&kind!=0x8000&&kind!=0xa000)throw new IOException("An app directory contains a special file that cannot be exported safely.");
+        string name=kind==0x4000?path+"/":path,link=kind==0xa000?new UTF8Encoding(false,true).GetString(Data(number)):"";
+        if(Encoding.UTF8.GetByteCount(name)>100)ExportLong(state.Output,name,'L');if(Encoding.UTF8.GetByteCount(link)>100)ExportLong(state.Output,link,'K');
+        ExportHeader(state.Output,name,link,kind==0x4000?'5':kind==0xa000?'2':'0',kind==0x8000?size:0,fullMode,uid,gid,modified);
+        if(kind==0x8000){ExportFile(number,inode,size,state);ExportPadding(state.Output,size);state.Files++;state.Bytes+=size;}
+        else if(kind==0xa000){state.Links++;}
+        else{
+            state.Directories++;if(!state.Active.Add(number))throw new IOException("A repeated app directory prevented a complete export.");
+            foreach(var child in ExportChildren(number))ExportTree(child.Inode,path+"/"+child.Name,depth+1,state);
+            state.Active.Remove(number);
+        }
+    }
+    public LauncherAppExportResult ExportApp(string package,string archive,string stop){
+        if(!System.Text.RegularExpressions.Regex.IsMatch(package,@"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$"))throw new ArgumentException("Invalid app package name.");
+        ExportCheck(stop);uint privateRoot;
+        string privatePath="data/"+package;
+        try{privateRoot=ExportResolve(privatePath,0);}catch(FileNotFoundException){privatePath="user/0/"+package;privateRoot=ExportResolve(privatePath,0);}
+        if((U16(Inode(privateRoot),0)&0xf000)!=0x4000)throw new IOException("The app private-data directory is missing.");
+        var state=new ExportState{Stop=stop};var roots=new System.Collections.Generic.List<string>{privatePath};
+        foreach(string root in new[]{"user_de/0/","media/0/Android/data/","media/0/Android/obb/","media/0/Android/media/"}){
+            string path=root+package;try{uint ino=ExportResolve(path,0);if((U16(Inode(ino),0)&0xf000)==0x4000)roots.Add(path);else throw new IOException("An app-data root is not a directory.");}catch(FileNotFoundException){}
+        }
+        using(var output=new FileStream(archive,FileMode.CreateNew,FileAccess.Write,FileShare.Read,1048576,FileOptions.SequentialScan)){
+            state.Output=output;ExportTree(privateRoot,privatePath,0,state);
+            for(int i=1;i<roots.Count;i++)ExportTree(ExportResolve(roots[i],0),roots[i],0,state);
+            output.Write(new byte[1024],0,1024);output.Flush(true);
+        }
+        string hash;
+        using(var sha=SHA256.Create())using(var input=File.OpenRead(archive)){
+            byte[] buffer=new byte[1048576];int count;
+            while((count=input.Read(buffer,0,buffer.Length))>0){ExportCheck(stop);sha.TransformBlock(buffer,0,count,buffer,0);}
+            sha.TransformFinalBlock(new byte[0],0,0);hash=BitConverter.ToString(sha.Hash).Replace("-","");
+        }
+        ExportCheck(stop);
+        return new LauncherAppExportResult{Package=package,Archive=archive,Sha256=hash,Files=state.Files,Directories=state.Directories,Links=state.Links,Bytes=state.Bytes,ArchiveBytes=new FileInfo(archive).Length};
     }
 }
 
@@ -6275,6 +6539,7 @@ function Invoke-LauncherCloseRunningInstances {
 }
 
 function Start-LauncherUiStopAndClose {
+    if($Ui.ExportTask){throw 'Wait for app-data export to finish or cancel it first.'}
     if($Ui.ForceClosePending -or $Ui.ForceCloseTask){return}
     $Ui.CloseCancelPath=Join-Path ([IO.Path]::GetTempPath()) ('launcher-close-'+[guid]::NewGuid().ToString('N')+'.stop')
     $Ui.CloseCancelRequested=$false;$Ui.CloseInstances=$true;$Ui.ForceClosePending=$true
@@ -6286,6 +6551,7 @@ function Start-LauncherUiStopAndClose {
 }
 
 function Confirm-LauncherUiForceClose {
+    if($Ui.ExportTask){throw 'Wait for app-data export to finish or cancel it first.'}
     if($Ui.ForceClosePending -or $Ui.ForceCloseTask){return}
     $message="Force close ALL running dnplayer.exe, ld9boxheadless.exe, ld9BoxSVC.exe and adb.exe processes?`r`n`r`nThis affects every LDPlayer instance, including excluded instances. Unsaved app progress may be lost.`r`n`r`nThe tool will stop its workers and finish any active disk operation before force closing these processes."
     $answer=[Windows.Forms.MessageBox]::Show($Ui.Form,$message,'Force close LDPlayer',[Windows.Forms.MessageBoxButtons]::YesNo,[Windows.Forms.MessageBoxIcon]::Warning,[Windows.Forms.MessageBoxDefaultButton]::Button2)
@@ -6367,6 +6633,7 @@ function Get-LauncherWindowLayoutSettings {
 }
 
 function Start-LauncherUiWindowArrangement {
+    if($Ui.ExportTask){throw 'Wait for app-data export to finish or cancel it first.'}
     if($Ui.ForceClosePending -or $Ui.ForceCloseTask){throw 'Wait for force close to finish.'}
     if($Ui.ArrangeTask){return}
     $busy=($Ui.Process -and -not $Ui.Process.HasExited) -or (Test-LauncherRunning $Ui.Directory)
@@ -7043,6 +7310,7 @@ function Invoke-LauncherGeneralReset {
 }
 
 function Confirm-LauncherUiReset {
+    if($Ui.ExportTask){throw 'Wait for app-data export to finish or cancel it first.'}
     if($Ui.ForceClosePending -or $Ui.ForceCloseTask){throw 'Wait for force close to finish.'}
     if(($Ui.Process -and -not $Ui.Process.HasExited) -or (Test-LauncherRunning $Ui.Directory)){throw 'Stop the tool before creating emulator copies.'}
     if($Ui.ArrangeTask){throw 'Wait for window arrangement to finish.'}
@@ -7125,6 +7393,7 @@ function New-LauncherWorkerStartInfo {
 
 function Start-LauncherUiRun {
     param([ValidateSet('Run','Reset')][string]$Operation='Run')
+    if($Ui.ExportTask){throw 'Wait for app-data export to finish or cancel it first.'}
     if($Ui.ForceClosePending -or $Ui.ForceCloseTask){throw 'Wait for force close to finish.'}
     if($Ui.Process -and -not $Ui.Process.HasExited){throw 'The previous run is still stopping. Wait until the status says Stopped.'}
     if(Test-LauncherRunning $Ui.Directory){throw 'The tool is already running from this folder.'}
@@ -7221,7 +7490,7 @@ function Update-LauncherUi {
     Complete-LauncherUiForceClose
     if($Ui.OutputSink){Add-LauncherUiLog ($Ui.OutputSink.Drain())}
     $ownRunning=$Ui.Process -and -not $Ui.Process.HasExited
-    $busy=[bool]($ownRunning -or (Test-LauncherRunning $Ui.Directory))
+    $busy=[bool]($ownRunning -or (-not $Ui.ExportTask -and (Test-LauncherRunning $Ui.Directory)))
     $forceBusy=[bool]($Ui.ForceClosePending -or $Ui.ForceCloseTask)
     if($busy -and -not $Ui.LastWasBusy){$null=$Ui.Settings.EndEdit()}
     Set-LauncherUiProperty $Ui.Settings ReadOnly ([bool]($busy -or $forceBusy))
@@ -7284,6 +7553,7 @@ function Update-LauncherUi {
     if(([datetime]::UtcNow-$Ui.LastAccountRefresh).TotalSeconds -ge 3){Read-LauncherUiAccounts;$Ui.LastAccountRefresh=[datetime]::UtcNow}
     Update-LauncherTemplateWarningUi
     Update-DiskBackupWarningUi
+    Update-LauncherUiAppDataExport
 }
 
 function Initialize-LauncherDarkControls {
@@ -7488,10 +7758,14 @@ function Show-LauncherUi {
     
     
     
+    $exportData=New-Object LauncherDarkButton;$Ui.ExportData=$exportData;$exportData.Text='Export app data'
+    $exportData.Size=[Drawing.Size]::new(142,36);$exportData.Margin=[Windows.Forms.Padding]::new(0,4,8,4);$actions.Controls.Add($exportData)
+    $exportData.Add_Click({try{Start-LauncherUiAppDataExport}catch{Add-LauncherUiLog ($_.Exception.Message+"`r`n");[Windows.Forms.MessageBox]::Show($Ui.Form,$_.Exception.Message,'App-data export',[Windows.Forms.MessageBoxButtons]::OK,[Windows.Forms.MessageBoxIcon]::Warning)|Out-Null}})
     $actions.Add_SizeChanged({if($Ui.Form.IsHandleCreated -and -not $Ui.Form.IsDisposed){$null=$Ui.Form.BeginInvoke([Action]{Update-LauncherUiToolbarHeight})}})
     $form.Add_Shown({Update-LauncherUiInputSizes;Update-LauncherUiToolbarHeight});$form.Add_Resize({Update-LauncherUiInputSizes;Update-LauncherUiToolbarHeight})
     $form.Add_FormClosing({
         param($sender,$event)
+        if($Ui.ExportTask){$event.Cancel=$true;[IO.File]::WriteAllText($Ui.ExportTask.StopPath,'stop');Add-LauncherUiLog 'Cancelling app-data export. Close the launcher after it finishes.';return}
         if($Ui.ForceClosePending -or $Ui.ForceCloseTask){$event.Cancel=$true;[Windows.Forms.MessageBox]::Show('Wait for the current instance-close operation to finish before closing the launcher.','Closing LDPlayer')|Out-Null;return}
         $busy=($Ui.Process -and -not $Ui.Process.HasExited) -or (Test-LauncherRunning $Ui.Directory)
         if($busy){
