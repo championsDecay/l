@@ -451,6 +451,8 @@ function Invoke-LauncherAppDataImport {
         $existing=Get-LauncherResetInventory;$allowed=@(0)+@($plan.Plans.TargetId)
         foreach($id in $existing.Keys){if($allowed -notcontains [int]$id){throw "LDPlayer $id is outside the saved import plan. It was left unchanged."}}
         $tools=Initialize-LauncherOfflineImportTools $Settings $StopPath
+        if($tools -isnot [string] -or [string]::IsNullOrWhiteSpace($tools) -or -not [IO.Directory]::Exists($tools)){throw 'Offline tool setup returned no valid tools folder. Saved backups were not reset.'}
+        if([string]::IsNullOrWhiteSpace([string]$Settings.RestoreStateDirectory)){throw 'The import recovery folder is missing from the worker settings. Saved backups were not reset.'}
         $stage=Join-Path $Settings.RestoreStateDirectory ('import-'+$journal.Token);Assert-InstanceReplacementDirectory $stage $directory;$null=[IO.Directory]::CreateDirectory($stage);Protect-DiskBackupDirectory $stage
         $entries=@{}
         foreach($row in $plan.Plans){foreach($app in $row.Apps){
@@ -537,7 +539,7 @@ function Receive-LauncherOfflineToolFile {
             if($watch.Elapsed.TotalSeconds -gt 60){$client.CancelAsync();throw 'Portable tool download timed out. No emulator was changed.'}
             Start-Sleep -Milliseconds 100
         }
-        $job.GetAwaiter().GetResult()
+        $null=$job.GetAwaiter().GetResult()
     }finally{$client.Dispose()}
 }
 function Update-LauncherUiAppDataExport {
