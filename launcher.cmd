@@ -23,7 +23,7 @@ if not "%flowExit%"=="0" pause
 exit /b %flowExit%
 :LAUNCHER_POWERSHELLfunction Complete-LauncherUiAppDataImport {
     $task=$Ui.ImportTask;if(-not $task -or $task.Completing){return}
-    foreach($entry in @($task.Worker.Streams.Information.ReadAll())){if($entry.MessageData){Add-LauncherUiLog ([string]$entry.MessageData+"`r`n")}}
+    foreach($entry in @($task.Worker.Streams.Information.ReadAll())){if($entry.MessageData){$message=[string]$entry.MessageData;if($message.StartsWith('APP_IMPORT_PROGRESS|',[StringComparison]::Ordinal)){$task.Phase=$message.Substring(20)}else{Add-LauncherUiLog ($message+"`r`n")}}}
     if(-not $task.Handle.IsCompleted){return};$task.Completing=$true
     try{$result=@($task.Worker.EndInvoke($task.Handle));if($task.Worker.Streams.Error.Count){throw $task.Worker.Streams.Error[0].Exception};if(-not $result.Count -or -not $result[-1].Emulators){throw 'Import returned no completed result.'};$message="Imported $($result[-1].Apps) apps into $($result[-1].Emulators) new emulators. Root is OFF; all instances remain closed.";Add-LauncherUiLog ($message+"`r`n");Read-LauncherUiSettings;Read-LauncherUiAccounts;Show-LauncherAppDataNotice $message 'App-data import complete'}
     catch{$message='Import did not finish: '+(Get-LauncherImportFailureMessage $_)+'. Select the same export to resume.';Add-LauncherUiLog ($message+"`r`n");Show-LauncherAppDataNotice $message 'App-data import' -Failure}
@@ -193,6 +193,10 @@ function Initialize-LauncherOfflineImportTools {
     if($version.ExitCode -or ($version.Output+$version.Error) -notmatch 'debugfs 1[.]44[.]5'){throw 'The portable filesystem tool is incompatible with this PC.'}
     return $tools
 }
+function Write-LauncherImportPhase {
+    param([string]$Message)
+    Write-Host ('APP_IMPORT_PROGRESS|'+$Message)
+}
 function Get-LauncherAppImportPlan {
     param($Settings,[string]$ExportDirectory)
     $root=[IO.Path]::GetFullPath($ExportDirectory).TrimEnd('\');Assert-InstanceReplacementDirectory $root ([IO.Path]::GetPathRoot($root))
@@ -270,9 +274,11 @@ function Expand-LauncherOfflineToolPackage {
 function Invoke-LauncherImportPackage {
     param($Settings,[string]$DiskPath,[string]$Package,[LauncherImportEntry[]]$Entries,[string]$Work,[string]$Tools,[string]$StopPath)
     $quote={param($value)[LauncherImportArchive]::Quote(([string]$value).Replace('\','/'))}
+    $importLabel=if($Settings.ImportCurrentId){"LDPlayer $($Settings.ImportCurrentId) / $Package"}else{$Package}
     $raw=Join-Path $Work 'partition.ext4';$context=Join-Path $Work 'context.bin';$commands=Join-Path $Work 'commands.txt'
     $before=[IO.FileInfo]$DiskPath;$sourceLength=$before.Length;$sourceTicks=$before.LastWriteTimeUtc.Ticks
     $disk=[LauncherOfflineDisk]::new($DiskPath)
+    Write-LauncherImportPhase ($importLabel+': preparing offline filesystem copy')
     try{$owners=$disk.ImportOwners($Package);$removals=$disk.ImportRemovalList($Package);$disk.CreateEditablePartition($raw,$StopPath)}finally{$disk.Dispose()}
     $checker=Join-Path $Tools 'e2fsck.exe';$debug=Join-Path $Tools 'debugfs.exe'
     Repair-LauncherImportFilesystemCopy $Tools $raw $Work $StopPath ('Template copy for '+$Package)
@@ -313,13 +319,16 @@ function Invoke-LauncherImportPackage {
         if($labelRoot.Count){$lines.Add('ea_set -f '+(& $quote $labels[$labelRoot[0]])+' '+$destination+' security.selinux')}
     }
     [IO.File]::WriteAllText($commands,($lines -join "`n")+"`n",[Text.UTF8Encoding]::new($false))
+    Write-LauncherImportPhase ($importLabel+': writing '+@($Entries|Where-Object{$_.Type -eq '0'}).Count+' files')
     $result=Invoke-LauncherOfflineTool $debug @('-w','-f',$commands,$raw) $Work $StopPath
     if($result.ExitCode){throw 'The offline app-data write failed.'}
     Repair-LauncherImportFilesystemCopy $Tools $raw $Work $StopPath ('Restored app data for '+$Package)
     $now=[IO.FileInfo]$DiskPath;if($now.Length -ne $sourceLength -or $now.LastWriteTimeUtc.Ticks -ne $sourceTicks){throw 'The target disk changed while import was preparing. Keep every emulator closed and resume this import.'}
+    Write-LauncherImportPhase ($importLabel+': saving restored data to the new disk')
     [LauncherOfflineDisk]::ApplyEditablePartition($DiskPath,$raw,$StopPath)
     $reader=[LauncherOfflineDisk]::new($DiskPath)
     try{
+        Write-LauncherImportPhase ($importLabel+': verifying imported files')
         $reader.VerifyImported($Entries,$Package,$owners[0],$owners[1],$StopPath)
         $actual=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal);foreach($line in $reader.ImportRemovalList($Package)){$null=$actual.Add($line)}
         $expected=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal);foreach($entry in $Entries){$null=$expected.Add($(if($entry.Type -eq '5'){'rmdir '}else{'rm '})+(& $quote ('/'+$entry.Path)))}
@@ -416,12 +425,19 @@ function Complete-LauncherUiAppDataExport {
         $Ui.ExportTask=$null;Set-LauncherUiProperty $Ui.ExportData Text 'Export app data';Set-LauncherUiProperty $Ui.ExportData Enabled $true
     }
 }
+function Assert-LauncherImportEmulatorsClosed {
+    param($Settings)
+    $Config=$Settings;$Config.ImportOfflineActive=$true
+    Initialize-OfflineDiskNative
+    [LauncherOfflineSession]::AssertAllClosed()
+    $null=Assert-LauncherResetClosed
+}
 function Start-LauncherUiAppDataImport {
     if($Ui.ImportTask){[IO.File]::WriteAllText($Ui.ImportTask.StopPath,'stop');Set-LauncherUiProperty $Ui.ImportData Text 'Cancelling import...';return}
     if($Ui.ExportTask -or ($Ui.Process -and -not $Ui.Process.HasExited) -or (Test-LauncherRunning $Ui.Directory) -or $Ui.ForceClosePending -or $Ui.ForceCloseTask -or $Ui.ArrangeTask){throw 'Stop other launcher operations before importing.'}
-    $settings=Read-FlowConfig $Ui.ConfigPath;$reset=Get-LauncherResetSettings $Ui.ConfigPath;foreach($key in $reset.Keys){$settings[$key]=$reset[$key]}
+    $settings=Read-FlowConfig $Ui.ConfigPath;$reset=Get-LauncherResetSettings $Ui.ConfigPath;foreach($key in $reset.Keys){$settings[$key]=$reset[$key]};$settings.ImportOfflineActive=$true
     if(-not [IO.File]::Exists((Join-Path $Ui.Directory 'launcher-import.pending.json'))){$null=Assert-LauncherResetOnlyTemplate $settings}
-    Assert-AllBackupEmulatorsClosed $settings
+    Assert-LauncherImportEmulatorsClosed $settings
     $dialog=[Windows.Forms.FolderBrowserDialog]::new();$dialog.Description='Select the completed app-data-export folder';$dialog.SelectedPath=$Ui.Directory
     try{if($dialog.ShowDialog($Ui.Form) -ne [Windows.Forms.DialogResult]::OK){return};$selected=$dialog.SelectedPath}finally{$dialog.Dispose()}
     $plan=Get-LauncherAppImportPlan $settings $selected
@@ -435,7 +451,7 @@ function Start-LauncherUiAppDataImport {
 }
 function Invoke-LauncherAppDataImport {
     param($Settings,[string]$ExportDirectory,[string]$StopPath)
-    $Config=$Settings;$Config.StopFilePath=$StopPath;$directory=[IO.Path]::GetDirectoryName($Settings.ConfigFilePath)
+    $Config=$Settings;$Config.StopFilePath=$StopPath;$Config.ImportOfflineActive=$true;$directory=[IO.Path]::GetDirectoryName($Settings.ConfigFilePath)
     $paths=Get-LauncherRunPaths $directory;$run=[Threading.Mutex]::new($false,$paths.MutexName);$reset=[Threading.Mutex]::new($false,$Settings.ResetMutexName);$commit=[Threading.Mutex]::new($false,($Settings.RestoreMutexName+'-NewInstance'));$held=@($false,$false,$false)
     $journalPath=Join-Path $directory 'launcher-import.pending.json';$journal=$null;$stage=''
     try{
@@ -446,19 +462,24 @@ function Invoke-LauncherAppDataImport {
             $journal=ConvertFrom-Json ([IO.File]::ReadAllText($journalPath))
             if($journal.Version -ne 1 -or $journal.ExportDirectory -ine $plan.Directory -or $journal.ManifestHash -ine $plan.ManifestHash -or $journal.Token -notmatch '^[a-f0-9]{32}$'){throw 'A different import is incomplete. Select its original export to resume.'}
         }else{
-            $null=Assert-LauncherResetOnlyTemplate $Settings;Assert-AllBackupEmulatorsClosed $Settings
+            $null=Assert-LauncherResetOnlyTemplate $Settings;Assert-LauncherImportEmulatorsClosed $Settings
             if([IO.File]::Exists($Settings.ResetPendingPath)){throw 'A reset is incomplete. Finish or clear it before importing.'}
             $journal=@{Version=1;Token=[guid]::NewGuid().ToString('N');ExportDirectory=$plan.Directory;ManifestHash=$plan.ManifestHash;Plans=$plan.Plans;Phase='Preflight';StateCleared=$false}
         }
-        $null=Assert-LauncherResetClosed;Assert-AllBackupEmulatorsClosed $Settings;Test-LauncherResetBackup
+        $null=Assert-LauncherResetClosed;Assert-LauncherImportEmulatorsClosed $Settings;Test-LauncherResetBackup
         $existing=Get-LauncherResetInventory;$allowed=@(0)+@($plan.Plans.TargetId)
         foreach($id in $existing.Keys){if($allowed -notcontains [int]$id){throw "LDPlayer $id is outside the saved import plan. It was left unchanged."}}
+        Write-LauncherImportPhase 'Preparing offline import tools'
         $tools=Initialize-LauncherOfflineImportTools $Settings $StopPath
         if($tools -isnot [string] -or [string]::IsNullOrWhiteSpace($tools) -or -not [IO.Directory]::Exists($tools)){throw 'Offline tool setup returned no valid tools folder. Saved backups were not reset.'}
         if([string]::IsNullOrWhiteSpace([string]$Settings.RestoreStateDirectory)){throw 'The import recovery folder is missing from the worker settings. Saved backups were not reset.'}
         $stage=Join-Path $Settings.RestoreStateDirectory ('import-'+$journal.Token);Assert-InstanceReplacementDirectory $stage $directory;$null=[IO.Directory]::CreateDirectory($stage);Protect-DiskBackupDirectory $stage
         $entries=@{}
-        foreach($row in $plan.Plans){foreach($app in $row.Apps){
+        $alreadyDone=@{};foreach($completed in $journal.Plans){if($completed.Done){$alreadyDone[[int]$completed.TargetId]=$true}}
+        foreach($row in $plan.Plans){
+            if($alreadyDone.ContainsKey([int]$row.TargetId)){continue}
+            foreach($app in $row.Apps){
+            Write-LauncherImportPhase ("Checking export $($row.SourceId) / $($app.Package)")
             Assert-LauncherResetContinue
             $lock=[IO.File]::Open($app.Archive,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
             try{
@@ -472,14 +493,15 @@ function Invoke-LauncherAppDataImport {
         try{
             $template=Get-LauncherResetTemplateFiles $Settings;foreach($file in $template.Files){$sourceLocks.Add([IO.File]::Open($file,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read))}
             foreach($package in $Settings.GamePackages){$reader=[LauncherOfflineDisk]::new($template.DataFile);try{$null=$reader.ImportOwners($package)}finally{$reader.Dispose()}}
+            Write-LauncherImportPhase 'LDPlayer 0: preparing temporary filesystem check'
             $preflight=Join-Path $stage 'template-check.ext4';if([IO.File]::Exists($preflight)){[IO.File]::Delete($preflight)}
             $reader=[LauncherOfflineDisk]::new($template.DataFile);try{$reader.CreateEditablePartition($preflight,$StopPath)}finally{$reader.Dispose()}
             $templateRepaired=$false;Repair-LauncherImportFilesystemCopy $tools $preflight $stage $StopPath 'LDPlayer 0 preflight' ([ref]$templateRepaired)
             if(-not [IO.File]::Exists($journalPath)){Write-TemplateStageManifest $journalPath $journal}
-            if(-not $journal.StateCleared){Assert-AllBackupEmulatorsClosed $Settings;Assert-LauncherResetContinue;Write-Host 'Export and template validated. Resetting saved backups, exclusions and queues...';Clear-LauncherResetState;Set-LauncherConfigValues $Settings.ConfigFilePath @{ExcludedLdPlayerIds='0';ResetInstanceCount=[string]$plan.Plans.Count} -Automatic;$journal.StateCleared=$true;$journal.Phase='Importing';Write-TemplateStageManifest $journalPath $journal}
+            if(-not $journal.StateCleared){Assert-LauncherImportEmulatorsClosed $Settings;Assert-LauncherResetContinue;Write-Host 'Export and template validated. Resetting saved backups, exclusions and queues...';Clear-LauncherResetState;Set-LauncherConfigValues $Settings.ConfigFilePath @{ExcludedLdPlayerIds='0';ResetInstanceCount=[string]$plan.Plans.Count} -Automatic;$journal.StateCleared=$true;$journal.Phase='Importing';Write-TemplateStageManifest $journalPath $journal}
             $script:ResetNativeIds=@{}
             foreach($row in $journal.Plans){
-                Assert-LauncherResetContinue;Assert-AllBackupEmulatorsClosed $Settings
+                Assert-LauncherResetContinue;Assert-LauncherImportEmulatorsClosed $Settings
                 $id=[int]$row.TargetId;$target=Join-Path $Settings.LdPlayerInstallPath "vms\leidian$id";$owner=Join-Path $target '.launcher-import-owner.json';Assert-InstanceReplacementDirectory $owner (Join-Path $Settings.LdPlayerInstallPath 'vms')
                 $reservation=Join-Path $Settings.LdPlayerInstallPath ("vms\.launcher-import-reserved-$id.json");Assert-InstanceReplacementDirectory $reservation (Join-Path $Settings.LdPlayerInstallPath 'vms')
                 if([IO.Directory]::Exists($target)){
@@ -500,12 +522,14 @@ function Invoke-LauncherAppDataImport {
                     $null=New-LauncherNativeResetInstance $id;Write-TemplateStageManifest $owner @{Token=$journal.Token;SourceId=$row.SourceId;TargetId=$id}
                 }
                 Write-Host "Import $($row.SourceId) -> LDPlayer $id : copying template 0, root OFF."
+                Write-LauncherImportPhase ("LDPlayer $id : copying template 0")
                 Copy-LauncherResetInstanceFiles $id
                 if($templateRepaired){
                     Write-Host "LDPlayer $id : applying the verified template repair to this new copy only."
                     [LauncherOfflineDisk]::ApplyEditablePartition((Join-Path $target 'data.vmdk'),$preflight,$StopPath)
                 }
                 foreach($package in $Settings.GamePackages){
+                    $Settings.ImportCurrentId=$id
                     Assert-LauncherResetContinue;$null=Assert-LauncherResetClosed
                     Write-Host "Import $($row.SourceId) -> LDPlayer $id / $package : restoring and verifying app data..."
                     Invoke-LauncherImportPackage $Settings (Join-Path $target 'data.vmdk') $package $entries["$id/$package"] (Join-Path $stage "$id-$package") $tools $StopPath
@@ -537,11 +561,24 @@ function Update-LauncherUiAppDataExport {
         Set-LauncherUiProperty $Ui.Workers Text 'Workers: stopped during app-data export'
     }
     if($Ui.ImportData){Set-LauncherUiProperty $Ui.ImportData Enabled ([bool]($Ui.ImportTask -or (-not $active -and $Ui.ExportData.Enabled)))}
-    if($Ui.ImportTask){Set-LauncherUiProperty $Ui.ExportData Enabled $false;Set-LauncherUiProperty $Ui.Status Text 'Importing app data - all emulators must remain closed';Set-LauncherUiProperty $Ui.Workers Text 'Workers: stopped during offline import'}
+    if($Ui.ImportTask){Set-LauncherUiProperty $Ui.ExportData Enabled $false;Set-LauncherUiProperty $Ui.Status Text $(if($Ui.ImportTask.Phase){$Ui.ImportTask.Phase}else{'Importing app data - all emulators must remain closed'});Set-LauncherUiProperty $Ui.Workers Text 'Workers: automation paused; offline import active'}
+}
+function Get-LauncherImportNativeInventory {
+    $listing=Invoke-LauncherResetNative @('list2') -TimeoutSeconds 30
+    $map=@{}
+    foreach($line in ($listing -split '\r?\n')){
+        if(-not $line.Trim()){continue}
+        if($line.Trim() -notmatch '^(\d+),(.*?),(-?\d+),(-?\d+),([01]),(-?\d+),(-?\d+)(?:,(\d+),(\d+),(\d+))?$'){throw 'LDPlayer returned an incomplete instance list. Reset was stopped.'}
+        $id=[int]$Matches[1]
+        if($map.ContainsKey($id)){throw 'LDPlayer returned duplicate instance IDs. Reset was stopped.'}
+        $map[$id]=@{Id=$id;Running=($Matches[5] -eq '1' -or [long]$Matches[3] -gt 0 -or [long]$Matches[4] -gt 0 -or [long]$Matches[6] -gt 0 -or [long]$Matches[7] -gt 0)}
+    }
+    return $map
 }
 function Repair-LauncherImportFilesystemCopy {
     param([string]$Tools,[string]$Partition,[string]$Work,[string]$StopPath,[string]$Step,[ref]$WasRepaired)
     $checker=Join-Path $Tools 'e2fsck.exe';$log=Join-Path $Work 'filesystem-check.log'
+    Write-LauncherImportPhase ($Step+': checking filesystem')
     $check=Invoke-LauncherOfflineTool $checker @('-p','-f',$Partition) $Work $StopPath
     [IO.File]::AppendAllText($log,("$Step : automatic check (exit $($check.ExitCode))`r`n"+$check.Output+$check.Error+"`r`n"),[Text.UTF8Encoding]::new($false))
     if($check.ExitCode -notin @(0,1,2)){
@@ -1566,7 +1603,7 @@ public sealed partial class LauncherOfflineDisk {
             string prefix=root+package+"/";if(path.StartsWith(prefix,StringComparison.Ordinal)){relative=path.Substring(prefix.Length);break;}
         }
         if(relative==null)return false;
-        foreach(string prefix in new[]{"cache","code_cache","lib","app_webview/Default/Cache","app_webview/Default/Code Cache","app_webview/Default/GPUCache","app_webview/GPUCache","app_webview/ShaderCache","app_webview/GrShaderCache","files/ota_rbxm_decompressed_cache","files/appData/logs"}){
+        foreach(string prefix in new[]{"cache","code_cache","lib","app_webview/Default/Cache","app_webview/Default/Code Cache","app_webview/Default/GPUCache","app_webview/GPUCache","app_webview/ShaderCache","app_webview/GrShaderCache","files/ota_rbxm_decompressed_cache","files/UniversalApp_cache","files/appData/OTAPatchBackups","files/appData/logs"}){
             if(relative.Equals(prefix,StringComparison.Ordinal)||relative.StartsWith(prefix+"/",StringComparison.Ordinal))return true;
         }
         return false;
@@ -7509,16 +7546,23 @@ function Invoke-LauncherResetNative {
 }
 
 function Get-LauncherResetInventory {
-    $listing=Invoke-LauncherResetNative @('list2') -TimeoutSeconds 30
-    $map=@{}
-    foreach($line in ($listing -split '\r?\n')){
-        if(-not $line.Trim()){continue}
-        if($line.Trim() -notmatch '^(\d+),(.*?),(-?\d+),(-?\d+),([01]),(-?\d+),(-?\d+)(?:,(\d+),(\d+),(\d+))?$'){throw 'LDPlayer returned an incomplete instance list. Reset was stopped.'}
-        $id=[int]$Matches[1]
-        if($map.ContainsKey($id)){throw 'LDPlayer returned duplicate instance IDs. Reset was stopped.'}
-        $map[$id]=@{Id=$id;Running=($Matches[5] -eq '1' -or [long]$Matches[3] -gt 0 -or [long]$Matches[4] -gt 0 -or [long]$Matches[6] -gt 0 -or [long]$Matches[7] -gt 0)}
+    if(-not $Config.ImportOfflineActive){return (Get-LauncherImportNativeInventory)}
+    $reason=''
+    for($attempt=1;$attempt -le 6;$attempt++){
+        Assert-LauncherResetContinue
+        try{
+            $inventory=Get-LauncherImportNativeInventory
+            if(-not $inventory -or $inventory.Count -eq 0){throw 'LDPlayer returned an empty instance list.'}
+            return $inventory
+        }catch [Management.Automation.PipelineStoppedException]{throw}
+        catch{
+            $reason=$_.Exception.Message
+            if($attempt -eq 6){throw ('LDPlayer instance list is still unavailable after 6 checks. Completed imports were kept. Retry the same export to resume. Last response: '+$reason)}
+            if($attempt -eq 1){Write-Host 'LDPlayer instance list is temporarily unavailable. Pausing import and retrying; completed copies are kept.'}
+            Write-LauncherImportPhase ("Waiting for LDPlayer instance list (retry $attempt/6)")
+            for($tick=0;$tick -lt 30;$tick++){Assert-LauncherResetContinue;Start-Sleep -Milliseconds 100}
+        }
     }
-    return $map
 }
 
 function Assert-LauncherResetContinue {
@@ -8083,7 +8127,7 @@ function Update-LauncherUi {
         Set-LauncherUiProperty $Ui.Backup ForeColor ([Drawing.Color]::FromArgb(255,135,140))
         $canStart=$false
     }
-    try{Assert-LauncherResetNotPending $Ui.Directory}catch{
+    try{if(-not $Ui.ImportTask){Assert-LauncherResetNotPending $Ui.Directory}}catch{
         $canStart=$false
         if(-not $busy){Set-LauncherUiProperty $Ui.Backup Text $_.Exception.Message;Set-LauncherUiProperty $Ui.Backup ForeColor ([Drawing.Color]::FromArgb(255,135,140))}
     }
