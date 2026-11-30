@@ -711,28 +711,171 @@ function Get-LauncherImportFailureMessage {
     while($exception.InnerException){$exception=$exception.InnerException}
     return [string]$exception.Message
 }
+function Remove-LauncherQueueItem {
+    param([string]$Path,[string]$Root,[string]$Keep='')
+    $full=[IO.Path]::GetFullPath($Path);$boundary=[IO.Path]::GetFullPath($Root).TrimEnd('\')+'\'
+    if(-not $full.StartsWith($boundary,[StringComparison]::OrdinalIgnoreCase)){throw 'Queue cleanup target is outside its expected folder.'}
+    Assert-InstanceReplacementDirectory $full $Root
+    if($Keep -and $full -ieq [IO.Path]::GetFullPath($Keep)){return}
+    if([IO.Directory]::Exists($full)){
+        foreach($child in @(Get-ChildItem -LiteralPath $full -Force)){Remove-LauncherQueueItem $child.FullName $Root $Keep}
+        if(-not $Keep -or -not ([IO.Path]::GetFullPath($Keep)).StartsWith($full.TrimEnd('\')+'\',[StringComparison]::OrdinalIgnoreCase)){[IO.Directory]::Delete($full,$false)}
+    }elseif([IO.File]::Exists($full)){[IO.File]::Delete($full)}
+}
+function Invoke-DataReplacement {
+    Assert-PoolSetupTurn
+    $id=[int]$InstanceIndex
+    if($id -le 0){throw 'Template 0 cannot be changed by automatic data recovery.'}
+    Enter-EmulatorLoadingSlot
+    $path=Get-DataReplacementPath;$state=[IO.Path]::GetDirectoryName($path)
+    $null=[IO.Directory]::CreateDirectory($state)
+    $mutex=New-Object Threading.Mutex $false,($Config.RestoreMutexName+'-Instance-'+$id);$held=$false;$journal=$null;$completionWritten=$false
+    try{
+        while(-not $held){
+            if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped before data replacement.')}
+            try{$held=$mutex.WaitOne(1000)}catch [Threading.AbandonedMutexException]{$held=$true}
+        }
+        Enter-EmulatorRestoreSlot
+        $script:RestoreQueueRecord.Phase='Restoring';Write-RestoreQueueRecord $script:RestoreQueuePath $script:RestoreQueueRecord
+        $script:ReplacementFileTransaction=$true
+        $journal=Read-PendingDataReplacement
+        if(-not $journal -and $script:ActiveDataReplacementToken -and [IO.File]::Exists($path)){
+            $completed=ConvertFrom-Json ([IO.File]::ReadAllText($path))
+            if($completed.Phase -eq 'Completed' -and $completed.Token -ceq $script:ActiveDataReplacementToken){Reset-DataReplacementRuntime;return}
+        }
+        if(-not $journal){
+            $journal=[pscustomobject]@{Version=1;Kind='DataReplacement';Id=$id;Token=[guid]::NewGuid().ToString('N');Phase='Closing';Reason=[string]$script:PendingRecoveryReason;CreatedUtc=[datetime]::UtcNow.ToString('o')}
+            Write-TemplateStageManifest $path $journal
+        }
+        $script:ActiveDataReplacementToken=$journal.Token
+        Set-EmulatorLiveObservation -EmulatorState DataReplacing -ResetApps
+        Write-FlowStatus "Data replacement: LDPlayer $id keeps its ID and SD disk." -Key DataRecovery -Emulator
+        Wait-InstanceReplacementSourcesClosed -OldId $id -Settings $Config -Journal $journal -JournalPath $path
+        Assert-DataReplacementClosed $Config $id $journal
+        $backup=Get-DiskBackupEntry $Config $id
+        if(-not $backup){throw 'This emulator has no complete backup. Data replacement will retry; the current disk was kept.'}
+        $source=Join-Path $backup.Directory 'data.vmdk';$record=$backup.Manifest.Files.'data.vmdk'
+        Assert-InstanceReplacementDirectory $source (Get-DiskBackupRoot $Config)
+        $registration=Get-DataReplacementRegistration $Config $id
+        $target=$registration.Target;$stage=$target+'.recovery-'+$journal.Token+'.tmp'
+        Assert-InstanceReplacementDirectory $stage (Join-Path $Config.LdPlayerInstallPath 'vms')
+        if([IO.File]::Exists($target)){$exclusive=[IO.File]::Open($target,[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None);$exclusive.Dispose()}
+        if($journal.SourceHash -and ($journal.SourceHash -ine $record.Sha256 -or $journal.Length -ne $record.Length -or $journal.TargetUuid -ine $registration.Uuid -or $journal.VmHash -ine $registration.VmHash)){throw 'The backup or VM registration changed during data recovery. Files were kept for inspection.'}
+        if(-not $journal.SourceHash){
+            foreach($field in @{SourceHash=$record.Sha256;Length=[long]$record.Length;TargetUuid=$registration.Uuid;VmHash=$registration.VmHash}.GetEnumerator()){$journal|Add-Member NoteProperty $field.Key $field.Value -Force}
+            $journal.Phase='Copying';Write-TemplateStageManifest $path $journal
+        }
+        $installed=$false
+        if($journal.InstalledHash -and $journal.Phase -eq 'Installing'){$installed=Test-DataReplacementDisk $target $journal.Length $journal.InstalledHash $journal.TargetUuid}
+        if(-not $installed){
+            $prepared=$false
+            if($journal.InstalledHash){try{$prepared=Test-DataReplacementDisk $stage $journal.Length $journal.InstalledHash $journal.TargetUuid}catch{$prepared=$false}}
+            if(-not $prepared){
+                $journal.Phase='Copying';Write-TemplateStageManifest $path $journal
+                Write-FlowStatus 'Verifying and staging the saved data disk...' -Key DataRecovery -Emulator
+                Initialize-OfflineDiskNative
+                $hash=[LauncherOfflineSession]::CopyVerified($source,$stage,[string]$Config.StopFilePath,$false)
+                if($hash -ine $journal.SourceHash -or (Get-FileHash -LiteralPath $stage).Hash -ine $journal.SourceHash){throw 'The saved data disk failed verification. The current disk was kept.'}
+                $null=Get-TemplateDiskDescriptor $stage
+                Set-TemplateDiskHostUuid $stage $journal.TargetUuid
+                $journal|Add-Member NoteProperty InstalledHash (Get-FileHash -LiteralPath $stage).Hash -Force
+                if(-not (Test-DataReplacementDisk $stage $journal.Length $journal.InstalledHash $journal.TargetUuid)){throw 'The prepared data disk failed verification. The current disk was kept.'}
+            }
+            if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped before replacing the data disk.')}
+            Assert-DataReplacementClosed $Config $id $journal
+            $now=Get-DataReplacementRegistration $Config $id
+            if($now.VmHash -ine $journal.VmHash -or $now.Uuid -ine $journal.TargetUuid){throw 'VM registration changed before installation. The current disk was kept.'}
+            $journal.Phase='Installing';Write-TemplateStageManifest $path $journal
+            Write-FlowStatus 'Installing the verified data disk...' -Key DataRecovery -Emulator
+            if([IO.File]::Exists($target)){[IO.File]::Replace($stage,$target,[NullString]::Value)}else{[IO.File]::Move($stage,$target)}
+        }
+        Assert-DataReplacementClosed $Config $id $journal
+        if(-not (Test-DataReplacementDisk $target $journal.Length $journal.InstalledHash $journal.TargetUuid)){throw 'Installed data verification did not pass. Recovery remains pending.'}
+        $exclusive=[IO.File]::Open($target,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::None);$exclusive.Dispose()
+        if([IO.File]::Exists($stage)){[IO.File]::Delete($stage)}
+        $journal.Phase='Completed';$journal|Add-Member NoteProperty CompletedUtc ([datetime]::UtcNow.ToString('o')) -Force
+        Write-TemplateStageManifest $path $journal
+        $completionWritten=$true
+        Reset-DataReplacementRuntime
+        Write-FlowStatus 'Data replacement verified. Continuing normal startup.' -Key DataRecovery -Emulator
+    }catch{
+        if($journal){try{if($journal.Phase -eq 'Completed' -and -not $completionWritten){$journal.Phase='Installing'};$journal|Add-Member NoteProperty LastError $_.Exception.Message -Force;Write-TemplateStageManifest $path $journal}catch{}}
+        throw
+    }finally{
+        $script:ReplacementFileTransaction=$false;Exit-EmulatorRestoreSlot
+        if($held){$mutex.ReleaseMutex()};$mutex.Dispose()
+    }
+}
+function Get-ReplacementCleanupVmText {
+    param($Settings,$Journal)
+    if(-not $Journal.PreparedVmText){throw 'The saved VM metadata is unavailable for native cleanup. Remaining old files were kept.'}
+    $xml=[xml]::new();$xml.XmlResolver=$null;$xml.PreserveWhitespace=$true;$xml.LoadXml([string]$Journal.PreparedVmText)
+    $machine=$xml.SelectSingleNode('//*[local-name()="Machine"]')
+    if(-not $machine -or $machine.name -cne "leidian$($Journal.NewId)"){throw 'Saved VM metadata does not match the verified replacement. Old files were kept.'}
+    $machine.SetAttribute('name',"leidian$($Journal.OldId)")
+    $machine.SetAttribute('uuid',('{'+(Get-TemplateTargetUuid $machine.uuid.Trim('{}') $Journal.NewId $Journal.OldId)+'}'))
+    $changes=@{}
+    foreach($disk in @($xml.SelectNodes('//*[local-name()="HardDisk"]'))){
+        if($disk.type -ceq 'Readonly' -and [IO.Path]::IsPathRooted([string]$disk.location) -and [IO.Path]::GetFullPath([string]$disk.location) -ieq (Join-Path $Settings.LdPlayerInstallPath 'system.vmdk')){continue}
+        if($disk.type -cne 'Normal' -or $disk.location -cne 'data.vmdk'){throw 'Saved VM metadata references an unsupported disk. Native cleanup was postponed.'}
+        $previous=$disk.uuid.Trim('{}');$changes[$previous]=Get-TemplateTargetUuid $previous $Journal.NewId $Journal.OldId
+        $disk.SetAttribute('uuid',('{'+$changes[$previous]+'}'))
+    }
+    if(-not $changes.Count){throw 'Saved VM metadata has no supported private data disk. Native cleanup was postponed.'}
+    foreach($image in @($xml.SelectNodes('//*[local-name()="Image"]'))){$key=$image.uuid.Trim('{}');if($changes.ContainsKey($key)){$image.SetAttribute('uuid',('{'+$changes[$key]+'}'))}}
+    return $xml.OuterXml
+}
 function Get-DataReplacementPath {
     param($Settings=$Config,[int]$Id=$InstanceIndex)
     $paths=Get-InstanceReplacementPaths $Settings
     if(-not $paths){return ''}
     return (Join-Path $paths.State "data-replacement-$Id.json")
 }
-function Get-DataReplacementRegistration {
-    param($Settings,[int]$Id)
-    $vms=Join-Path $Settings.LdPlayerInstallPath 'vms';$root=Join-Path $vms "leidian$Id"
-    $path=Join-Path $root 'leidian.vbox';$target=Join-Path $root 'data.vmdk'
-    Assert-InstanceReplacementDirectory $path $vms
-    Assert-InstanceReplacementDirectory $target $vms
-    $xml=[xml]::new();$xml.XmlResolver=$null;$xml.Load($path)
-    $machine=$xml.SelectSingleNode('//*[local-name()="Machine"]')
-    if(-not $machine -or $machine.name -cne "leidian$Id"){throw 'The affected emulator VM registration does not match its ID. Its data disk was kept.'}
-    $disks=@($machine.SelectNodes('.//*[local-name()="HardDisk"]')|Where-Object{[IO.Path]::GetFileName([string]$_.location) -ieq 'data.vmdk'})
-    if($disks.Count -ne 1){throw 'The affected emulator needs exactly one registered data disk. Its files were kept.'}
-    $location=[string]$disks[0].location
-    $resolved=if([IO.Path]::IsPathRooted($location)){[IO.Path]::GetFullPath($location)}else{[IO.Path]::GetFullPath((Join-Path $root $location))}
-    $uuid=([string]$disks[0].uuid).Trim('{}')
-    if($resolved -ine [IO.Path]::GetFullPath($target) -or $uuid -notmatch '^[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}$'){throw 'The registered data disk path or UUID is invalid. Its files were kept.'}
-    return @{Target=$target;Uuid=$uuid;VmHash=(Get-FileHash -LiteralPath $path).Hash}
+function Assert-ReplacementCleanupTarget {
+    param($Settings,$Journal)
+    $successor=Get-InstanceReplacementSuccessor $Settings $Journal
+    $current=$Journal
+    if($successor.Superseded){
+        $previous=[int]$successor.Chain[-2]
+        $path=Join-Path (Get-InstanceReplacementPaths $Settings).State "replacement-$previous.json"
+        Assert-InstanceReplacementDirectory $path (Get-InstanceReplacementPaths $Settings).State
+        if(-not [IO.File]::Exists($path)){throw 'The latest replacement journal is unavailable. Old files were kept.'}
+        $current=ConvertFrom-Json ([IO.File]::ReadAllText($path))
+        if($current.Kind -cne 'InstanceReplacement' -or $current.OldId -ne $previous -or $current.NewId -ne $successor.CurrentId -or $current.Token -notmatch '^[a-f0-9]{32}$' -or $current.Phase -notin @('Installed','Ready','Completed')){throw 'The latest replacement journal does not match its chain. Old files were kept.'}
+    }
+    Assert-InstalledInstanceReplacement $Settings $current -AllowRunning
+}
+function Test-DataReplacementDisk {
+    param([string]$Path,[long]$Length,[string]$Hash,[string]$Uuid)
+    if(-not [IO.File]::Exists($Path)){return $false}
+    $item=Get-Item -LiteralPath $Path
+    if($item.Length -ne $Length){return $false}
+    try{if((Get-TemplateDiskDescriptor $Path).Uuid -ine $Uuid){return $false}}catch{return $false}
+    return (Get-FileHash -LiteralPath $Path).Hash -ieq $Hash
+}
+function Assert-ReplacementDeleteSourceStopped {
+    param($Settings,$Journal)
+    $id=[int]$Journal.OldId;$inventory=Get-BootInventory $Settings
+    if(-not $inventory -or $inventory.Count -eq 0){throw 'Old-instance deletion is waiting for a usable emulator list.'}
+    if($inventory.ContainsKey($id)){
+        $row=$inventory[$id]
+        if($row.ProcessId -gt 0 -or $row.AndroidStarted -or $row.UiProcessId -gt 0 -or $row.VmProcessId -gt 0){throw "LDPlayer $id has not fully stopped. Native deletion will retry."}
+    }
+    $remaining=@(Get-ReplacementSourceHostProcesses $Settings $id @($Journal.SourceHostProcesses) $inventory)
+    if($remaining.Count){
+        foreach($record in $remaining){Stop-ReplacementSourceHostProcess $Settings $id $record}
+        $remaining=@(Get-ReplacementSourceHostProcesses $Settings $id $remaining)
+        if($remaining.Count){throw "LDPlayer $id still has background processes. Native deletion will retry."}
+    }
+    $vms=Join-Path $Settings.LdPlayerInstallPath 'vms';$root=Join-Path $vms "leidian$id"
+    foreach($name in @('data.vmdk','sdcard.vmdk','leidian.vbox','leidian.vbox-prev')){
+        $path=Join-Path $root $name;Assert-InstanceReplacementDirectory $path $vms
+        if([IO.File]::Exists($path)){
+            try{$lock=[IO.File]::Open($path,[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None);$lock.Dispose()}
+            catch{throw "LDPlayer $id file $name is still locked. Native deletion will retry after it is released."}
+        }
+    }
+    return $inventory
 }
 function Invoke-AdbInstanceReplacement {
     param([switch]$FreshData)
@@ -896,53 +1039,6 @@ function Assert-DataReplacementClosed {
     if($row.ProcessId -gt 0 -or $row.AndroidStarted -or $row.UiProcessId -gt 0 -or $row.VmProcessId -gt 0){throw 'The affected emulator is still running. Its data disk was kept.'}
     if(@(Get-ReplacementSourceHostProcesses $Settings $Id @($Journal.SourceHostProcesses) $inventory).Count){throw 'The affected emulator still has background processes. Data replacement will retry after they exit.'}
 }
-function Reset-DataReplacementRuntime {
-    $script:PendingInstanceReplacement=$false;$script:PendingEmulatorRestore=$null
-    $script:PendingRecoveryKind=$null;$script:PendingRecoveryReason=$null;$script:PackageCheckRestartPending=$false
-    $script:ActiveDataReplacementToken=$null
-    $script:NoRootAdbCheckedBoot=0;$script:NoRootReadyBoot=0;$script:RequiredAppsCheckedKey=$null
-    $script:CurrentEmulatorInstance=$null;$script:StartupFailureCount=0;$script:VpnVerifiedBoot=0
-    $script:CloudflareUidCache=$null;$script:EmulatorUptimeProcessId=0;$script:FlowTimeoutCounts=@{}
-    $script:HybridApps=$null;$script:HybridBoot=0;$script:HybridCapture=$null;$script:HybridPresenceSamples=$null
-    $script:AppWindowSnapshotTicks=0;$script:NoRootCrashCheckTicks=0;$script:PoolPendingRecovery=$null
-    $script:PoolAppState=$null;$script:GameLinkSentAt=@{}
-    Reset-AppCrashTracking;Reset-PackageCheckRecovery;Clear-ProcessCheckCache
-}
-function Assert-ReplacementDeleteSourceStopped {
-    param($Settings,$Journal)
-    $id=[int]$Journal.OldId;$inventory=Get-BootInventory $Settings
-    if(-not $inventory -or $inventory.Count -eq 0){throw 'Old-instance deletion is waiting for a usable emulator list.'}
-    if($inventory.ContainsKey($id)){
-        $row=$inventory[$id]
-        if($row.ProcessId -gt 0 -or $row.AndroidStarted -or $row.UiProcessId -gt 0 -or $row.VmProcessId -gt 0){throw "LDPlayer $id has not fully stopped. Native deletion will retry."}
-    }
-    $remaining=@(Get-ReplacementSourceHostProcesses $Settings $id @($Journal.SourceHostProcesses) $inventory)
-    if($remaining.Count){
-        foreach($record in $remaining){Stop-ReplacementSourceHostProcess $Settings $id $record}
-        $remaining=@(Get-ReplacementSourceHostProcesses $Settings $id $remaining)
-        if($remaining.Count){throw "LDPlayer $id still has background processes. Native deletion will retry."}
-    }
-    $vms=Join-Path $Settings.LdPlayerInstallPath 'vms';$root=Join-Path $vms "leidian$id"
-    foreach($name in @('data.vmdk','sdcard.vmdk','leidian.vbox','leidian.vbox-prev')){
-        $path=Join-Path $root $name;Assert-InstanceReplacementDirectory $path $vms
-        if([IO.File]::Exists($path)){
-            try{$lock=[IO.File]::Open($path,[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None);$lock.Dispose()}
-            catch{throw "LDPlayer $id file $name is still locked. Native deletion will retry after it is released."}
-        }
-    }
-    return $inventory
-}
-function Remove-LauncherQueueItem {
-    param([string]$Path,[string]$Root,[string]$Keep='')
-    $full=[IO.Path]::GetFullPath($Path);$boundary=[IO.Path]::GetFullPath($Root).TrimEnd('\')+'\'
-    if(-not $full.StartsWith($boundary,[StringComparison]::OrdinalIgnoreCase)){throw 'Queue cleanup target is outside its expected folder.'}
-    Assert-InstanceReplacementDirectory $full $Root
-    if($Keep -and $full -ieq [IO.Path]::GetFullPath($Keep)){return}
-    if([IO.Directory]::Exists($full)){
-        foreach($child in @(Get-ChildItem -LiteralPath $full -Force)){Remove-LauncherQueueItem $child.FullName $Root $Keep}
-        if(-not $Keep -or -not ([IO.Path]::GetFullPath($Keep)).StartsWith($full.TrimEnd('\')+'\',[StringComparison]::OrdinalIgnoreCase)){[IO.Directory]::Delete($full,$false)}
-    }elseif([IO.File]::Exists($full)){[IO.File]::Delete($full)}
-}
 function Restore-ReplacementCleanupRegistration {
     param($Settings,$Journal,[string]$JournalPath)
     $id=[int]$Journal.OldId;$vms=Join-Path $Settings.LdPlayerInstallPath 'vms'
@@ -950,7 +1046,30 @@ function Restore-ReplacementCleanupRegistration {
     foreach($item in @($old,$path)){Assert-InstanceReplacementDirectory $item $vms}
     $inventory=Assert-ReplacementDeleteSourceStopped $Settings $Journal
     if($inventory.ContainsKey($id)){return}
-    if(-not [IO.Directory]::Exists($old)){throw "LDPlayer $id is unregistered and has no instance folder. The remaining registration file needs inspection."}
+    $vm=Join-Path $old 'leidian.vbox';Assert-InstanceReplacementDirectory $vm $vms
+    $vmText=$null
+    if(-not [IO.Directory]::Exists($old) -or -not [IO.File]::Exists($vm)){$vmText=Get-ReplacementCleanupVmText $Settings $Journal}
+    $Journal|Add-Member NoteProperty SourceCleanupRegistrationPending $true -Force
+    Write-TemplateStageManifest $JournalPath $Journal
+    if(-not [IO.Directory]::Exists($old)){
+        $stage=Join-Path $vms ('.launcher-cleanup-'+$id+'-'+$Journal.Token)
+        $owner=Join-Path $stage 'owner.json'
+        foreach($item in @($stage,$owner)){Assert-InstanceReplacementDirectory $item $vms}
+        if([IO.Directory]::Exists($stage)){
+            if(-not [IO.File]::Exists($owner) -and [IO.Directory]::GetFileSystemEntries($stage).Length -eq 0){Write-TemplateStageManifest $owner @{OldId=$id;Token=$Journal.Token}}
+            $receipt=ConvertFrom-Json ([IO.File]::ReadAllText($owner))
+            if($receipt.Token -cne $Journal.Token -or $receipt.OldId -ne $id){throw 'The old-ID cleanup metadata folder belongs to another operation.'}
+        }else{
+            $null=[IO.Directory]::CreateDirectory($stage)
+            Write-TemplateStageManifest $owner @{OldId=$id;Token=$Journal.Token}
+        }
+        $null=Assert-ReplacementDeleteSourceStopped $Settings $Journal
+        if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped before recreating the old-ID cleanup folder.')}
+        [IO.Directory]::Move($stage,$old)
+        $Journal|Add-Member NoteProperty SourceCleanupDirectoryRecreated $true -Force
+        Write-TemplateStageManifest $JournalPath $Journal
+    }
+    if(-not [IO.File]::Exists($vm)){Write-ReplacementCleanupMetadata $vm $vmText $vms $Journal.Token}
     if(-not [IO.File]::Exists($path)){
         if(-not $Journal.PreparedConfigText){throw "LDPlayer $id is unregistered. Its saved config is unavailable for native removal; files were kept."}
         $configuration=ConvertFrom-Json ([string]$Journal.PreparedConfigText)
@@ -963,124 +1082,29 @@ function Restore-ReplacementCleanupRegistration {
         $Journal|Add-Member NoteProperty SourceCleanupRegistrationPending $true -Force
         Write-TemplateStageManifest $JournalPath $Journal
         $null=Assert-ReplacementDeleteSourceStopped $Settings $Journal
-        $temporary=$path+'.cleanup-'+$Journal.Token+'.tmp';Assert-InstanceReplacementDirectory $temporary $vms
-        try{
-            Write-ReplacementTextFile $temporary $text $vms
-            if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped before restoring the old-ID cleanup config.')}
-            [IO.File]::Move($temporary,$path)
-        }finally{if([IO.File]::Exists($temporary)){[IO.File]::Delete($temporary)}}
-        Write-FlowStatus "Restored old ID $id config for LDPlayer's built-in removal. No emulator was opened." -Key CleanupRegistration -Emulator
+        Write-ReplacementCleanupMetadata $path $text $vms $Journal.Token
     }
-    $inventory=Assert-ReplacementDeleteSourceStopped $Settings $Journal
+    $deadline=[datetime]::UtcNow.AddSeconds(3)
+    do{
+        $inventory=Assert-ReplacementDeleteSourceStopped $Settings $Journal
+        if($inventory.ContainsKey($id)){break}
+        if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped while waiting for the old-ID cleanup registration.')}
+        Start-Sleep -Milliseconds 500
+    }while([datetime]::UtcNow -lt $deadline)
     if(-not $inventory.ContainsKey($id)){throw "LDPlayer $id still is not registered for native removal. Its files were kept; cleanup will retry."}
+    Write-FlowStatus "Old ID $id metadata is ready for LDPlayer's built-in removal. No disks were copied or emulator opened." -Key CleanupRegistration -Emulator
     $Journal|Add-Member NoteProperty SourceCleanupRegistrationPending $false -Force
     Write-TemplateStageManifest $JournalPath $Journal
 }
-function Invoke-DataReplacement {
-    Assert-PoolSetupTurn
-    $id=[int]$InstanceIndex
-    if($id -le 0){throw 'Template 0 cannot be changed by automatic data recovery.'}
-    Enter-EmulatorLoadingSlot
-    $path=Get-DataReplacementPath;$state=[IO.Path]::GetDirectoryName($path)
-    $null=[IO.Directory]::CreateDirectory($state)
-    $mutex=New-Object Threading.Mutex $false,($Config.RestoreMutexName+'-Instance-'+$id);$held=$false;$journal=$null;$completionWritten=$false
-    try{
-        while(-not $held){
-            if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped before data replacement.')}
-            try{$held=$mutex.WaitOne(1000)}catch [Threading.AbandonedMutexException]{$held=$true}
-        }
-        Enter-EmulatorRestoreSlot
-        $script:RestoreQueueRecord.Phase='Restoring';Write-RestoreQueueRecord $script:RestoreQueuePath $script:RestoreQueueRecord
-        $script:ReplacementFileTransaction=$true
-        $journal=Read-PendingDataReplacement
-        if(-not $journal -and $script:ActiveDataReplacementToken -and [IO.File]::Exists($path)){
-            $completed=ConvertFrom-Json ([IO.File]::ReadAllText($path))
-            if($completed.Phase -eq 'Completed' -and $completed.Token -ceq $script:ActiveDataReplacementToken){Reset-DataReplacementRuntime;return}
-        }
-        if(-not $journal){
-            $journal=[pscustomobject]@{Version=1;Kind='DataReplacement';Id=$id;Token=[guid]::NewGuid().ToString('N');Phase='Closing';Reason=[string]$script:PendingRecoveryReason;CreatedUtc=[datetime]::UtcNow.ToString('o')}
-            Write-TemplateStageManifest $path $journal
-        }
-        $script:ActiveDataReplacementToken=$journal.Token
-        Set-EmulatorLiveObservation -EmulatorState DataReplacing -ResetApps
-        Write-FlowStatus "Data replacement: LDPlayer $id keeps its ID and SD disk." -Key DataRecovery -Emulator
-        Wait-InstanceReplacementSourcesClosed -OldId $id -Settings $Config -Journal $journal -JournalPath $path
-        Assert-DataReplacementClosed $Config $id $journal
-        $backup=Get-DiskBackupEntry $Config $id
-        if(-not $backup){throw 'This emulator has no complete backup. Data replacement will retry; the current disk was kept.'}
-        $source=Join-Path $backup.Directory 'data.vmdk';$record=$backup.Manifest.Files.'data.vmdk'
-        Assert-InstanceReplacementDirectory $source (Get-DiskBackupRoot $Config)
-        $registration=Get-DataReplacementRegistration $Config $id
-        $target=$registration.Target;$stage=$target+'.recovery-'+$journal.Token+'.tmp'
-        Assert-InstanceReplacementDirectory $stage (Join-Path $Config.LdPlayerInstallPath 'vms')
-        if([IO.File]::Exists($target)){$exclusive=[IO.File]::Open($target,[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None);$exclusive.Dispose()}
-        if($journal.SourceHash -and ($journal.SourceHash -ine $record.Sha256 -or $journal.Length -ne $record.Length -or $journal.TargetUuid -ine $registration.Uuid -or $journal.VmHash -ine $registration.VmHash)){throw 'The backup or VM registration changed during data recovery. Files were kept for inspection.'}
-        if(-not $journal.SourceHash){
-            foreach($field in @{SourceHash=$record.Sha256;Length=[long]$record.Length;TargetUuid=$registration.Uuid;VmHash=$registration.VmHash}.GetEnumerator()){$journal|Add-Member NoteProperty $field.Key $field.Value -Force}
-            $journal.Phase='Copying';Write-TemplateStageManifest $path $journal
-        }
-        $installed=$false
-        if($journal.InstalledHash -and $journal.Phase -eq 'Installing'){$installed=Test-DataReplacementDisk $target $journal.Length $journal.InstalledHash $journal.TargetUuid}
-        if(-not $installed){
-            $prepared=$false
-            if($journal.InstalledHash){try{$prepared=Test-DataReplacementDisk $stage $journal.Length $journal.InstalledHash $journal.TargetUuid}catch{$prepared=$false}}
-            if(-not $prepared){
-                $journal.Phase='Copying';Write-TemplateStageManifest $path $journal
-                Write-FlowStatus 'Verifying and staging the saved data disk...' -Key DataRecovery -Emulator
-                Initialize-OfflineDiskNative
-                $hash=[LauncherOfflineSession]::CopyVerified($source,$stage,[string]$Config.StopFilePath,$false)
-                if($hash -ine $journal.SourceHash -or (Get-FileHash -LiteralPath $stage).Hash -ine $journal.SourceHash){throw 'The saved data disk failed verification. The current disk was kept.'}
-                $null=Get-TemplateDiskDescriptor $stage
-                Set-TemplateDiskHostUuid $stage $journal.TargetUuid
-                $journal|Add-Member NoteProperty InstalledHash (Get-FileHash -LiteralPath $stage).Hash -Force
-                if(-not (Test-DataReplacementDisk $stage $journal.Length $journal.InstalledHash $journal.TargetUuid)){throw 'The prepared data disk failed verification. The current disk was kept.'}
-            }
-            if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped before replacing the data disk.')}
-            Assert-DataReplacementClosed $Config $id $journal
-            $now=Get-DataReplacementRegistration $Config $id
-            if($now.VmHash -ine $journal.VmHash -or $now.Uuid -ine $journal.TargetUuid){throw 'VM registration changed before installation. The current disk was kept.'}
-            $journal.Phase='Installing';Write-TemplateStageManifest $path $journal
-            Write-FlowStatus 'Installing the verified data disk...' -Key DataRecovery -Emulator
-            if([IO.File]::Exists($target)){[IO.File]::Replace($stage,$target,[NullString]::Value)}else{[IO.File]::Move($stage,$target)}
-        }
-        Assert-DataReplacementClosed $Config $id $journal
-        if(-not (Test-DataReplacementDisk $target $journal.Length $journal.InstalledHash $journal.TargetUuid)){throw 'Installed data verification did not pass. Recovery remains pending.'}
-        $exclusive=[IO.File]::Open($target,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::None);$exclusive.Dispose()
-        if([IO.File]::Exists($stage)){[IO.File]::Delete($stage)}
-        $journal.Phase='Completed';$journal|Add-Member NoteProperty CompletedUtc ([datetime]::UtcNow.ToString('o')) -Force
-        Write-TemplateStageManifest $path $journal
-        $completionWritten=$true
-        Reset-DataReplacementRuntime
-        Write-FlowStatus 'Data replacement verified. Continuing normal startup.' -Key DataRecovery -Emulator
-    }catch{
-        if($journal){try{if($journal.Phase -eq 'Completed' -and -not $completionWritten){$journal.Phase='Installing'};$journal|Add-Member NoteProperty LastError $_.Exception.Message -Force;Write-TemplateStageManifest $path $journal}catch{}}
-        throw
-    }finally{
-        $script:ReplacementFileTransaction=$false;Exit-EmulatorRestoreSlot
-        if($held){$mutex.ReleaseMutex()};$mutex.Dispose()
-    }
-}
-function Assert-ReplacementCleanupTarget {
-    param($Settings,$Journal)
-    $successor=Get-InstanceReplacementSuccessor $Settings $Journal
-    $current=$Journal
-    if($successor.Superseded){
-        $previous=[int]$successor.Chain[-2]
-        $path=Join-Path (Get-InstanceReplacementPaths $Settings).State "replacement-$previous.json"
-        Assert-InstanceReplacementDirectory $path (Get-InstanceReplacementPaths $Settings).State
-        if(-not [IO.File]::Exists($path)){throw 'The latest replacement journal is unavailable. Old files were kept.'}
-        $current=ConvertFrom-Json ([IO.File]::ReadAllText($path))
-        if($current.Kind -cne 'InstanceReplacement' -or $current.OldId -ne $previous -or $current.NewId -ne $successor.CurrentId -or $current.Token -notmatch '^[a-f0-9]{32}$' -or $current.Phase -notin @('Installed','Ready','Completed')){throw 'The latest replacement journal does not match its chain. Old files were kept.'}
-    }
-    Assert-InstalledInstanceReplacement $Settings $current -AllowRunning
-}
-function Test-DataReplacementDisk {
-    param([string]$Path,[long]$Length,[string]$Hash,[string]$Uuid)
-    if(-not [IO.File]::Exists($Path)){return $false}
-    $item=Get-Item -LiteralPath $Path
-    if($item.Length -ne $Length){return $false}
-    try{if((Get-TemplateDiskDescriptor $Path).Uuid -ine $Uuid){return $false}}catch{return $false}
-    return (Get-FileHash -LiteralPath $Path).Hash -ieq $Hash
+function Read-PendingDataReplacement {
+    param($Settings=$Config,[int]$Id=$InstanceIndex)
+    $path=Get-DataReplacementPath $Settings $Id
+    if(-not $path -or -not [IO.File]::Exists($path)){return $null}
+    Assert-InstanceReplacementDirectory $path (Get-InstanceReplacementPaths $Settings).State
+    $entry=ConvertFrom-Json ([IO.File]::ReadAllText($path))
+    if($entry.Version -ne 1 -or $entry.Kind -cne 'DataReplacement' -or $entry.Id -ne $Id -or $Id -le 0 -or $entry.Token -notmatch '^[a-f0-9]{32}$' -or $entry.Phase -notin @('Closing','Copying','Installing','Completed')){throw 'The data-replacement journal is invalid. Emulator files were kept.'}
+    if($entry.Phase -ne 'Completed'){return $entry}
+    return $null
 }
 function Clear-LauncherRecoveryQueues {
     $directory=[IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($Config.ConfigFilePath));$root=Join-Path $directory 'restore';$keep=''
@@ -1114,21 +1138,51 @@ function Clear-LauncherRecoveryQueues {
             foreach($file in @(Get-ChildItem -LiteralPath $item.FullName -Force -File)){
                 if($file.Name -match '^data[.]vmdk[.]recovery-[a-f0-9]{32}[.]tmp$|^(?:data|sdcard)[.]vmdk[.]copy[.]tmp$'){Remove-LauncherQueueItem $file.FullName $vms}
             }
-        }elseif($item.Name -match '^[.](?:joiner|launcher)-(?:template|replacement|reset)-\d+-[a-f0-9]{32}$|^[.]launcher-import-(?:reserved|created)-\d+[.]json$'){
+        }elseif($item.Name -match '^[.](?:joiner|launcher)-(?:template|replacement|reset|cleanup)-\d+-[a-f0-9]{32}$|^[.]launcher-import-(?:reserved|created)-\d+[.]json$'){
             Remove-LauncherQueueItem $item.FullName $vms
         }
     }
     Write-Host 'All loading, recovery, replacement and pending-update queues were cleared.'
 }
-function Read-PendingDataReplacement {
-    param($Settings=$Config,[int]$Id=$InstanceIndex)
-    $path=Get-DataReplacementPath $Settings $Id
-    if(-not $path -or -not [IO.File]::Exists($path)){return $null}
-    Assert-InstanceReplacementDirectory $path (Get-InstanceReplacementPaths $Settings).State
-    $entry=ConvertFrom-Json ([IO.File]::ReadAllText($path))
-    if($entry.Version -ne 1 -or $entry.Kind -cne 'DataReplacement' -or $entry.Id -ne $Id -or $Id -le 0 -or $entry.Token -notmatch '^[a-f0-9]{32}$' -or $entry.Phase -notin @('Closing','Copying','Installing','Completed')){throw 'The data-replacement journal is invalid. Emulator files were kept.'}
-    if($entry.Phase -ne 'Completed'){return $entry}
-    return $null
+function Get-DataReplacementRegistration {
+    param($Settings,[int]$Id)
+    $vms=Join-Path $Settings.LdPlayerInstallPath 'vms';$root=Join-Path $vms "leidian$Id"
+    $path=Join-Path $root 'leidian.vbox';$target=Join-Path $root 'data.vmdk'
+    Assert-InstanceReplacementDirectory $path $vms
+    Assert-InstanceReplacementDirectory $target $vms
+    $xml=[xml]::new();$xml.XmlResolver=$null;$xml.Load($path)
+    $machine=$xml.SelectSingleNode('//*[local-name()="Machine"]')
+    if(-not $machine -or $machine.name -cne "leidian$Id"){throw 'The affected emulator VM registration does not match its ID. Its data disk was kept.'}
+    $disks=@($machine.SelectNodes('.//*[local-name()="HardDisk"]')|Where-Object{[IO.Path]::GetFileName([string]$_.location) -ieq 'data.vmdk'})
+    if($disks.Count -ne 1){throw 'The affected emulator needs exactly one registered data disk. Its files were kept.'}
+    $location=[string]$disks[0].location
+    $resolved=if([IO.Path]::IsPathRooted($location)){[IO.Path]::GetFullPath($location)}else{[IO.Path]::GetFullPath((Join-Path $root $location))}
+    $uuid=([string]$disks[0].uuid).Trim('{}')
+    if($resolved -ine [IO.Path]::GetFullPath($target) -or $uuid -notmatch '^[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}$'){throw 'The registered data disk path or UUID is invalid. Its files were kept.'}
+    return @{Target=$target;Uuid=$uuid;VmHash=(Get-FileHash -LiteralPath $path).Hash}
+}
+function Reset-DataReplacementRuntime {
+    $script:PendingInstanceReplacement=$false;$script:PendingEmulatorRestore=$null
+    $script:PendingRecoveryKind=$null;$script:PendingRecoveryReason=$null;$script:PackageCheckRestartPending=$false
+    $script:ActiveDataReplacementToken=$null
+    $script:NoRootAdbCheckedBoot=0;$script:NoRootReadyBoot=0;$script:RequiredAppsCheckedKey=$null
+    $script:CurrentEmulatorInstance=$null;$script:StartupFailureCount=0;$script:VpnVerifiedBoot=0
+    $script:CloudflareUidCache=$null;$script:EmulatorUptimeProcessId=0;$script:FlowTimeoutCounts=@{}
+    $script:HybridApps=$null;$script:HybridBoot=0;$script:HybridCapture=$null;$script:HybridPresenceSamples=$null
+    $script:AppWindowSnapshotTicks=0;$script:NoRootCrashCheckTicks=0;$script:PoolPendingRecovery=$null
+    $script:PoolAppState=$null;$script:GameLinkSentAt=@{}
+    Reset-AppCrashTracking;Reset-PackageCheckRecovery;Clear-ProcessCheckCache
+}
+function Write-ReplacementCleanupMetadata {
+    param([string]$Path,[string]$Text,[string]$Parent,[string]$Token)
+    Assert-InstanceReplacementDirectory $Path $Parent
+    if([IO.File]::Exists($Path)){return}
+    $temporary=$Path+'.cleanup-'+$Token+'.tmp';Assert-InstanceReplacementDirectory $temporary $Parent
+    try{
+        Write-ReplacementTextFile $temporary $Text $Parent
+        if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped before publishing old-ID cleanup metadata.')}
+        [IO.File]::Move($temporary,$Path)
+    }finally{if([IO.File]::Exists($temporary)){[IO.File]::Delete($temporary)}}
 }
 function Initialize-LauncherLogUiNative {
     if('LauncherLogView' -as [type]){return}
