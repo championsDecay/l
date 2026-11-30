@@ -749,7 +749,7 @@ function Invoke-DataReplacement {
         }
         $script:ActiveDataReplacementToken=$journal.Token
         Set-EmulatorLiveObservation -EmulatorState DataReplacing -ResetApps
-        Write-FlowStatus "Data replacement: LDPlayer $id keeps its ID and SD disk." -Key DataRecovery -Emulator
+        Write-FlowStatus "Data replacement: restoring LDPlayer $id data and SD disks from its backup." -Key DataRecovery -Emulator
         Wait-InstanceReplacementSourcesClosed -OldId $id -Settings $Config -Journal $journal -JournalPath $path
         Assert-DataReplacementClosed $Config $id $journal
         $backup=Get-DiskBackupEntry $Config $id
@@ -765,6 +765,7 @@ function Invoke-DataReplacement {
             foreach($field in @{SourceHash=$record.Sha256;Length=[long]$record.Length;TargetUuid=$registration.Uuid;VmHash=$registration.VmHash}.GetEnumerator()){$journal|Add-Member NoteProperty $field.Key $field.Value -Force}
             $journal.Phase='Copying';Write-TemplateStageManifest $path $journal
         }
+        Prepare-DataReplacementSd $Config $backup $journal $path
         $installed=$false
         if($journal.InstalledHash -and $journal.Phase -eq 'Installing'){$installed=Test-DataReplacementDisk $target $journal.Length $journal.InstalledHash $journal.TargetUuid}
         if(-not $installed){
@@ -793,11 +794,12 @@ function Invoke-DataReplacement {
         if(-not (Test-DataReplacementDisk $target $journal.Length $journal.InstalledHash $journal.TargetUuid)){throw 'Installed data verification did not pass. Recovery remains pending.'}
         $exclusive=[IO.File]::Open($target,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::None);$exclusive.Dispose()
         if([IO.File]::Exists($stage)){[IO.File]::Delete($stage)}
+        Install-DataReplacementSd $Config $journal $path
         $journal.Phase='Completed';$journal|Add-Member NoteProperty CompletedUtc ([datetime]::UtcNow.ToString('o')) -Force
         Write-TemplateStageManifest $path $journal
         $completionWritten=$true
         Reset-DataReplacementRuntime
-        Write-FlowStatus 'Data replacement verified. Continuing normal startup.' -Key DataRecovery -Emulator
+        Write-FlowStatus 'Data and SD replacement verified. Continuing normal startup.' -Key DataRecovery -Emulator
     }catch{
         if($journal){try{if($journal.Phase -eq 'Completed' -and -not $completionWritten){$journal.Phase='Installing'};$journal|Add-Member NoteProperty LastError $_.Exception.Message -Force;Write-TemplateStageManifest $path $journal}catch{}}
         throw
@@ -825,11 +827,49 @@ function Get-ReplacementCleanupVmText {
     foreach($image in @($xml.SelectNodes('//*[local-name()="Image"]'))){$key=$image.uuid.Trim('{}');if($changes.ContainsKey($key)){$image.SetAttribute('uuid',('{'+$changes[$key]+'}'))}}
     return $xml.OuterXml
 }
-function Get-DataReplacementPath {
-    param($Settings=$Config,[int]$Id=$InstanceIndex)
-    $paths=Get-InstanceReplacementPaths $Settings
-    if(-not $paths){return ''}
-    return (Join-Path $paths.State "data-replacement-$Id.json")
+function Install-DataReplacementSd {
+    param($Settings,$Journal,[string]$JournalPath)
+    $id=[int]$Journal.Id;$vms=Join-Path $Settings.LdPlayerInstallPath 'vms'
+    $target=Join-Path $vms "leidian$id\sdcard.vmdk";$stage=$target+'.recovery-'+$Journal.Token+'.tmp';$sd=$Journal.Sd
+    foreach($file in @($target,$stage)){Assert-InstanceReplacementDirectory $file $vms}
+    Assert-DataReplacementClosed $Settings $id $Journal
+    if(-not ($sd.InstallStarted -and (Test-DataReplacementDisk $target $sd.Length $sd.InstalledHash $sd.TargetUuid))){
+        if(-not (Test-DataReplacementDisk $stage $sd.Length $sd.InstalledHash $sd.TargetUuid)){throw 'The verified SD staging disk is unavailable. Recovery remains pending.'}
+        if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped before installing the SD disk.')}
+        $sd.InstallStarted=$true;Write-TemplateStageManifest $JournalPath $Journal
+        Write-FlowStatus 'Installing the verified SD disk...' -Key DataRecoverySd -Emulator
+        if([IO.File]::Exists($target)){[IO.File]::Replace($stage,$target,[NullString]::Value)}else{[IO.File]::Move($stage,$target)}
+    }
+    if(-not (Test-DataReplacementDisk $target $sd.Length $sd.InstalledHash $sd.TargetUuid)){throw 'Installed SD verification did not pass. Recovery remains pending.'}
+    $lock=[IO.File]::Open($target,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::None);$lock.Dispose()
+    if([IO.File]::Exists($stage)){[IO.File]::Delete($stage)}
+}
+function Prepare-DataReplacementSd {
+    param($Settings,$Backup,$Journal,[string]$JournalPath)
+    $id=[int]$Journal.Id;$vms=Join-Path $Settings.LdPlayerInstallPath 'vms'
+    $source=Join-Path $Backup.Directory 'sdcard.vmdk';$record=$Backup.Manifest.Files.'sdcard.vmdk'
+    $target=Join-Path $vms "leidian$id\sdcard.vmdk";$stage=$target+'.recovery-'+$Journal.Token+'.tmp'
+    Assert-InstanceReplacementDirectory $source (Get-DiskBackupRoot $Settings)
+    foreach($file in @($target,$stage)){Assert-InstanceReplacementDirectory $file $vms}
+    if(-not $Journal.Sd){
+        $uuid=Get-TemplateTargetUuid (Get-TemplateDiskDescriptor $source).Uuid ([int]$Backup.Manifest.SourceId) $id
+        try{if([IO.File]::Exists($target)){$existing=(Get-TemplateDiskDescriptor $target).Uuid;if($existing){$uuid=$existing}}}catch{}
+        $Journal|Add-Member NoteProperty Sd ([pscustomobject]@{SourceHash=$record.Sha256;Length=[long]$record.Length;TargetUuid=$uuid;InstalledHash='';InstallStarted=$false}) -Force
+        Write-TemplateStageManifest $JournalPath $Journal
+    }
+    $sd=$Journal.Sd
+    if($sd.SourceHash -ine $record.Sha256 -or $sd.Length -ne $record.Length -or $sd.TargetUuid -notmatch '^[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}$'){throw 'The saved SD disk changed during recovery. Recovery remains pending.'}
+    if([IO.File]::Exists($target)){$lock=[IO.File]::Open($target,[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None);$lock.Dispose()}
+    if($sd.InstallStarted -and $sd.InstalledHash -and (Test-DataReplacementDisk $target $sd.Length $sd.InstalledHash $sd.TargetUuid)){return}
+    if($sd.InstalledHash -and (Test-DataReplacementDisk $stage $sd.Length $sd.InstalledHash $sd.TargetUuid)){return}
+    Write-FlowStatus 'Verifying and staging the saved SD disk...' -Key DataRecoverySd -Emulator
+    Initialize-OfflineDiskNative
+    $hash=[LauncherOfflineSession]::CopyVerified($source,$stage,[string]$Settings.StopFilePath,$false)
+    if($hash -ine $sd.SourceHash -or (Get-FileHash -LiteralPath $stage).Hash -ine $sd.SourceHash){throw 'The saved SD disk failed verification. Recovery remains pending.'}
+    Set-TemplateDiskHostUuid $stage $sd.TargetUuid
+    $sd.InstalledHash=(Get-FileHash -LiteralPath $stage).Hash
+    if(-not (Test-DataReplacementDisk $stage $sd.Length $sd.InstalledHash $sd.TargetUuid)){throw 'The staged SD disk failed verification. Recovery remains pending.'}
+    Write-TemplateStageManifest $JournalPath $Journal
 }
 function Assert-ReplacementCleanupTarget {
     param($Settings,$Journal)
@@ -844,6 +884,12 @@ function Assert-ReplacementCleanupTarget {
         if($current.Kind -cne 'InstanceReplacement' -or $current.OldId -ne $previous -or $current.NewId -ne $successor.CurrentId -or $current.Token -notmatch '^[a-f0-9]{32}$' -or $current.Phase -notin @('Installed','Ready','Completed')){throw 'The latest replacement journal does not match its chain. Old files were kept.'}
     }
     Assert-InstalledInstanceReplacement $Settings $current -AllowRunning
+}
+function Get-DataReplacementPath {
+    param($Settings=$Config,[int]$Id=$InstanceIndex)
+    $paths=Get-InstanceReplacementPaths $Settings
+    if(-not $paths){return ''}
+    return (Join-Path $paths.State "data-replacement-$Id.json")
 }
 function Test-DataReplacementDisk {
     param([string]$Path,[long]$Length,[string]$Hash,[string]$Uuid)
@@ -1136,7 +1182,7 @@ function Clear-LauncherRecoveryQueues {
         if($item.PSIsContainer -and $item.Name -match '^leidian\d+$'){
             Assert-InstanceReplacementDirectory $item.FullName $vms
             foreach($file in @(Get-ChildItem -LiteralPath $item.FullName -Force -File)){
-                if($file.Name -match '^data[.]vmdk[.]recovery-[a-f0-9]{32}[.]tmp$|^(?:data|sdcard)[.]vmdk[.]copy[.]tmp$'){Remove-LauncherQueueItem $file.FullName $vms}
+                if($file.Name -match '^(?:data|sdcard)[.]vmdk[.]recovery-[a-f0-9]{32}[.]tmp$|^(?:data|sdcard)[.]vmdk[.]copy[.]tmp$'){Remove-LauncherQueueItem $file.FullName $vms}
             }
         }elseif($item.Name -match '^[.](?:joiner|launcher)-(?:template|replacement|reset|cleanup)-\d+-[a-f0-9]{32}$|^[.]launcher-import-(?:reserved|created)-\d+[.]json$'){
             Remove-LauncherQueueItem $item.FullName $vms
@@ -1855,6 +1901,14 @@ function Protect-DiskBackupDirectory {
     $user=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
     $security.SetSecurityDescriptorSddlForm("D:P(A;OICI;FA;;;$user)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)",$section)
     if($PSVersionTable.PSVersion.Major -ge 6){[IO.FileSystemAclExtensions]::SetAccessControl($directory,$security)}else{$directory.SetAccessControl($security)}
+}
+function Copy-SavedInstanceReplacementSd {
+    param($Settings,$Journal,[string]$Target)
+    $source=Join-Path $Journal.BackupDirectory 'sdcard.vmdk'
+    Copy-BackupReplacementDisk $Settings $source $Target $Journal.SdLength $Journal.BackupSdHash $Journal.SourceSdUuid $Journal.SdUuid
+    Set-TemplateDiskHostUuid $Target $Journal.SdUuid
+    $receiptPath=$Target+'.verified.json';$receipt=ConvertFrom-Json ([IO.File]::ReadAllText($receiptPath));$item=Get-Item -LiteralPath $Target
+    if($receipt.TargetTicks -ne $item.LastWriteTimeUtc.Ticks){Write-TemplateStageManifest $receiptPath @{SourceHash=$Journal.BackupSdHash;TargetHash=(Get-FileHash -LiteralPath $Target).Hash;TargetTicks=$item.LastWriteTimeUtc.Ticks}}
 }
 function Update-DiskBackupWarningUi {
     if(-not $Ui -or -not $Ui.Form){return}
@@ -5044,12 +5098,12 @@ function New-InstanceReplacementPlan {
     if((Test-Path -LiteralPath $target) -or (Test-Path -LiteralPath $targetConfig)){throw 'The allocated replacement ID already has files; no existing instance will be overwritten.'}
     $sourceConfig=Join-Path $backup.Directory 'leidian.config'
     $sourceVm=Join-Path $backup.Directory 'leidian.vbox'
-    $oldData=Join-Path $backup.Directory 'data.vmdk';$sd=Join-Path $old 'sdcard.vmdk'
+    $oldData=Join-Path $backup.Directory 'data.vmdk';$sd=Join-Path $backup.Directory 'sdcard.vmdk'
     $missing=New-Object 'System.Collections.Generic.List[string]'
     $copyData=if($TemplateData){(Get-LauncherTemplateFiles $Settings).DataFile}else{$oldData}
     if($TemplateData){$null=Resolve-LauncherRecoverySource -Settings $Settings -CheckClosed}
     foreach($file in @($sourceConfig,$sourceVm,$copyData,$sd)){
-        if(-not ($TemplateData -and $file -ceq $copyData)){if($file -ceq $sd){Assert-InstanceReplacementDirectory $file $vms}else{Assert-InstanceReplacementDirectory $file $backupRoot}}
+        if(-not ($TemplateData -and $file -ceq $copyData)){Assert-InstanceReplacementDirectory $file $backupRoot}
         if(-not [IO.File]::Exists($file)){$missing.Add($file)}
     }
     if($missing.Count){throw ('Replacement source file missing or inaccessible: '+($missing.ToArray() -join '; ')+'. No replacement files were copied; the original instance and saved app data were kept.')}
@@ -5122,11 +5176,11 @@ function Prepare-MovedInstanceReplacementFiles {
         $plan=New-InstanceReplacementPlan $Settings $Journal.OldId $Journal.NewId
         $backup=Get-DiskBackupEntry $Settings $Journal.OldId
         $sdItem=Get-Item -LiteralPath $plan.SourceSd
-        Write-FlowStatus "Replacement $($Journal.OldId) -> $($Journal.NewId): using data.vmdk from the saved backup and sdcard.vmdk from the closed current emulator."
-        $sdHash=(Get-FileHash -LiteralPath $plan.SourceSd -Algorithm SHA256).Hash
+        Write-FlowStatus "Replacement $($Journal.OldId) -> $($Journal.NewId): using data.vmdk and sdcard.vmdk from the saved backup."
+        $sdHash=$backup.Manifest.Files.'sdcard.vmdk'.Sha256
         foreach($entry in @{
             SourceKind='AffectedInstance';DataSource='DiskBackup';TransferMode='CopyDelete';BackupDirectory=$backup.Directory
-            SdSource='CurrentInstance';CurrentSdPath=$plan.SourceSd;CurrentSdHash=$sdHash;CurrentSdInstalledVerified=$false
+            SdSource='DiskBackup';CurrentSdInstalledVerified=$false
             SourceDataUuid=(Get-TemplateDiskDescriptor $plan.CopyData).Uuid;SourceSdUuid=(Get-TemplateDiskDescriptor $plan.SourceSd).Uuid
             DataLength=$backup.Manifest.Files.'data.vmdk'.Length;SdLength=$sdItem.Length
             BackupDataHash=$backup.Manifest.Files.'data.vmdk'.Sha256;BackupSdHash=$sdHash
@@ -5362,11 +5416,12 @@ function Assert-InstalledInstanceReplacement {
     $xml=[xml]::new();$xml.XmlResolver=$null;$xml.Load($vm)
     $machine=$xml.SelectSingleNode('//*[local-name()="Machine"]');$data=$xml.SelectSingleNode('//*[local-name()="HardDisk" and @location="data.vmdk"]')
     if(-not $machine -or $machine.name -cne "leidian$($Journal.NewId)" -or -not $data -or $data.uuid.Trim('{}') -ine $Journal.DataUuid){throw 'Installed replacement VM identity does not match its disks.'}
-    if($Journal.SdSource -eq 'CurrentInstance'){
+    if($Journal.SdSource -in @('CurrentInstance','DiskBackup')){
         if($current.Running){
-            if(-not $Journal.CurrentSdInstalledVerified){throw 'The current-instance SD disk has not completed verification. Old emulator cleanup was postponed.'}
+            if(-not $Journal.CurrentSdInstalledVerified){throw 'The replacement SD disk has not completed verification. Old emulator cleanup was postponed.'}
         }else{
-            Copy-CurrentInstanceReplacementSd $Settings $Journal (Join-Path $target 'sdcard.vmdk')
+            if($Journal.SdSource -eq 'DiskBackup'){Copy-SavedInstanceReplacementSd $Settings $Journal (Join-Path $target 'sdcard.vmdk')}
+            else{Copy-CurrentInstanceReplacementSd $Settings $Journal (Join-Path $target 'sdcard.vmdk')}
             $Journal|Add-Member NoteProperty CurrentSdInstalledVerified $true -Force
         }
     }
