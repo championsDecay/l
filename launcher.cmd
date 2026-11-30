@@ -908,6 +908,30 @@ function Reset-DataReplacementRuntime {
     $script:PoolAppState=$null;$script:GameLinkSentAt=@{}
     Reset-AppCrashTracking;Reset-PackageCheckRecovery;Clear-ProcessCheckCache
 }
+function Assert-ReplacementDeleteSourceStopped {
+    param($Settings,$Journal)
+    $id=[int]$Journal.OldId;$inventory=Get-BootInventory $Settings
+    if(-not $inventory -or $inventory.Count -eq 0){throw 'Old-instance deletion is waiting for a usable emulator list.'}
+    if($inventory.ContainsKey($id)){
+        $row=$inventory[$id]
+        if($row.ProcessId -gt 0 -or $row.AndroidStarted -or $row.UiProcessId -gt 0 -or $row.VmProcessId -gt 0){throw "LDPlayer $id has not fully stopped. Native deletion will retry."}
+    }
+    $remaining=@(Get-ReplacementSourceHostProcesses $Settings $id @($Journal.SourceHostProcesses) $inventory)
+    if($remaining.Count){
+        foreach($record in $remaining){Stop-ReplacementSourceHostProcess $Settings $id $record}
+        $remaining=@(Get-ReplacementSourceHostProcesses $Settings $id $remaining)
+        if($remaining.Count){throw "LDPlayer $id still has background processes. Native deletion will retry."}
+    }
+    $vms=Join-Path $Settings.LdPlayerInstallPath 'vms';$root=Join-Path $vms "leidian$id"
+    foreach($name in @('data.vmdk','sdcard.vmdk','leidian.vbox','leidian.vbox-prev')){
+        $path=Join-Path $root $name;Assert-InstanceReplacementDirectory $path $vms
+        if([IO.File]::Exists($path)){
+            try{$lock=[IO.File]::Open($path,[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None);$lock.Dispose()}
+            catch{throw "LDPlayer $id file $name is still locked. Native deletion will retry after it is released."}
+        }
+    }
+    return $inventory
+}
 function Remove-LauncherQueueItem {
     param([string]$Path,[string]$Root,[string]$Keep='')
     $full=[IO.Path]::GetFullPath($Path);$boundary=[IO.Path]::GetFullPath($Root).TrimEnd('\')+'\'
@@ -918,6 +942,39 @@ function Remove-LauncherQueueItem {
         foreach($child in @(Get-ChildItem -LiteralPath $full -Force)){Remove-LauncherQueueItem $child.FullName $Root $Keep}
         if(-not $Keep -or -not ([IO.Path]::GetFullPath($Keep)).StartsWith($full.TrimEnd('\')+'\',[StringComparison]::OrdinalIgnoreCase)){[IO.Directory]::Delete($full,$false)}
     }elseif([IO.File]::Exists($full)){[IO.File]::Delete($full)}
+}
+function Restore-ReplacementCleanupRegistration {
+    param($Settings,$Journal,[string]$JournalPath)
+    $id=[int]$Journal.OldId;$vms=Join-Path $Settings.LdPlayerInstallPath 'vms'
+    $old=Join-Path $vms "leidian$id";$path=Join-Path $vms "config\leidian$id.config"
+    foreach($item in @($old,$path)){Assert-InstanceReplacementDirectory $item $vms}
+    $inventory=Assert-ReplacementDeleteSourceStopped $Settings $Journal
+    if($inventory.ContainsKey($id)){return}
+    if(-not [IO.Directory]::Exists($old)){throw "LDPlayer $id is unregistered and has no instance folder. The remaining registration file needs inspection."}
+    if(-not [IO.File]::Exists($path)){
+        if(-not $Journal.PreparedConfigText){throw "LDPlayer $id is unregistered. Its saved config is unavailable for native removal; files were kept."}
+        $configuration=ConvertFrom-Json ([string]$Journal.PreparedConfigText)
+        if(-not $configuration -or $configuration.'statusSettings.playerName' -cne "LDPlayer-$($Journal.NewId)"){throw 'The saved replacement config does not match this transaction. Old files were kept.'}
+        $configuration|Add-Member NoteProperty 'statusSettings.playerName' "LDPlayer-$id" -Force
+        $configuration|Add-Member NoteProperty 'basicSettings.autoRun' $false -Force
+        $configuration|Add-Member NoteProperty 'basicSettings.rootMode' $false -Force
+        $text=($configuration|ConvertTo-Json -Depth 30) -replace ('(?i)leidian'+[regex]::Escape([string]$Journal.NewId)+'(?=[\\/."\s]|$)'),('leidian'+$id)
+        $Journal|Add-Member NoteProperty SourceCleanupRegistrationText $text -Force
+        $Journal|Add-Member NoteProperty SourceCleanupRegistrationPending $true -Force
+        Write-TemplateStageManifest $JournalPath $Journal
+        $null=Assert-ReplacementDeleteSourceStopped $Settings $Journal
+        $temporary=$path+'.cleanup-'+$Journal.Token+'.tmp';Assert-InstanceReplacementDirectory $temporary $vms
+        try{
+            Write-ReplacementTextFile $temporary $text $vms
+            if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped before restoring the old-ID cleanup config.')}
+            [IO.File]::Move($temporary,$path)
+        }finally{if([IO.File]::Exists($temporary)){[IO.File]::Delete($temporary)}}
+        Write-FlowStatus "Restored old ID $id config for LDPlayer's built-in removal. No emulator was opened." -Key CleanupRegistration -Emulator
+    }
+    $inventory=Assert-ReplacementDeleteSourceStopped $Settings $Journal
+    if(-not $inventory.ContainsKey($id)){throw "LDPlayer $id still is not registered for native removal. Its files were kept; cleanup will retry."}
+    $Journal|Add-Member NoteProperty SourceCleanupRegistrationPending $false -Force
+    Write-TemplateStageManifest $JournalPath $Journal
 }
 function Invoke-DataReplacement {
     Assert-PoolSetupTurn
@@ -1003,6 +1060,20 @@ function Invoke-DataReplacement {
         if($held){$mutex.ReleaseMutex()};$mutex.Dispose()
     }
 }
+function Assert-ReplacementCleanupTarget {
+    param($Settings,$Journal)
+    $successor=Get-InstanceReplacementSuccessor $Settings $Journal
+    $current=$Journal
+    if($successor.Superseded){
+        $previous=[int]$successor.Chain[-2]
+        $path=Join-Path (Get-InstanceReplacementPaths $Settings).State "replacement-$previous.json"
+        Assert-InstanceReplacementDirectory $path (Get-InstanceReplacementPaths $Settings).State
+        if(-not [IO.File]::Exists($path)){throw 'The latest replacement journal is unavailable. Old files were kept.'}
+        $current=ConvertFrom-Json ([IO.File]::ReadAllText($path))
+        if($current.Kind -cne 'InstanceReplacement' -or $current.OldId -ne $previous -or $current.NewId -ne $successor.CurrentId -or $current.Token -notmatch '^[a-f0-9]{32}$' -or $current.Phase -notin @('Installed','Ready','Completed')){throw 'The latest replacement journal does not match its chain. Old files were kept.'}
+    }
+    Assert-InstalledInstanceReplacement $Settings $current -AllowRunning
+}
 function Test-DataReplacementDisk {
     param([string]$Path,[long]$Length,[string]$Hash,[string]$Uuid)
     if(-not [IO.File]::Exists($Path)){return $false}
@@ -1030,6 +1101,13 @@ function Clear-LauncherRecoveryQueues {
         Remove-LauncherQueueItem $state $directory
     }
     $vms=Join-Path $Config.LdPlayerInstallPath 'vms'
+    $configRoot=Join-Path $vms 'config'
+    if([IO.Directory]::Exists($configRoot)){
+        Assert-InstanceReplacementDirectory $configRoot $vms
+        foreach($file in @(Get-ChildItem -LiteralPath $configRoot -File -Force)){
+            if($file.Name -match '^leidian\d+[.]config[.]cleanup-[a-f0-9]{32}[.]tmp(?:[.]write[.]tmp)?$'){Remove-LauncherQueueItem $file.FullName $vms}
+        }
+    }
     foreach($item in @(Get-ChildItem -LiteralPath $vms -Force)){
         if($item.PSIsContainer -and $item.Name -match '^leidian\d+$'){
             Assert-InstanceReplacementDirectory $item.FullName $vms
@@ -5078,41 +5156,43 @@ function Remove-ReplacedInstanceNative {
     if($oldId -le 0 -or [int]$Journal.NewId -le $oldId -or $Journal.Token -notmatch '^[a-f0-9]{32}$' -or $Journal.Phase -notin @('Installed','Ready','Completed')){throw 'Native deletion has no valid installed replacement identity. No emulator was deleted.'}
     $vms=Join-Path $Settings.LdPlayerInstallPath 'vms';$old=Join-Path $vms "leidian$oldId";$oldConfig=Join-Path $vms "config\leidian$oldId.config"
     foreach($path in @($old,$oldConfig)){Assert-InstanceReplacementDirectory $path $vms}
+    Assert-ReplacementCleanupTarget $Settings $Journal
     Wait-InstanceReplacementSourcesClosed -OldId $oldId -Settings $Settings -Journal $Journal -JournalPath $JournalPath
-    
-    
-    if([IO.Directory]::Exists($old)){foreach($item in @(Get-ChildItem -LiteralPath $old -Force -Recurse)){Assert-InstanceReplacementDirectory $item.FullName $vms}}
-    $inventory=Get-BootInventory $Settings
-    if($null -eq $inventory -or $inventory.Count -eq 0){throw 'Native deletion is waiting for a usable LDPlayer inventory.'}
-    if($inventory.ContainsKey($oldId) -and ($inventory[$oldId].ProcessId -gt 0 -or $inventory[$oldId].AndroidStarted)){throw "LDPlayer $oldId is still running. Its built-in delete command was postponed."}
-    if($inventory.ContainsKey($oldId) -or [IO.Directory]::Exists($old) -or [IO.File]::Exists($oldConfig)){
-        if(Test-FlowStopRequested){throw 'Stop requested before native instance deletion. The same replacement remains pending.'}
+    $inventory=Assert-ReplacementDeleteSourceStopped $Settings $Journal
+    if([IO.Directory]::Exists($old)){foreach($item in @(Get-ChildItem -LiteralPath $old -Recurse -Force)){Assert-InstanceReplacementDirectory $item.FullName $vms}}
+    if(-not $inventory.ContainsKey($oldId) -and ([IO.Directory]::Exists($old) -or [IO.File]::Exists($oldConfig))){Restore-ReplacementCleanupRegistration $Settings $Journal $JournalPath}
+    $inventory=Assert-ReplacementDeleteSourceStopped $Settings $Journal
+    if($inventory.ContainsKey($oldId)){
+        if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped before native instance deletion.')}
         $Journal|Add-Member NoteProperty SourceCleanupStarted $true -Force
+        $Journal|Add-Member NoteProperty SourceDeleted $false -Force
+        $Journal|Add-Member NoteProperty OldDataDeleted $false -Force
         Write-TemplateStageManifest $JournalPath $Journal
-        $nativeFailure=$null
+        $nativeFailure=''
         try{$null=Invoke-Ld -Arguments @('remove','--index',"$oldId") -TimeoutSeconds ([math]::Max(10,[int]$Settings.CommandTimeout))}
+        catch [System.Management.Automation.PipelineStoppedException]{throw}
         catch{$nativeFailure=$_.Exception.Message}
         $deadline=[datetime]::UtcNow.AddSeconds(10)
         do{
-            
-            
             $inventory=Get-BootInventory $Settings
-            if($null -eq $inventory -or $inventory.Count -eq 0){throw 'Native deletion could not be confirmed because LDPlayer inventory is unavailable. The replacement remains pending.'}
-            $registered=$inventory.ContainsKey($oldId)
-            $filesRemain=[IO.Directory]::Exists($old) -or [IO.File]::Exists($oldConfig)
+            if(-not $inventory -or $inventory.Count -eq 0){throw 'Native deletion is waiting for a usable emulator list. Cleanup remains pending.'}
+            $registered=$inventory.ContainsKey($oldId);$filesRemain=[IO.Directory]::Exists($old) -or [IO.File]::Exists($oldConfig)
             if(-not $registered -and -not $filesRemain){break}
-            if($registered -and ($inventory[$oldId].ProcessId -gt 0 -or $inventory[$oldId].AndroidStarted)){throw "LDPlayer $oldId started during native deletion. The replacement remains pending."}
-            if($nativeFailure -or [datetime]::UtcNow -ge $deadline){
-                $details=if($nativeFailure){$nativeFailure}else{'LDPlayer has not finished deleting the old instance.'}
-                throw "Built-in delete for LDPlayer $oldId is incomplete (registration present: $registered; old files present: $filesRemain). $details The same replacement $oldId -> $($Journal.NewId) will retry."
+            if($registered -and ($inventory[$oldId].ProcessId -gt 0 -or $inventory[$oldId].AndroidStarted)){throw "LDPlayer $oldId restarted during deletion. Cleanup remains pending."}
+            if(-not $registered -or $nativeFailure -or [datetime]::UtcNow -ge $deadline){
+                $detail=if(-not $registered){'Registration was removed but files remain. The next attempt will repair the old-ID config before native removal.'}elseif($nativeFailure){$nativeFailure}else{'LDPlayer has not finished removing the instance.'}
+                throw "Native cleanup for LDPlayer $oldId is incomplete. $detail"
             }
-            if(Test-FlowStopRequested){throw 'Stop requested while waiting for native deletion. The same replacement remains pending.'}
-            Start-Sleep -Milliseconds 1000
+            if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped while waiting for native deletion.')}
+            Start-Sleep -Milliseconds 500
         }while($true)
-        Write-FlowStatus "Old instance $oldId deleted."
+        Write-FlowStatus "Old instance $oldId deleted by LDPlayer." -Key SourceDeleted -Emulator
     }
+    $inventory=Assert-ReplacementDeleteSourceStopped $Settings $Journal
+    if($inventory.ContainsKey($oldId) -or [IO.Directory]::Exists($old) -or [IO.File]::Exists($oldConfig)){throw 'Old instance cleanup is not complete. Its saved transaction remains pending.'}
     $Journal|Add-Member NoteProperty SourceDeleted $true -Force
     $Journal|Add-Member NoteProperty OldDataDeleted $true -Force
+    $Journal|Add-Member NoteProperty SourceCleanupRegistrationPending $false -Force
     Write-TemplateStageManifest $JournalPath $Journal
 }
 
