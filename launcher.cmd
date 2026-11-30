@@ -885,6 +885,16 @@ function Assert-ReplacementCleanupTarget {
     }
     Assert-InstalledInstanceReplacement $Settings $current -AllowRunning
 }
+function Get-EmulatorPoolSetupCandidates {
+    param($Records,$Scheduler,$LaunchGate,[datetime]$Now=[datetime]::UtcNow)
+    $eligible=@($Records|Where-Object{-not $_.BusyRole -and $_.Status -eq 'NeedsSetup' -and $_.NextCheckAt -le $Now})
+    foreach($record in @($eligible|Sort-Object @{Expression={if($Scheduler.Active.ContainsKey([int]$_.Id)){0}else{1}}},@{Expression={[int]$_.Id}})){
+        $reserved=$Scheduler.Active.ContainsKey([int]$record.Id)
+        $row=if($Scheduler.Inventory){$Scheduler.Inventory[[int]$record.Id]}else{$null}
+        $running=$row -and ($row.ProcessId -gt 0 -or $row.AndroidStarted)
+        if($reserved -or $running -or (-not $LaunchGate.Busy -and (-not $LaunchGate.Owner -or $record.LaunchOwner -ceq $LaunchGate.Owner))){$record}
+    }
+}
 function Get-AdbTransportFailure {
     param([string]$StandardOutput,[string]$StandardError)
     $diagnostic='^(?:adb(?:[.]exe)?:\s*(?:error:\s*)?|error:\s*)(?<detail>[^\r\n]+)$'
@@ -1268,6 +1278,12 @@ function Write-ReplacementCleanupMetadata {
         if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped before publishing old-ID cleanup metadata.')}
         [IO.File]::Move($temporary,$Path)
     }finally{if([IO.File]::Exists($temporary)){[IO.File]::Delete($temporary)}}
+}
+function Test-EmulatorPoolNeedsLaunchReservation {
+    param($Record,$Scheduler)
+    if($Scheduler.Active.ContainsKey([int]$Record.Id)){return $false}
+    $row=if($Scheduler.Inventory){$Scheduler.Inventory[[int]$Record.Id]}else{$null}
+    return (-not $row -or ($row.ProcessId -le 0 -and -not $row.AndroidStarted))
 }
 function Initialize-LauncherLogUiNative {
     if('LauncherLogView' -as [type]){return}
@@ -7346,22 +7362,22 @@ function Invoke-FixedEmulatorWorkerPool {
             if($dispatchLimit -gt 0){
                 if(-not $dynamic){$desiredCapacity=$dispatchLimit}
                 elseif($desiredCapacity -gt $dispatchLimit){$desiredCapacity=$dispatchLimit}
-                elseif($desiredCapacity -lt $dispatchLimit -and -not $launchGate.Busy){
+                elseif($desiredCapacity -lt $dispatchLimit){
                     $idle=@($workers|Where-Object{$_.Role -eq 'Setup' -and -not $_.Task -and -not $_.Retiring}).Count
-                    $demand=@($records|Where-Object{-not $_.BusyRole -and $_.Status -eq 'NeedsSetup' -and $_.NextCheckAt -le [datetime]::UtcNow -and (-not $launchGate.Owner -or $_.LaunchOwner -ceq $launchGate.Owner)}).Count
+                    $demand=@(Get-EmulatorPoolSetupCandidates $records $scheduler $launchGate).Count
                     
                     
-                    if($demand -gt 0 -and $idle -eq 0 -and (-not $launchGate.Owner -or $desiredCapacity -eq 0)){$desiredCapacity++}
+                    if($demand -gt 0 -and $idle -eq 0){$desiredCapacity++}
                 }
             }
             Sync-EmulatorPoolCapacity $workers $desiredCapacity $FunctionDefinitions
             $setupBusy=@($workers|Where-Object{$_.Role -eq 'Setup' -and $_.Task}).Count
             foreach($worker in @($workers|Where-Object{$_.Role -eq 'Setup' -and -not $_.Task -and -not $_.Retiring})){
                 if($setupBusy -ge $dispatchLimit){break}
-                if($launchGate.Busy){break}
+
                 if(-not (Test-EmulatorPoolWorkDue $worker)){continue}
-                $eligible=@($records|Where-Object{-not $_.BusyRole -and $_.Status -eq 'NeedsSetup' -and $_.NextCheckAt -le [datetime]::UtcNow}|Sort-Object {[int]$_.Id})
-                if($dynamic -and $launchGate.Owner){$eligible=@($eligible|Where-Object{$_.LaunchOwner -ceq $launchGate.Owner})}
+                $eligible=@(Get-EmulatorPoolSetupCandidates $records $scheduler $(if($dynamic){$launchGate}else{@{Busy=$false;Owner=''}}))
+
                 $candidate=$null
                 $pendingRunningIds=@(if($dynamic -and $scheduler.Inventory){foreach($pending in $records){$row=$scheduler.Inventory[[int]$pending.Id];if($pending.Status -eq 'NeedsSetup' -and $row -and ($row.ProcessId -gt 0 -or $row.AndroidStarted)){[int]$pending.Id}}})
                 $loadingIds=@(@($scheduler.Active.Keys)+@($workers|Where-Object{$_.Role -eq 'Setup' -and $_.Task}|ForEach-Object{$_.Record.Id})+$pendingRunningIds|ForEach-Object{[int]$_}|Sort-Object -Unique)
@@ -7375,7 +7391,7 @@ function Invoke-FixedEmulatorWorkerPool {
                     $candidate=$next;break
                 }
                 if(-not $candidate){break}
-                if($dynamic){
+                if($dynamic -and (Test-EmulatorPoolNeedsLaunchReservation $candidate $scheduler)){
                     $row=if($scheduler.Inventory){$scheduler.Inventory[[int]$candidate.Id]}else{$null}
                     $reserve=if(-not $row -or $row.ProcessId -le 0){$candidate}else{$null}
                     try{$launchGate=Update-DynamicLaunchGate $scheduler $records.ToArray() $reserve}catch{Write-Host ('Emulator launch reservation will retry: '+$_.Exception.Message);break}
