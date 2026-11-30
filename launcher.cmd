@@ -7664,7 +7664,7 @@ function Read-LauncherUiSettings {
         'Scheduled restart and shutdown'=@('AutoRestartHours','PostSyncDelay')
         'Game monitoring'=@('RobloxEndpointProxy','MonitorGame','GameReadyLogMarker','LogSnapshotLdPlayerId')
     }
-    $hidden=@('LogSnapshotLdPlayerId','GameReadyLogMarker','PackageCheckFailuresBeforeRestart','PackageCheckRetryDelay','ResetInstanceCount','RestoreBackupFile','RecoveryMode','RecoveryTemplateId','SkipRepairNextStart','ServerLink','GameOpenTimeoutLimit','PackageCheckRecoveryCyclesBeforeRestore','MaxInstanceLaunchAttempts')
+    $hidden=@('RobloxEndpointProxy','LogSnapshotLdPlayerId','GameReadyLogMarker','PackageCheckFailuresBeforeRestart','PackageCheckRetryDelay','ResetInstanceCount','RestoreBackupFile','RecoveryMode','RecoveryTemplateId','SkipRepairNextStart','ServerLink','GameOpenTimeoutLimit','PackageCheckRecoveryCyclesBeforeRestore','MaxInstanceLaunchAttempts')
     $visible=@($values.Keys|Where-Object{$_ -notin $hidden -and $_ -notmatch '^ServerLink\.[1-9][0-9]*$'})
     $settingNames=New-Object 'System.Collections.Generic.List[string]';$assigned=@{}
     if($visible -contains 'ExcludedLdPlayerIds'){$settingNames.Add('ExcludedLdPlayerIds');$assigned['ExcludedLdPlayerIds']=$true}
@@ -7703,6 +7703,7 @@ function Read-LauncherUiSettings {
     $linkKeys=@($values.Keys|Where-Object{$_ -match '^ServerLink\.[1-9][0-9]*$'}|Sort-Object{[int]($_.Split('.')[1])})
     $links=if($linkKeys.Count){@($linkKeys|ForEach-Object{[string]$values[$_]})}else{@([string]$values.ServerLink)}
     $Ui.ServerLinks.Text=(@($links|Where-Object{$_ -and $_.Trim()}|ForEach-Object{$_.Trim()}) -join "`r`n")
+    if($Ui.EndpointProxy){$Ui.EndpointProxy.Text=[string]$values.RobloxEndpointProxy}
     $Ui.SkipRepair.Checked=($values.SkipRepairNextStart -eq '1')
     $count=20
     if(-not [int]::TryParse([string]$values.ResetInstanceCount,[ref]$count) -or $count -lt 0 -or $count -gt 1000){throw 'The reset count must be a whole number from 0 to 1000, plus template 0.'}
@@ -7750,6 +7751,7 @@ function Save-LauncherUiSettings {
         if($row.IsNewRow -or -not $row.Tag){continue}
         $values[[string]$row.Tag]=[string]$row.Cells[1].Value
     }
+    if($Ui.EndpointProxy){$values.RobloxEndpointProxy=$Ui.EndpointProxy.Text.Trim()}
     Assert-LauncherEndpointProxy ([string]$values.RobloxEndpointProxy)
     $links=@(Get-LauncherUiServerLinks)
     
@@ -8440,6 +8442,7 @@ function Update-LauncherUi {
     if($busy -and -not $Ui.LastWasBusy){$null=$Ui.Settings.EndEdit()}
     Set-LauncherUiProperty $Ui.Settings ReadOnly ([bool]($busy -or $forceBusy))
     Set-LauncherUiProperty $Ui.ServerLinks ReadOnly ([bool]($busy -or $forceBusy))
+    if($Ui.EndpointProxy){Set-LauncherUiProperty $Ui.EndpointProxy ReadOnly ([bool]($busy -or $forceBusy))}
     foreach($name in @('SkipRepair','Save','Reload','Reset','ResetCount')){Set-LauncherUiProperty $Ui[$name] Enabled (-not $busy -and -not $forceBusy)}
     Set-LauncherUiProperty $Ui.ForceClose Enabled (-not $forceBusy)
     Set-LauncherUiProperty $Ui.StopClose Enabled (-not $forceBusy)
@@ -8653,11 +8656,13 @@ function Show-LauncherUi {
     $settingsLayout=New-Object Windows.Forms.TableLayoutPanel;$settingsLayout.Dock='Fill';$settingsLayout.ColumnCount=1;$settingsLayout.RowCount=2
     $null=$settingsLayout.ColumnStyles.Add([Windows.Forms.ColumnStyle]::new([Windows.Forms.SizeType]::Percent,100))
     $null=$settingsLayout.RowStyles.Add([Windows.Forms.RowStyle]::new([Windows.Forms.SizeType]::AutoSize));$null=$settingsLayout.RowStyles.Add([Windows.Forms.RowStyle]::new([Windows.Forms.SizeType]::Percent,100));$settingsTab.Controls.Add($settingsLayout)
-    $linkPanel=New-Object Windows.Forms.TableLayoutPanel;$linkPanel.Dock='Top';$linkPanel.AutoSize=$true;$linkPanel.ColumnCount=1;$linkPanel.RowCount=3
+    $linkPanel=New-Object Windows.Forms.TableLayoutPanel;$linkPanel.Dock='Top';$linkPanel.AutoSize=$true;$linkPanel.ColumnCount=1;$linkPanel.RowCount=5
     $null=$linkPanel.ColumnStyles.Add([Windows.Forms.ColumnStyle]::new([Windows.Forms.SizeType]::Percent,100))
     $linkLabel=New-Object Windows.Forms.Label;$linkLabel.Text='Server links';$linkLabel.AutoSize=$true;$linkPanel.Controls.Add($linkLabel,0,0)
     $linksInput=New-Object Windows.Forms.TextBox;$Ui.ServerLinks=$linksInput;$linksInput.Multiline=$true;$linksInput.AcceptsReturn=$true;$linksInput.WordWrap=$true;$linksInput.ScrollBars='Vertical';$linksInput.Dock='Top';$linksInput.Height=48;$linksInput.MaxLength=1048576;$linkPanel.Controls.Add($linksInput,0,1)
     $linkCount=New-Object Windows.Forms.Label;$Ui.LinkCount=$linkCount;$linkCount.AutoSize=$true;$linkCount.Margin=[Windows.Forms.Padding]::new(3,3,3,10);$linkCount.ForeColor=[Drawing.Color]::FromArgb(153,169,190);$linkPanel.Controls.Add($linkCount,0,2)
+    $proxyLabel=New-Object Windows.Forms.Label;$proxyLabel.Text='Roblox endpoint proxy (optional): login:password@hostname:port';$proxyLabel.AutoSize=$true;$proxyLabel.Margin=[Windows.Forms.Padding]::new(3,3,3,3);$linkPanel.Controls.Add($proxyLabel,0,3)
+    $proxyInput=New-Object Windows.Forms.TextBox;$Ui.EndpointProxy=$proxyInput;$proxyInput.Dock='Top';$proxyInput.MaxLength=8192;$proxyInput.Margin=[Windows.Forms.Padding]::new(3,0,3,10);$linkPanel.Controls.Add($proxyInput,0,4)
     $settingsLayout.Controls.Add($linkPanel,0,0);$settingsLayout.Controls.Add($grid,0,1)
     $linksInput.Add_TextChanged({Update-LauncherUiInputSizes -Part Links});$linksInput.Add_SizeChanged({Update-LauncherUiInputSizes -Part Links})
     $grid.Add_CellDoubleClick({param($sender,$event) if($event.RowIndex -ge 0 -and $event.ColumnIndex -eq 1 -and -not $Ui.Settings.ReadOnly){$null=$Ui.Settings.BeginEdit($true)}})
