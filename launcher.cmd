@@ -885,6 +885,23 @@ function Assert-ReplacementCleanupTarget {
     }
     Assert-InstalledInstanceReplacement $Settings $current -AllowRunning
 }
+function Get-AdbTransportFailure {
+    param([string]$StandardOutput,[string]$StandardError)
+    $diagnostic='^(?:adb(?:[.]exe)?:\s*(?:error:\s*)?|error:\s*)(?<detail>[^\r\n]+)$'
+    foreach($line in @(($StandardError+"`n"+$StandardOutput) -split '\r?\n')){
+        if($line.Trim() -notmatch $diagnostic){continue}
+        $detail=$Matches.detail
+        switch -Regex ($detail){
+            '^device\s+(?:[''"][^''"\r\n]+[''"]\s+)?not found[.!]?$' {return 'Device missing'}
+            '^device(?:\s+[''"][^''"\r\n]+[''"])?\s+offline[.!]?$' {return 'Device offline'}
+            '^device(?:\s+[''"][^''"\r\n]+[''"])?\s+unauthorized(?:[.\s].*)?$' {return 'Device unauthorized'}
+            '^no devices/emulators found[.!]?$' {return 'Device missing'}
+            '^closed[.!]?$' {return 'Connection closed'}
+            '^(?:cannot|failed to) connect to (?:127[.]0[.]0[.]1|localhost|\[::1\]|daemon|tcp:|[^\s:]+:\d+)(?:[:\s].*)?$' {return 'Connection failed'}
+        }
+    }
+    return ''
+}
 function Get-DataReplacementPath {
     param($Settings=$Config,[int]$Id=$InstanceIndex)
     $paths=Get-InstanceReplacementPaths $Settings
@@ -898,6 +915,23 @@ function Test-DataReplacementDisk {
     if($item.Length -ne $Length){return $false}
     try{if((Get-TemplateDiskDescriptor $Path).Uuid -ine $Uuid){return $false}}catch{return $false}
     return (Get-FileHash -LiteralPath $Path).Hash -ieq $Hash
+}
+function Get-DataReplacementRegistration {
+    param($Settings,[int]$Id)
+    $vms=Join-Path $Settings.LdPlayerInstallPath 'vms';$root=Join-Path $vms "leidian$Id"
+    $path=Join-Path $root 'leidian.vbox';$target=Join-Path $root 'data.vmdk'
+    Assert-InstanceReplacementDirectory $path $vms
+    Assert-InstanceReplacementDirectory $target $vms
+    $xml=[xml]::new();$xml.XmlResolver=$null;$xml.Load($path)
+    $machine=$xml.SelectSingleNode('//*[local-name()="Machine"]')
+    if(-not $machine -or $machine.name -cne "leidian$Id"){throw 'The affected emulator VM registration does not match its ID. Its data disk was kept.'}
+    $disks=@($machine.SelectNodes('.//*[local-name()="HardDisk"]')|Where-Object{[IO.Path]::GetFileName([string]$_.location) -ieq 'data.vmdk'})
+    if($disks.Count -ne 1){throw 'The affected emulator needs exactly one registered data disk. Its files were kept.'}
+    $location=[string]$disks[0].location
+    $resolved=if([IO.Path]::IsPathRooted($location)){[IO.Path]::GetFullPath($location)}else{[IO.Path]::GetFullPath((Join-Path $root $location))}
+    $uuid=([string]$disks[0].uuid).Trim('{}')
+    if($resolved -ine [IO.Path]::GetFullPath($target) -or $uuid -notmatch '^[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}$'){throw 'The registered data disk path or UUID is invalid. Its files were kept.'}
+    return @{Target=$target;Uuid=$uuid;VmHash=(Get-FileHash -LiteralPath $path).Hash}
 }
 function Assert-ReplacementDeleteSourceStopped {
     param($Settings,$Journal)
@@ -1190,22 +1224,27 @@ function Clear-LauncherRecoveryQueues {
     }
     Write-Host 'All loading, recovery, replacement and pending-update queues were cleared.'
 }
-function Get-DataReplacementRegistration {
-    param($Settings,[int]$Id)
-    $vms=Join-Path $Settings.LdPlayerInstallPath 'vms';$root=Join-Path $vms "leidian$Id"
-    $path=Join-Path $root 'leidian.vbox';$target=Join-Path $root 'data.vmdk'
-    Assert-InstanceReplacementDirectory $path $vms
-    Assert-InstanceReplacementDirectory $target $vms
-    $xml=[xml]::new();$xml.XmlResolver=$null;$xml.Load($path)
-    $machine=$xml.SelectSingleNode('//*[local-name()="Machine"]')
-    if(-not $machine -or $machine.name -cne "leidian$Id"){throw 'The affected emulator VM registration does not match its ID. Its data disk was kept.'}
-    $disks=@($machine.SelectNodes('.//*[local-name()="HardDisk"]')|Where-Object{[IO.Path]::GetFileName([string]$_.location) -ieq 'data.vmdk'})
-    if($disks.Count -ne 1){throw 'The affected emulator needs exactly one registered data disk. Its files were kept.'}
-    $location=[string]$disks[0].location
-    $resolved=if([IO.Path]::IsPathRooted($location)){[IO.Path]::GetFullPath($location)}else{[IO.Path]::GetFullPath((Join-Path $root $location))}
-    $uuid=([string]$disks[0].uuid).Trim('{}')
-    if($resolved -ine [IO.Path]::GetFullPath($target) -or $uuid -notmatch '^[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}$'){throw 'The registered data disk path or UUID is invalid. Its files were kept.'}
-    return @{Target=$target;Uuid=$uuid;VmHash=(Get-FileHash -LiteralPath $path).Hash}
+function Confirm-AdbTransportFailure {
+    param([string]$FailureKind)
+    Write-FlowStatus "ADB reported $($FailureKind.ToLowerInvariant()). Confirming with fresh connection probes..." -Key AdbConnection -Emulator
+    for($attempt=1;$attempt -le 3;$attempt++){
+        if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped during ADB connection confirmation.')}
+        try{$probe=Invoke-NoRootNative @('adb','--index',"$InstanceIndex",'--command','shell echo LAUNCHER_ADB_READY') 3}
+        catch [System.Management.Automation.PipelineStoppedException]{throw}
+        catch [OperationCanceledException]{throw}
+        catch{
+            $failure=[OperationCanceledException]::new('The ADB confirmation command could not run. Retrying setup without assuming a broken connection.')
+            $failure.Data['PoolNeedsSetup']=$true;throw $failure
+        }
+        if($probe.Success -and $probe.Output -ceq 'LAUNCHER_ADB_READY'){
+            Write-FlowStatus 'ADB is responding. Retrying the interrupted check without instance replacement.' -Key AdbConnection -Emulator
+            $failure=[OperationCanceledException]::new('ADB connection recovered. Retrying the interrupted check.')
+            $failure.Data['PoolNeedsSetup']=$true;$failure.Data['AdbConnectionRecovered']=$true
+            throw $failure
+        }
+        if($attempt -lt 3){Wait-FlowPause 1}
+    }
+    Request-NoRootReplacement ("ADB connection failure confirmed by 3 fresh probes ($($FailureKind.ToLowerInvariant())).") -AdbConnection
 }
 function Reset-DataReplacementRuntime {
     $script:PendingInstanceReplacement=$false;$script:PendingEmulatorRestore=$null
@@ -3075,8 +3114,9 @@ function Invoke-Ld {
             throw (New-LdCommandTimeoutError "Timed out reading LDPlayer command result after $TimeoutSeconds seconds: $($Arguments -join ' ')")
         }
         $output = $stdout.Result + "`n" + $stderr.Result
-        if($Arguments[0] -eq 'adb' -and $script:PoolRole -and -not $script:ReplacementFileTransaction -and $output -match '(?im)(?:adb(?:\.exe)?:\s*)?(?:error:\s*)?(?:device\s+[^\r\n]*not found|device offline|no devices/emulators found|cannot connect to|failed to connect to|error:\s*closed|device unauthorized)'){
-            Request-NoRootReplacement 'ADB connection is unavailable.' -AdbConnection
+        if($Arguments[0] -eq 'adb' -and $script:PoolRole -and -not $script:ReplacementFileTransaction){
+            $transportFailure=Get-AdbTransportFailure -StandardOutput $stdout.Result -StandardError $stderr.Result
+            if($transportFailure){Confirm-AdbTransportFailure $transportFailure}
         }
         if ($process.ExitCode -ne 0) {
             $details=$output.Trim()
