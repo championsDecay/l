@@ -1172,6 +1172,12 @@ function Format-LauncherLogReason {
     }
     return $message
 }
+function Assert-LauncherEndpointProxy {
+    param([string]$Value)
+    if([string]::IsNullOrWhiteSpace($Value)){return}
+    Initialize-HybridStatusNative
+    try{$null=[LauncherPcPresence]::CreateProxy($Value)}catch{throw 'RobloxEndpointProxy must be blank or login:password@hostname:port.'}
+}
 function Register-AppAttemptFailure {
     param([string]$Package=$Config.GamePackage,[string]$Reason,[string]$AttemptKey='')
     Sync-AppCrashBoot -BootIdentity ([long]$script:CurrentEmulatorInstance.ProcessId)
@@ -1244,10 +1250,35 @@ public static class LauncherPcPresence {
     static string endpointState="Waiting",endpointError="",rateLimit="",rateRemaining="";
     static int httpStatus,requestedCount,returnedCount;
     static long requestCount,lastAttemptTicks,lastSuccessTicks,lastCompletedTicks,freshUntilTicks;
+    public static WebProxy CreateProxy(string value){
+        if(String.IsNullOrWhiteSpace(value))return null;
+        const string message="RobloxEndpointProxy must be blank or login:password@hostname:port.";
+        try{
+            value=value.Trim();int at=value.LastIndexOf('@');
+            if(at<=0||at==value.Length-1)throw new FormatException();
+            string auth=value.Substring(0,at),address=value.Substring(at+1);int colon=auth.IndexOf(':');
+            if(colon<=0||colon==auth.Length-1||address.IndexOfAny(new[]{'/', '?', '#', '@', '\\'})>=0)throw new FormatException();
+            int portAt=address.LastIndexOf(':');int port;
+            if(portAt<=0||!Int32.TryParse(address.Substring(portAt+1),out port)||port<1||port>65535)throw new FormatException();
+            Uri uri;
+            if(!Uri.TryCreate("http://"+address,UriKind.Absolute,out uri)||uri.Port!=port||String.IsNullOrEmpty(uri.Host)||!String.IsNullOrEmpty(uri.UserInfo)||uri.AbsolutePath!="/")throw new FormatException();
+            string user=Uri.UnescapeDataString(auth.Substring(0,colon)),password=Uri.UnescapeDataString(auth.Substring(colon+1));
+            if(user.IndexOfAny(new[]{'\r','\n','\0'})>=0||password.IndexOfAny(new[]{'\r','\n','\0'})>=0)throw new FormatException();
+            return new WebProxy(uri,false){UseDefaultCredentials=false,Credentials=new NetworkCredential(user,password)};
+        }catch{throw new FormatException(message);}
+    }
+    public static HttpWebRequest CreateRequest(string proxy){
+        var request=(HttpWebRequest)WebRequest.Create("https://presence.roblox.com/v1/presence/users");
+        request.Proxy=CreateProxy(proxy);
+        return request;
+    }
     public static LauncherEndpointStatus Snapshot(){
         lock(gate){return new LauncherEndpointStatus{State=endpointState,Error=endpointError,RateLimit=rateLimit,RateRemaining=rateRemaining,InFlight=busy,HttpStatus=httpStatus,RequestedCount=requestedCount,ReturnedCount=returnedCount,RequestCount=requestCount,LastAttemptTicks=lastAttemptTicks,LastSuccessTicks=lastSuccessTicks,LastCompletedTicks=lastCompletedTicks,NextRequestTicks=next.Ticks,FreshUntilTicks=freshUntilTicks};}
     }
     public static LauncherPresenceResult Get(long id,long[] ids,int interval,string stop){
+        return Get(id,ids,interval,stop,"");
+    }
+    public static LauncherPresenceResult Get(long id,long[] ids,int interval,string stop,string proxy){
         lock(gate){
             requested.Clear();
             foreach(long user in ids)if(user>0)requested.Add(user);
@@ -1255,7 +1286,7 @@ public static class LauncherPcPresence {
             DateTime now=DateTime.UtcNow;
             if(!busy&&now>=next&&!File.Exists(stop)){
                 busy=true;var batch=new List<long>(requested);batch.Sort();
-                Task.Run(delegate{Fetch(batch,Math.Max(3,interval),stop);});
+                Task.Run(delegate{Fetch(batch,Math.Max(3,interval),stop,proxy);});
             }
             LauncherPresenceResult value;
             int batchDelay=Math.Max(interval,((requested.Count+49)/50)*2);
@@ -1265,7 +1296,7 @@ public static class LauncherPcPresence {
             return new LauncherPresenceResult{Available=false,Error=failure};
         }
     }
-    static void Fetch(List<long> ids,int interval,string stop){
+    static void Fetch(List<long> ids,int interval,string stop,string proxy){
         int delay=Math.Max(interval,((ids.Count+49)/50)*2);string error="";
         int received=0;bool cancelled=false;
         lock(gate){requestedCount=ids.Count;returnedCount=0;}
@@ -1274,7 +1305,7 @@ public static class LauncherPcPresence {
                 if(File.Exists(stop)){cancelled=true;return;}
                 var batch=ids.GetRange(start,Math.Min(50,ids.Count-start));
                 string body="{\"userIds\":["+String.Join(",",batch.ToArray())+"]}";
-                var request=(HttpWebRequest)WebRequest.Create("https://presence.roblox.com/v1/presence/users");
+                var request=CreateRequest(proxy);
                 request.Method="POST";request.ContentType="application/json";request.Accept="application/json";
                 request.UserAgent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36";
                 request.Referer="https://www.roblox.com/";request.KeepAlive=true;request.Timeout=10000;request.ReadWriteTimeout=10000;
@@ -1408,7 +1439,7 @@ function Get-HybridPresence {
     $accounts=Get-HybridSavedAccounts;$key="$InstanceIndex|$Package"
     if(-not $accounts.ContainsKey($key)){return @{Available=$false;Type=-1;SampleTicks=0L;Error='Saved user ID is missing for this app.'}}
     $ids=[long[]]@($accounts.Values|Sort-Object -Unique)
-    return [LauncherPcPresence]::Get([long]$accounts[$key],$ids,[math]::Max(3,$Config.GameCheckInterval),[string]$Config.StopFilePath)
+    return [LauncherPcPresence]::Get([long]$accounts[$key],$ids,[math]::Max(3,$Config.GameCheckInterval),[string]$Config.StopFilePath,[string]$Config.RobloxEndpointProxy)
 }
 function Register-GameAttemptFailure {
     param([string]$Reason='Game attempt timed out.')
@@ -2540,7 +2571,7 @@ function Read-FlowConfig {
         MaxReplacingInstances = '1'; RestoreBackupFile = ''; RecoveryMode = 'Backup'; RecoveryTemplateId = '0'; ResetInstanceCount = '20'
         MaxInstanceLaunchAttempts = '3'; MaxCloudflareAttempts = '0'
         LauncherRelaunchDelay = '3'; MaxServerLinkAttempts = '0'
-        MonitorGame = '1'; GameCheckInterval = '5'
+        MonitorGame = '1'; GameCheckInterval = '5'; RobloxEndpointProxy = ''
         CloudflarePollInterval = '1'; CloudflareRetryDelay = '1'
     }
     $seen = @{}
@@ -2637,6 +2668,7 @@ function Read-FlowConfig {
     $columns=0
     if(-not [int]::TryParse([string]$values.InstancesPerRow,[ref]$columns) -or $columns -lt 1 -or $columns -gt 50){throw 'InstancesPerRow must be a whole number from 1 to 50.'}
     $values.InstancesPerRow=$columns
+    Assert-LauncherEndpointProxy ([string]$values.RobloxEndpointProxy)
     $values.ConfigFilePath=[IO.Path]::GetFullPath($Path)
     
     if ($seen.ContainsKey('LdConsolePath') -and -not $seen.ContainsKey('LdPlayerInstallPath')) {
@@ -7597,6 +7629,7 @@ function Clear-LauncherRunState {
 
 function Read-LauncherUiSettings {
     $values=Read-LauncherUiConfig $Ui.ConfigPath
+    if(-not $values.Contains('RobloxEndpointProxy')){$values['RobloxEndpointProxy']=''}
     if(-not $values.Contains('AppAttemptFailureLimit')){$values['AppAttemptFailureLimit']='2'}
     if(-not $values.Contains('AppStateRecoveryTimeout')){$values['AppStateRecoveryTimeout']='10'}
     if(-not $values.Contains('ResetInstanceCount')){$values['ResetInstanceCount']='20'}
@@ -7609,7 +7642,7 @@ function Read-LauncherUiSettings {
 
     if(-not $values.Contains('RecoveryMode')){$values['RecoveryMode']='Backup'}
     if(-not $values.Contains('RecoveryTemplateId')){$values['RecoveryTemplateId']='0'}
-    $labels=@{AppStateRecoveryTimeout='Unknown/hidden/closed app timeout (seconds)';AppAttemptFailureLimit='Failed app/game attempts before data replacement';GamePackages='Game app packages';MaxLoadingInstances='Emulators loading at once';MaxReplacingInstances='Concurrent recoveries (data/instance)';CloudflareTimeoutLimit='VPN timeouts before data replacement';InstanceOpenTimeoutLimit='Startup timeouts before data replacement';GameOpenTimeoutLimit='Game timeouts before data replacement';RestoreBackupFile='Restore backup (.ldbk)';AutoRestartHours='Restart after (hours)';PostSyncDelay='Pause after disk sync (seconds)';ExcludedLdPlayerIds='Excluded emulator IDs';LdPlayerInstallPath='LDPlayer installation folder';GameCheckInterval='Game check interval (seconds)';GameHomeTimeout='Home timeout after link (seconds)';GameJoinTimeout='Join timeout (seconds)';LauncherOpenTimeout='Game app opening timeout (seconds)'}
+    $labels=@{RobloxEndpointProxy='Roblox endpoint proxy (login:password@host:port)';AppStateRecoveryTimeout='Unknown/hidden/closed app timeout (seconds)';AppAttemptFailureLimit='Failed app/game attempts before data replacement';GamePackages='Game app packages';MaxLoadingInstances='Emulators loading at once';MaxReplacingInstances='Concurrent recoveries (data/instance)';CloudflareTimeoutLimit='VPN timeouts before data replacement';InstanceOpenTimeoutLimit='Startup timeouts before data replacement';GameOpenTimeoutLimit='Game timeouts before data replacement';RestoreBackupFile='Restore backup (.ldbk)';AutoRestartHours='Restart after (hours)';PostSyncDelay='Pause after disk sync (seconds)';ExcludedLdPlayerIds='Excluded emulator IDs';LdPlayerInstallPath='LDPlayer installation folder';GameCheckInterval='Game check interval (seconds)';GameHomeTimeout='Home timeout after link (seconds)';GameJoinTimeout='Join timeout (seconds)';LauncherOpenTimeout='Game app opening timeout (seconds)'}
     $Ui.Settings.Rows.Clear()
     $labels['InstancesPerRow']='Instances per row'
     $labels['ResetInstanceCount']='Game emulators after reset (plus template 0)'
@@ -7629,7 +7662,7 @@ function Read-LauncherUiSettings {
         'Timeouts (seconds)'=@('LdPlayerOpenTimeout','CloudflareOpenTimeout','CloudflareConnectTimeout','LauncherOpenTimeout','GameJoinTimeout','GameHomeTimeout','AppStateRecoveryTimeout','CommandTimeout')
         'Check intervals and retry delays (seconds)'=@('GameCheckInterval','PollInterval','MinCheckDelay','RetryDelay','PackageCheckRetryDelay','CloudflarePollInterval','CloudflareRetryDelay','InstanceLaunchDelay','InstanceRelaunchDelay','LauncherRelaunchDelay')
         'Scheduled restart and shutdown'=@('AutoRestartHours','PostSyncDelay')
-        'Game monitoring'=@('MonitorGame','GameReadyLogMarker','LogSnapshotLdPlayerId')
+        'Game monitoring'=@('RobloxEndpointProxy','MonitorGame','GameReadyLogMarker','LogSnapshotLdPlayerId')
     }
     $hidden=@('LogSnapshotLdPlayerId','GameReadyLogMarker','PackageCheckFailuresBeforeRestart','PackageCheckRetryDelay','ResetInstanceCount','RestoreBackupFile','RecoveryMode','RecoveryTemplateId','SkipRepairNextStart','ServerLink','GameOpenTimeoutLimit','PackageCheckRecoveryCyclesBeforeRestore','MaxInstanceLaunchAttempts')
     $visible=@($values.Keys|Where-Object{$_ -notin $hidden -and $_ -notmatch '^ServerLink\.[1-9][0-9]*$'})
@@ -7717,6 +7750,7 @@ function Save-LauncherUiSettings {
         if($row.IsNewRow -or -not $row.Tag){continue}
         $values[[string]$row.Tag]=[string]$row.Cells[1].Value
     }
+    Assert-LauncherEndpointProxy ([string]$values.RobloxEndpointProxy)
     $links=@(Get-LauncherUiServerLinks)
     
     for($i=0;$i -lt $links.Count;$i++){$values['ServerLink.'+($i+1)]=$links[$i]}
