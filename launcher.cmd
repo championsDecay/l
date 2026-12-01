@@ -21,7 +21,76 @@ powershell.exe -NoProfile -STA -NonInteractive %flowWindow% -Command "$content =
 set "flowExit=%ERRORLEVEL%"
 if not "%flowExit%"=="0" pause
 exit /b %flowExit%
-:LAUNCHER_POWERSHELLfunction Start-LauncherUiAppDataExport {
+:LAUNCHER_POWERSHELLfunction Enter-LauncherAdbInterval {
+    param([string[]]$Arguments,[switch]$IgnoreStop)
+    if(-not $Arguments.Count -or $Arguments[0] -notin @('adb','runapp','killapp','installapp','uninstallapp','push','pull','action','scan','backupapp','restoreapp')){return $null}
+    $id=[int]$InstanceIndex;$position=[array]::IndexOf($Arguments,'--index')
+    if($position -ge 0 -and $position+1 -lt $Arguments.Count){$id=[int]$Arguments[$position+1]}
+    if($id -lt 0){throw 'ADB command has no valid emulator ID.'}
+    $installation=[string]$Config.LdPlayerInstallPath
+    if(-not $installation -and $Config.LdConsolePath){$installation=[IO.Path]::GetDirectoryName($Config.LdConsolePath)}
+    if(-not $installation){$installation=$PSScriptRoot}
+    Initialize-LauncherAdbInterval
+    $stop=if($IgnoreStop){''}else{[string]$Config.StopFilePath}
+    if(-not $IgnoreStop -and (Test-FlowStopRequested)){throw [OperationCanceledException]::new('Stopped before the next ADB command.')}
+    try{return [LauncherAdbInterval]::Enter($installation,$id,(Get-UniversalAdbInterval),$stop)}
+    catch{if($_.Exception.InnerException -is [OperationCanceledException]){throw [OperationCanceledException]::new($_.Exception.InnerException.Message)};throw}
+}
+function Initialize-LauncherAdbInterval {
+    if('LauncherAdbInterval' -as [type]){return}
+    $gate=[string]::Intern('Launcher.UniversalAdbInterval');[Threading.Monitor]::Enter($gate)
+    try{if(-not ('LauncherAdbInterval' -as [type])){Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Diagnostics;
+using System.Threading;
+using System.Collections.Generic;
+
+public static class LauncherAdbInterval {
+    sealed class Gate {
+        internal readonly SemaphoreSlim Semaphore=new SemaphoreSlim(1,1);
+        internal long Finished;
+    }
+    sealed class Lease : IDisposable {
+        Gate gate;
+        internal Lease(Gate value){gate=value;}
+        public void Dispose(){
+            Gate value=Interlocked.Exchange(ref gate,null);
+            if(value==null)return;
+            value.Finished=Stopwatch.GetTimestamp();
+            value.Semaphore.Release();
+        }
+    }
+    static readonly object sync=new object();
+    static readonly Dictionary<string,Gate> gates=new Dictionary<string,Gate>(StringComparer.OrdinalIgnoreCase);
+    static void CheckStop(string path){if(!String.IsNullOrEmpty(path)&&File.Exists(path))throw new OperationCanceledException("Stopped while waiting for the universal ADB interval.");}
+    public static IDisposable Enter(string installation,int id,double seconds,string stop){
+        if(id<0||seconds<=0||Double.IsNaN(seconds)||Double.IsInfinity(seconds))throw new ArgumentOutOfRangeException();
+        string key=Path.GetFullPath(installation).TrimEnd('\\','/')+"|"+id;
+        Gate gate;lock(sync){if(!gates.TryGetValue(key,out gate)){gate=new Gate();gates.Add(key,gate);}}
+        while(true){CheckStop(stop);if(gate.Semaphore.Wait(50))break;}
+        try{
+            while(true){
+                CheckStop(stop);
+                double remaining=gate.Finished==0?0:seconds-(Stopwatch.GetTimestamp()-gate.Finished)/(double)Stopwatch.Frequency;
+                if(remaining<=0)return new Lease(gate);
+                Thread.Sleep((int)Math.Max(1,Math.Min(50,Math.Ceiling(remaining*1000))));
+            }
+        }catch{gate.Semaphore.Release();throw;}
+    }
+}
+
+'@}}
+    finally{[Threading.Monitor]::Exit($gate)}
+}
+function Get-UniversalAdbInterval {
+    param($Settings=$Config)
+    if(-not $Settings -or -not $Settings.Contains('UniversalAdbInterval')){return 2}
+    $seconds=0
+    if(-not [int]::TryParse([string]$Settings.UniversalAdbInterval,[ref]$seconds) -or $seconds -lt 1 -or $seconds -gt 86400){throw 'UniversalAdbInterval must be a whole number from 1 to 86400.'}
+    return $seconds
+}
+function Start-LauncherUiAppDataExport {
     if($Ui.ImportTask){throw 'Wait for app-data import to finish or cancel it first.'}
     if($Ui.ExportTask){[IO.File]::WriteAllText($Ui.ExportTask.StopPath,'stop');Set-LauncherUiProperty $Ui.ExportData Text 'Cancelling export...';Set-LauncherUiProperty $Ui.ExportData Enabled $false;return}
     if(($Ui.Process -and -not $Ui.Process.HasExited) -or (Test-LauncherRunning $Ui.Directory) -or $Ui.ForceClosePending -or $Ui.ForceCloseTask -or $Ui.ArrangeTask){throw 'Stop the tool and wait for other operations before exporting app data.'}
@@ -1281,7 +1350,7 @@ function Confirm-AdbTransportFailure {
             $failure.Data['PoolNeedsSetup']=$true;$failure.Data['AdbConnectionRecovered']=$true
             throw $failure
         }
-        if($attempt -lt 3){Wait-FlowPause 1}
+        if($attempt -lt 3){Wait-FlowPause (Get-UniversalAdbInterval)}
     }
     Request-NoRootReplacement ("ADB connection failure confirmed by 3 fresh probes ($($FailureKind.ToLowerInvariant())).") -AdbConnection
 }
@@ -1794,7 +1863,9 @@ function Get-HybridMarkerPhase {
     $key="$InstanceIndex|$($script:CurrentEmulatorInstance.ProcessId)"
     if($script:HybridCapture -and $script:HybridCapture.Key -ceq $key -and ([datetime]::UtcNow-$script:HybridCapture.At).TotalSeconds -lt 1){$capture=$script:HybridCapture.Bytes}
     else{
-        $capture=[LauncherMarkerPixels]::Capture($adb,$InstanceIndex,[math]::Min(8,$Config.CommandTimeout),[string]$Config.StopFilePath)
+        $adbLease=Enter-LauncherAdbInterval @('adb','--index',"$InstanceIndex",'--command','exec-out screencap -p')
+        try{$capture=[LauncherMarkerPixels]::Capture($adb,$InstanceIndex,[math]::Min(8,$Config.CommandTimeout),[string]$Config.StopFilePath)}
+        finally{if($adbLease){$adbLease.Dispose()}}
         $script:HybridCapture=@{Key=$key;At=[datetime]::UtcNow;Bytes=$capture}
     }
     return [LauncherMarkerPixels]::Inspect($capture,$Bounds[0],$Bounds[1],$Bounds[2],$Bounds[3])
@@ -2734,7 +2805,7 @@ function Confirm-NoRootAdb {
             return
         }
         $remaining=$Seconds-$watch.Elapsed.TotalSeconds
-        if($remaining -gt 0){Start-Sleep -Milliseconds ([int][math]::Min(1000,$remaining*1000))}
+        if($remaining -gt 0){Start-Sleep -Milliseconds ([int][math]::Min((Get-UniversalAdbInterval)*1000,$remaining*1000))}
     }
     Request-NoRootReplacement "ADB did not respond within $Seconds seconds after Android loaded." -AdbConnection
 }
@@ -2762,8 +2833,9 @@ function Invoke-NoRootNative {
     $info.FileName=$Config.LdConsolePath
     $info.Arguments=($Arguments|ForEach-Object{ConvertTo-NativeArgument $_}) -join ' '
     $info.UseShellExecute=$false;$info.CreateNoWindow=$true;$info.RedirectStandardOutput=$true;$info.RedirectStandardError=$true
-    $process=New-Object Diagnostics.Process;$process.StartInfo=$info
+    $process=New-Object Diagnostics.Process;$process.StartInfo=$info;$adbLease=$null
     try{
+        $adbLease=Enter-LauncherAdbInterval -Arguments $Arguments -IgnoreStop:$IgnoreStop
         $watch=[Diagnostics.Stopwatch]::StartNew()
         if(-not $process.Start()){return @{Success=$false;Output=''}}
         $stdout=$process.StandardOutput.ReadToEndAsync();$stderr=$process.StandardError.ReadToEndAsync()
@@ -2774,7 +2846,7 @@ function Invoke-NoRootNative {
         $remaining=[int][math]::Max(0,($TimeoutSeconds-$watch.Elapsed.TotalSeconds)*1000)
         if(-not [Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($stdout,$stderr),$remaining)){return @{Success=$false;Output=''}}
         return @{Success=($process.ExitCode -eq 0 -and -not $stderr.Result.Trim());Output=$stdout.Result.Trim()}
-    }finally{try{if(-not $process.HasExited){$process.Kill()}}catch{};$process.Dispose()}
+    }finally{try{try{if(-not $process.HasExited){$process.Kill()}}catch{};$process.Dispose()}finally{if($adbLease){$adbLease.Dispose()}}}
 }
 function Get-NoRootInstance {
     $inventory=Get-BootInventory -Settings $Config
@@ -2838,7 +2910,7 @@ function Read-FlowConfig {
         GamePackages = ''; GamePackage = 'local.deltalite.a'; LauncherPackage = ''; ServerLink = ''; EmulatorsPerServerLink = '5'
         LdPlayerOpenTimeout = '120'; CloudflareOpenTimeout = '60'
         CloudflareConnectTimeout = '20'; LauncherOpenTimeout = '60'; GameJoinTimeout = '120'; GameHomeTimeout = '60'; AppStateRecoveryTimeout = '10'; GameReadyLogMarker = ''
-        CommandTimeout = '30'; PollInterval = '1'; MinCheckDelay = '1'; RetryDelay = '2'
+        UniversalAdbInterval = '2'; CommandTimeout = '30'; PollInterval = '1'; MinCheckDelay = '1'; RetryDelay = '2'
         InstanceLaunchDelay = '5'; InstanceRelaunchDelay = '10'
         MaxLoadingInstances = '5'; InstancesPerRow = '5'; LoadingInstanceThreshold = '10'; MaxLoadingInstancesAboveThreshold = '3'
         MaxLoadingApps = '2'
@@ -2913,6 +2985,8 @@ function Read-FlowConfig {
     }
     $values.LogSnapshotLdPlayerId=$snapshotId
     $values.LogSnapshotDirectory=Join-Path ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($Path))) 'logs'
+    $values.UniversalAdbInterval=Get-UniversalAdbInterval $values
+    $values.PollInterval=$values.UniversalAdbInterval;$values.MinCheckDelay=$values.UniversalAdbInterval
     foreach ($key in @('MaxLoadingInstances', 'EmulatorsPerServerLink', 'LdPlayerOpenTimeout', 'CloudflareOpenTimeout', 'CloudflareConnectTimeout', 'LauncherOpenTimeout', 'GameJoinTimeout', 'GameHomeTimeout', 'AppStateRecoveryTimeout', 'CommandTimeout', 'PollInterval', 'MinCheckDelay', 'RetryDelay', 'InstanceLaunchDelay', 'InstanceRelaunchDelay', 'PostSyncDelay', 'MaxInstanceLaunchAttempts', 'MaxCloudflareAttempts', 'LauncherRelaunchDelay', 'MaxServerLinkAttempts', 'MonitorGame', 'GameCheckInterval', 'CloudflarePollInterval', 'CloudflareRetryDelay','SkipRepairNextStart','PackageCheckRetryDelay')) {
         $number = 0
         $minimum = 1
@@ -3138,7 +3212,7 @@ function Invoke-Ld {
     }
     $timer = [Diagnostics.Stopwatch]::StartNew()
     $isCheck = Test-StatusCheckCommand -Arguments $Arguments
-    if ($isCheck) { Wait-StatusCheckSlot -TimeoutSeconds $TimeoutSeconds }
+    if ($isCheck) { if($Arguments[0] -ne 'adb'){Wait-StatusCheckSlot -TimeoutSeconds $TimeoutSeconds} }
     else { Clear-ProcessCheckCache }
     $info = New-Object Diagnostics.ProcessStartInfo
     $info.FileName = $Config.LdConsolePath
@@ -3149,8 +3223,10 @@ function Invoke-Ld {
     $info.RedirectStandardError = $true
     $process = New-Object Diagnostics.Process
     $process.StartInfo = $info
-    $started = $false
+    $started = $false;$adbLease=$null
     try {
+        $adbLease=Enter-LauncherAdbInterval -Arguments $Arguments
+        if($adbLease){$timer.Restart()}
         $remaining = [int](($TimeoutSeconds * 1000) - $timer.ElapsedMilliseconds)
         if ($remaining -le 0) { throw [TimeoutException]::new('The command deadline expired before execution.') }
         if (-not (Start-LauncherProcess $process 'LDPlayer command')) { throw 'LDPlayer command could not be started.' }
@@ -3168,6 +3244,7 @@ function Invoke-Ld {
             throw (New-LdCommandTimeoutError "Timed out reading LDPlayer command result after $TimeoutSeconds seconds: $($Arguments -join ' ')")
         }
         $output = $stdout.Result + "`n" + $stderr.Result
+        if($adbLease){$adbLease.Dispose();$adbLease=$null}
         if($Arguments[0] -eq 'adb' -and $script:PoolRole -and -not $script:ReplacementFileTransaction){
             $transportFailure=Get-AdbTransportFailure -StandardOutput $stdout.Result -StandardError $stderr.Result
             if($transportFailure){Confirm-AdbTransportFailure $transportFailure}
@@ -3180,7 +3257,7 @@ function Invoke-Ld {
         return $output.Trim()
     }
     finally {
-        $process.Dispose()
+        try{$process.Dispose()}finally{if($adbLease){$adbLease.Dispose()}}
         if ($isCheck -and $started) { $script:LastStatusCheckFinishedTicks = [Diagnostics.Stopwatch]::GetTimestamp() }
     }
 }
@@ -7596,6 +7673,8 @@ function Get-LauncherRuntimeSettings {
     $settings.MinCheckDelay=1
     $delay=0;if([int]::TryParse([string]$values.MinCheckDelay,[ref]$delay) -and $delay -ge 1){$settings.MinCheckDelay=$delay}
     foreach($package in $settings.GamePackages){if($package -notmatch '^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$'){throw 'The configured game package name is invalid.'}}
+    $settings.UniversalAdbInterval=Get-UniversalAdbInterval $values
+    $settings.PollInterval=$settings.UniversalAdbInterval;$settings.MinCheckDelay=$settings.UniversalAdbInterval
     return $settings
 }
 
@@ -7659,7 +7738,7 @@ function Close-AppsBeforeManualShutdown {
 }
 
 function Get-LauncherShutdownWorkerFunctionNames {
-    return @('Invoke-LauncherCloseInstance','Close-AppsBeforeManualShutdown','Test-EmulatorResponsive','Set-EmulatorLiveObservation','Test-FlowStopRequested','Wait-FlowPause','Invoke-Android','Write-FlowStatus','Invoke-Ld','Get-InstanceInfo','ConvertTo-NativeArgument','Test-StatusCheckCommand','Wait-StatusCheckSlot','Clear-ProcessCheckCache','Start-LauncherProcess','New-LdCommandTimeoutError')
+    return @('Initialize-LauncherAdbInterval','Get-UniversalAdbInterval','Enter-LauncherAdbInterval','Invoke-LauncherCloseInstance','Close-AppsBeforeManualShutdown','Test-EmulatorResponsive','Set-EmulatorLiveObservation','Test-FlowStopRequested','Wait-FlowPause','Invoke-Android','Write-FlowStatus','Invoke-Ld','Get-InstanceInfo','ConvertTo-NativeArgument','Test-StatusCheckCommand','Wait-StatusCheckSlot','Clear-ProcessCheckCache','Start-LauncherProcess','New-LdCommandTimeoutError')
 }
 
 function Invoke-LauncherCloseInstance {
@@ -7925,6 +8004,7 @@ function Clear-LauncherRunState {
 
 function Read-LauncherUiSettings {
     $values=Read-LauncherUiConfig $Ui.ConfigPath
+    if(-not $values.Contains('UniversalAdbInterval')){$values['UniversalAdbInterval']='2'}
     if(-not $values.Contains('RobloxEndpointProxy')){$values['RobloxEndpointProxy']=''}
     if(-not $values.Contains('AppAttemptFailureLimit')){$values['AppAttemptFailureLimit']='2'}
     if(-not $values.Contains('AppStateRecoveryTimeout')){$values['AppStateRecoveryTimeout']='10'}
@@ -7938,7 +8018,7 @@ function Read-LauncherUiSettings {
 
     if(-not $values.Contains('RecoveryMode')){$values['RecoveryMode']='Backup'}
     if(-not $values.Contains('RecoveryTemplateId')){$values['RecoveryTemplateId']='0'}
-    $labels=@{RobloxEndpointProxy='Roblox endpoint proxy (login:password@host:port)';AppStateRecoveryTimeout='Unknown/hidden/closed app timeout (seconds)';AppAttemptFailureLimit='Failed app/game attempts before data replacement';GamePackages='Game app packages';MaxLoadingInstances='Emulators loading at once';MaxReplacingInstances='Concurrent recoveries (data/instance)';CloudflareTimeoutLimit='VPN timeouts before data replacement';InstanceOpenTimeoutLimit='Startup timeouts before data replacement';GameOpenTimeoutLimit='Game timeouts before data replacement';RestoreBackupFile='Restore backup (.ldbk)';AutoRestartHours='Restart after (hours)';PostSyncDelay='Pause after disk sync (seconds)';ExcludedLdPlayerIds='Excluded emulator IDs';LdPlayerInstallPath='LDPlayer installation folder';GameCheckInterval='Game check interval (seconds)';GameHomeTimeout='Home timeout after link (seconds)';GameJoinTimeout='Join timeout (seconds)';LauncherOpenTimeout='Game app opening timeout (seconds)'}
+    $labels=@{UniversalAdbInterval='Universal ADB interval (seconds)';RobloxEndpointProxy='Roblox endpoint proxy (login:password@host:port)';AppStateRecoveryTimeout='Unknown/hidden/closed app timeout (seconds)';AppAttemptFailureLimit='Failed app/game attempts before data replacement';GamePackages='Game app packages';MaxLoadingInstances='Emulators loading at once';MaxReplacingInstances='Concurrent recoveries (data/instance)';CloudflareTimeoutLimit='VPN timeouts before data replacement';InstanceOpenTimeoutLimit='Startup timeouts before data replacement';GameOpenTimeoutLimit='Game timeouts before data replacement';RestoreBackupFile='Restore backup (.ldbk)';AutoRestartHours='Restart after (hours)';PostSyncDelay='Pause after disk sync (seconds)';ExcludedLdPlayerIds='Excluded emulator IDs';LdPlayerInstallPath='LDPlayer installation folder';GameCheckInterval='Game check interval (seconds)';GameHomeTimeout='Home timeout after link (seconds)';GameJoinTimeout='Join timeout (seconds)';LauncherOpenTimeout='Game app opening timeout (seconds)'}
     $Ui.Settings.Rows.Clear()
     $labels['InstancesPerRow']='Instances per row'
     $labels['ResetInstanceCount']='Game emulators after reset (plus template 0)'
@@ -7956,11 +8036,11 @@ function Read-LauncherUiSettings {
         'Instances and workload'=@('LdPlayerInstallPath','LdConsolePath','GamePackages','MaxLoadingInstances','LoadingInstanceThreshold','MaxLoadingInstancesAboveThreshold','MaxReplacingInstances','EmulatorsPerServerLink','InstancesPerRow')
         'Timeout and failure counts'=@('InstanceOpenTimeoutLimit','CloudflareTimeoutLimit','PackageCheckFailuresBeforeRestart','AppCrashLimit','AppAttemptFailureLimit','MaxCloudflareAttempts','MaxServerLinkAttempts')
         'Timeouts (seconds)'=@('LdPlayerOpenTimeout','CloudflareOpenTimeout','CloudflareConnectTimeout','LauncherOpenTimeout','GameJoinTimeout','GameHomeTimeout','AppStateRecoveryTimeout','CommandTimeout')
-        'Check intervals and retry delays (seconds)'=@('GameCheckInterval','PollInterval','MinCheckDelay','RetryDelay','PackageCheckRetryDelay','CloudflarePollInterval','CloudflareRetryDelay','InstanceLaunchDelay','InstanceRelaunchDelay','LauncherRelaunchDelay')
+        'Check intervals and retry delays (seconds)'=@('UniversalAdbInterval','GameCheckInterval','PollInterval','MinCheckDelay','RetryDelay','PackageCheckRetryDelay','CloudflarePollInterval','CloudflareRetryDelay','InstanceLaunchDelay','InstanceRelaunchDelay','LauncherRelaunchDelay')
         'Scheduled restart and shutdown'=@('AutoRestartHours','PostSyncDelay')
         'Game monitoring'=@('RobloxEndpointProxy','MonitorGame','GameReadyLogMarker','LogSnapshotLdPlayerId')
     }
-    $hidden=@('RobloxEndpointProxy','LogSnapshotLdPlayerId','GameReadyLogMarker','PackageCheckFailuresBeforeRestart','PackageCheckRetryDelay','ResetInstanceCount','RestoreBackupFile','RecoveryMode','RecoveryTemplateId','SkipRepairNextStart','ServerLink','GameOpenTimeoutLimit','PackageCheckRecoveryCyclesBeforeRestore','MaxInstanceLaunchAttempts')
+    $hidden=@('PollInterval','MinCheckDelay','RobloxEndpointProxy','LogSnapshotLdPlayerId','GameReadyLogMarker','PackageCheckFailuresBeforeRestart','PackageCheckRetryDelay','ResetInstanceCount','RestoreBackupFile','RecoveryMode','RecoveryTemplateId','SkipRepairNextStart','ServerLink','GameOpenTimeoutLimit','PackageCheckRecoveryCyclesBeforeRestore','MaxInstanceLaunchAttempts')
     $visible=@($values.Keys|Where-Object{$_ -notin $hidden -and $_ -notmatch '^ServerLink\.[1-9][0-9]*$'})
     $settingNames=New-Object 'System.Collections.Generic.List[string]';$assigned=@{}
     if($visible -contains 'ExcludedLdPlayerIds'){$settingNames.Add('ExcludedLdPlayerIds');$assigned['ExcludedLdPlayerIds']=$true}
@@ -8052,6 +8132,8 @@ function Save-LauncherUiSettings {
     $links=@(Get-LauncherUiServerLinks)
     
     for($i=0;$i -lt $links.Count;$i++){$values['ServerLink.'+($i+1)]=$links[$i]}
+    $values.UniversalAdbInterval=Get-UniversalAdbInterval $values
+    $values.PollInterval=$values.UniversalAdbInterval;$values.MinCheckDelay=$values.UniversalAdbInterval
     Set-LauncherConfigValues -Path $Ui.ConfigPath -Values $values -ReplaceServerLinks
 }
 
