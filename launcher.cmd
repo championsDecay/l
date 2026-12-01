@@ -21,7 +21,59 @@ powershell.exe -NoProfile -STA -NonInteractive %flowWindow% -Command "$content =
 set "flowExit=%ERRORLEVEL%"
 if not "%flowExit%"=="0" pause
 exit /b %flowExit%
-:LAUNCHER_POWERSHELLfunction Enter-LauncherAdbInterval {
+:LAUNCHER_POWERSHELLfunction Get-LauncherDefaultConfigValues {
+    return @{
+        'RestoreBackupFile'=''
+        'GamePackages'='local.deltalite.a,local.deltalite.b'
+        'EmulatorsPerServerLink'='5'
+        'MaxLoadingInstances'='10'
+        'LoadingInstanceThreshold'='10'
+        'MaxLoadingInstancesAboveThreshold'='4'
+        'AutoRestartHours'='3'
+        'PostSyncDelay'='20'
+        'InstanceLaunchDelay'='5'
+        'InstanceRelaunchDelay'='5'
+        'ExcludedLdPlayerIds'='0'
+        'LogSnapshotLdPlayerId'=''
+        'LdPlayerInstallPath'='C:\LDPlayer\LDPlayer9'
+        'LdPlayerOpenTimeout'='60'
+        'CloudflareOpenTimeout'='60'
+        'CloudflareConnectTimeout'='20'
+        'LauncherOpenTimeout'='60'
+        'GameJoinTimeout'='240'
+        'GameHomeTimeout'='60'
+        'GameReadyLogMarker'='HandoffComplete'
+        'CommandTimeout'='30'
+        'UniversalAdbInterval'='2'
+        'PollInterval'='2'
+        'RetryDelay'='3'
+        'MaxCloudflareAttempts'='0'
+        'LauncherRelaunchDelay'='3'
+        'MaxServerLinkAttempts'='0'
+        'MinCheckDelay'='2'
+        'MonitorGame'='1'
+        'GameCheckInterval'='20'
+        'RobloxEndpointProxy'=''
+        'CloudflarePollInterval'='2'
+        'CloudflareRetryDelay'='2'
+        'CloudflareTimeoutLimit'='2'
+        'InstanceOpenTimeoutLimit'='2'
+        'AppCrashLimit'='2'
+        'PackageCheckFailuresBeforeRestart'='1'
+        'PackageCheckRecoveryCyclesBeforeRestore'='2'
+        'RecoveryMode'='Template'
+        'RecoveryTemplateId'='0'
+        'PackageCheckRetryDelay'='10'
+        'MaxReplacingInstances'='1'
+        'AppStateRecoveryTimeout'='10'
+        'AppAttemptFailureLimit'='2'
+        'InstancesPerRow'='10'
+        'ResetInstanceCount'='20'
+        'SkipRepairNextStart'='0'
+    }
+}
+
+function Enter-LauncherAdbInterval {
     param([string[]]$Arguments,[switch]$IgnoreStop)
     if(-not $Arguments.Count -or $Arguments[0] -notin @('adb','runapp','killapp','installapp','uninstallapp','push','pull','action','scan','backupapp','restoreapp')){return $null}
     $id=[int]$InstanceIndex;$position=[array]::IndexOf($Arguments,'--index')
@@ -1373,6 +1425,7 @@ function Reset-DataReplacementRuntime {
     $script:AppWindowSnapshotTicks=0;$script:NoRootCrashCheckTicks=0;$script:PoolPendingRecovery=$null
     $script:PoolAppState=$null;$script:GameLinkSentAt=@{}
     Reset-AppCrashTracking;Reset-PackageCheckRecovery;Clear-ProcessCheckCache
+    $script:HybridForceJoinAfterRecovery=$true
 }
 function Write-ReplacementCleanupMetadata {
     param([string]$Path,[string]$Text,[string]$Parent,[string]$Token)
@@ -1565,9 +1618,10 @@ function Get-HybridSavedAccounts {
 }
 function Get-HybridAppState {
     param($Instance)
-    if($script:HybridBoot -ne $Instance.ProcessId -or -not $script:HybridApps){
+    if($script:HybridBoot -ne $Instance.ProcessId -or -not $script:HybridApps -or $script:HybridForceJoinAfterRecovery){
         $script:HybridBoot=$Instance.ProcessId;$script:HybridApps=@{};$script:HybridPresenceSamples=@{}
-        foreach($package in $Config.GamePackages){$script:HybridApps[$package]=@{Ready=$false;AttemptId=$null;LinkSentUtc=$null;JoiningUtc=$null;LastState='';LastNegativeTicks=0L;NegativeCount=0;Opened=$false;OpenedUtc=$null;OpenRequestUtc=$null;RecoveryCheckUtc=$null}}
+        foreach($package in $Config.GamePackages){$script:HybridApps[$package]=@{Ready=$false;AttemptId=$null;LinkSentUtc=$null;JoiningUtc=$null;LastState='';LastNegativeTicks=0L;NegativeCount=0;Opened=$false;OpenedUtc=$null;OpenRequestUtc=$null;RecoveryCheckUtc=$null;RecoveryPending=$false;RecoveryCloseCompleted=$false;RecoveryReason='';NeedsFreshJoin=[bool]$script:HybridForceJoinAfterRecovery}}
+        $script:HybridForceJoinAfterRecovery=$false
     }
     return $script:HybridApps
 }
@@ -1792,6 +1846,21 @@ public static class LauncherMarkerPixels {
 '@}}
     finally{[Threading.Monitor]::Exit($gate)}
 }
+function Assert-HybridRecoveryPrecedence {
+    if($script:PendingInstanceReplacement -or $script:PendingEmulatorRestore){
+        $failure=[OperationCanceledException]::new('Pending recovery must finish before checking Roblox endpoint status.')
+        $failure.Data['PoolNeedsSetup']=$true;throw $failure
+    }
+    if($script:CurrentEmulatorInstance){Sync-AppCrashBoot -BootIdentity ([long]$script:CurrentEmulatorInstance.ProcessId)}
+    if($script:AppAttemptReplacementPending){
+        $Config=$Config.Clone();$Config.GamePackage=[string]$script:AppAttemptReplacementPending
+        Request-NoRootReplacement 'The app/game attempt limit was already reached. Completing data replacement before checking Roblox endpoint status.'
+    }
+    if($script:AppCrashRestartPending){
+        $Config=$Config.Clone();$Config.GamePackage=[string]$script:AppCrashRestartPending
+        Request-NoRootReplacement 'The Android crash limit was already reached. Completing recovery before checking Roblox endpoint status.'
+    }
+}
 function Confirm-HybridUnavailableAppState {
     param([string]$State,[string]$Package,$App,[string]$Detail='')
     $App.Ready=$false
@@ -1857,6 +1926,7 @@ function Open-HybridAppForSetup {
     $App.AttemptId=[guid]::NewGuid().ToString('N')
     Invoke-Ld -Arguments @('runapp','--index',"$InstanceIndex",'--packagename',$Package)|Out-Null
     $App.Opened=$true
+    $App.RecoveryPending=$false;$App.RecoveryCloseCompleted=$false;$App.RecoveryReason=''
 }
 function Register-AppAttemptFailure {
     param([string]$Package=$Config.GamePackage,[string]$Reason,[string]$AttemptKey='')
@@ -1907,6 +1977,7 @@ function Get-LauncherEndpointUiModel {
 }
 function Reset-HybridAppForRecovery {
     param([string]$Package,$App,[string]$Reason)
+    $App.RecoveryPending=$true;$App.RecoveryReason=$Reason;$App.NeedsFreshJoin=$true
     if($script:PoolRole -eq 'Setup'){Register-GameAttemptFailure -Reason $Reason}
     $App.Ready=$false;$App.AttemptId=$null;$App.LinkSentUtc=$null;$App.JoiningUtc=$null;$App.Opened=$false;$App.OpenedUtc=$null;$App.OpenRequestUtc=$null;$App.NegativeCount=0;$App.LastNegativeTicks=0L;$App.RecoveryCheckUtc=$null
     $script:AppWindowSnapshotTicks=0;$script:HybridCapture=$null
@@ -1921,6 +1992,7 @@ function Reset-HybridAppForRecovery {
         $failure.Data['PoolNeedsSetup']=$true;throw $failure
     }
     Invoke-Ld -Arguments @('killapp','--index',"$InstanceIndex",'--packagename',$Package)|Out-Null
+    $App.RecoveryCloseCompleted=$true
     Write-FlowStatus ($Reason+' App closed; reopening through setup.') -Key Recovery
 }
 function Get-AppAttemptFailureKey {
@@ -2829,6 +2901,7 @@ function Close-NoRootManagedInstance {
         if($instance -and $instance.ProcessId -le 0 -and -not $instance.AndroidStarted -and -not $alive.Count){
             $script:NoRootAdbCheckedBoot=0;$script:NoRootReadyBoot=0
             $script:RequiredAppsCheckedKey=$null;$script:CurrentEmulatorInstance=$null;$script:AppDataAdbSerial=$null
+            $script:HybridForceJoinAfterRecovery=$true
             return
         }
         Start-Sleep -Milliseconds 250
@@ -2987,6 +3060,8 @@ function Read-FlowConfig {
         MonitorGame = '1'; GameCheckInterval = '5'; RobloxEndpointProxy = ''
         CloudflarePollInterval = '1'; CloudflareRetryDelay = '1'
     }
+    $capturedDefaults=Get-LauncherDefaultConfigValues
+    foreach($key in $capturedDefaults.Keys){$values[$key]=$capturedDefaults[$key]}
     $seen = @{}
     $numberedLinks = @{}
     foreach ($line in [IO.File]::ReadAllLines($Path)) {
@@ -4415,6 +4490,8 @@ function Sync-AppCrashBoot {
 
 function Reset-JoinedAppCrashCount {
     param([string]$Package=$Config.GamePackage)
+    if($script:PendingInstanceReplacement -or $script:PendingEmulatorRestore -or $script:AppAttemptReplacementPending -ceq $Package -or $script:AppCrashRestartPending -ceq $Package){return}
+    if($script:HybridApps -and $script:HybridApps.ContainsKey($Package) -and ($script:HybridApps[$Package].RecoveryPending -or $script:HybridApps[$Package].NeedsFreshJoin)){return}
     $previous=if($script:AppCrashCounts){[int]$script:AppCrashCounts[$Package]}else{0}
     $attempts=if($script:AppAttemptFailureCounts){[int]$script:AppAttemptFailureCounts[$Package]}else{0}
     if($script:AppCrashCounts){$script:AppCrashCounts.Remove($Package)}
@@ -4503,6 +4580,7 @@ function Get-VisibleAppCrashPackages {
 
 function Get-LauncherSessionState {
     param([datetime]$Deadline=[datetime]::UtcNow.AddSeconds($Config.CommandTimeout),[switch]$RequireReady,[switch]$CheckStartupConnection)
+    Assert-HybridRecoveryPrecedence
     try{$windows=Get-HybridWindowSnapshot -Deadline $Deadline}
     catch [InvalidOperationException]{
         if(-not $_.Exception.Data['GameStatusReadFailed']){throw}
@@ -5863,6 +5941,7 @@ function Invoke-WorkerWithInstanceReplacement {
             $Config.LdPlayerIds=@($Config.LdPlayerIds|ForEach-Object{if($_ -eq $oldId){$InstanceIndex}else{$_}}|Sort-Object -Unique)
             $script:PendingInstanceReplacement=$false;$script:ActiveInstanceReplacementToken=$null;$script:PendingEmulatorRestore=$null;$script:PendingRecoveryKind=$null;$script:PendingRecoveryReason=$null
             Reset-AppCrashTracking
+            $script:HybridForceJoinAfterRecovery=$true
             $script:PackageCheckRestartPending=$false;Reset-PackageCheckRecovery
             $script:CurrentEmulatorInstance=$null;$script:RequiredAppsCheckedKey=$null;;$script:AppDataBootIdentity=0;$script:AppDataAdbSerial=$null
             ;;$script:LoadedAppDataCaptures=@{};;;;
@@ -6744,6 +6823,7 @@ function Invoke-ResilientEmulatorFlow {
     $script:CurrentEmulatorInstance=$instance
     $apps=Get-HybridAppState $instance
     Test-NoRootAppCrashLimit -Instance $instance
+    Assert-HybridRecoveryPrecedence
     if($script:PoolRole -ne 'Monitor'){
         $script:RecoveryScope='VPN';Ensure-SessionVpn;$script:RecoveryScope='Game'
         if($script:PoolPendingRecovery){$pending=$script:PoolPendingRecovery;if($apps.ContainsKey([string]$pending.Package)){$apps[[string]$pending.Package].Ready=$false};$script:PoolPendingRecovery=$null}
@@ -6755,8 +6835,24 @@ function Invoke-ResilientEmulatorFlow {
             while($true){
                 if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped during game checks.')}
                 Test-NoRootAppCrashLimit -Instance $instance
+                Assert-HybridRecoveryPrecedence
+                if($app.RecoveryPending){
+                    if($script:PoolRole -eq 'Monitor'){Assert-PoolSetupTurn}
+                    if(-not $app.RecoveryCloseCompleted){Reset-HybridAppForRecovery $package $app ([string]$app.RecoveryReason)}
+                    Open-HybridAppForSetup $package $app
+                }
                 $waitingForJoin=$script:PoolRole -eq 'Setup' -and $null -ne $app.LinkSentUtc
                 $state=Get-LauncherSessionState -RequireReady:$waitingForJoin
+                if($state -eq 'InGame' -and $app.NeedsFreshJoin -and -not $app.LinkSentUtc){
+                    if($script:PoolRole -eq 'Monitor'){Assert-PoolSetupTurn}
+                    if(-not $Config.ServerLink){throw 'No server link is assigned to this emulator.'}
+                    Enter-EmulatorLoadingSlot
+                    if(-not $app.AttemptId){$app.AttemptId=[guid]::NewGuid().ToString('N')}
+                    $app.LinkSentUtc=[datetime]::UtcNow;$app.JoiningUtc=$null
+                    Write-FlowStatus 'Recovery completed. Sending the server link for a fresh local join confirmation.' -Key RecoveryJoin
+                    $null=Open-ServerLinkWithRetry
+                    $state='Joining'
+                }
                 if($state -cne $app.LastState){
                     $label=switch($state){'InGame'{'In game'};'Minimized'{'Hidden'};'NotResponding'{'Not responding'};default{$state}}
                     if($state -notin @('Unknown','Minimized','Closed')){Write-FlowStatus "Status: $label." -Key Status}
@@ -6769,7 +6865,7 @@ function Invoke-ResilientEmulatorFlow {
                 }else{
                     $app.RecoveryCheckUtc=$null
                 }
-                if($state -eq 'InGame'){Reset-JoinedAppCrashCount -Package $package;$app.Ready=$true;$app.LinkSentUtc=$null;$app.JoiningUtc=$null;$app.OpenRequestUtc=$null;$app.NegativeCount=0;Reset-FlowStageTimeout -Stage Game;break}
+                if($state -eq 'InGame'){$app.NeedsFreshJoin=$false;Reset-JoinedAppCrashCount -Package $package;$app.Ready=$true;$app.LinkSentUtc=$null;$app.JoiningUtc=$null;$app.OpenRequestUtc=$null;$app.NegativeCount=0;Reset-FlowStageTimeout -Stage Game;break}
                     if($state -in @('Closed','Minimized','Crashed','NotResponding')){
                         if($script:PoolRole -eq 'Monitor'){Reset-HybridAppForRecovery $package $app "App is $state."}
                         if($state -eq 'Crashed'){Dismiss-AndroidAppCrashDialog -Package $package;$script:AppWindowSnapshotTicks=0;$script:NoRootCrashCheckTicks=0}
@@ -7615,6 +7711,8 @@ function Invoke-SelectedEmulators {
 function Read-LauncherUiConfig {
     param([string]$Path)
     $values=[ordered]@{}
+    $capturedDefaults=Get-LauncherDefaultConfigValues
+    foreach($key in $capturedDefaults.Keys){$values[$key]=$capturedDefaults[$key]}
     foreach($line in [IO.File]::ReadAllLines($Path)) {
         if($line -match '^\s*([^#;=]+)=(.*)$') {$values[(ConvertTo-LauncherConfigKey $Matches[1].Trim())]=$Matches[2].Trim()}
     }
