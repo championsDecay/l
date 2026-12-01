@@ -885,15 +885,12 @@ function Assert-ReplacementCleanupTarget {
     }
     Assert-InstalledInstanceReplacement $Settings $current -AllowRunning
 }
-function Get-EmulatorPoolSetupCandidates {
-    param($Records,$Scheduler,$LaunchGate,[datetime]$Now=[datetime]::UtcNow)
-    $eligible=@($Records|Where-Object{-not $_.BusyRole -and $_.Status -eq 'NeedsSetup' -and $_.NextCheckAt -le $Now})
-    foreach($record in @($eligible|Sort-Object @{Expression={if(Test-EmulatorPoolReplacementQueued $_){0}elseif($Scheduler.Active.ContainsKey([int]$_.Id)){1}else{2}}},@{Expression={[int]$_.Id}})){
-        $reserved=$Scheduler.Active.ContainsKey([int]$record.Id)
-        $row=if($Scheduler.Inventory){$Scheduler.Inventory[[int]$record.Id]}else{$null}
-        $running=$row -and ($row.ProcessId -gt 0 -or $row.AndroidStarted)
-        if((Test-EmulatorPoolReplacementQueued $record) -or $reserved -or $running -or (-not $LaunchGate.Busy -and (-not $LaunchGate.Owner -or $record.LaunchOwner -ceq $LaunchGate.Owner))){$record}
-    }
+function Get-EmulatorPoolMonitorCandidates {
+    param($Records,[datetime]$Now=[datetime]::UtcNow)
+    $eligible=@($Records|Where-Object{-not $_.BusyRole -and $_.Status -ne 'NeedsSetup' -and $_.NextCheckAt -le $Now}|Sort-Object {[int]$_.Id})
+    $replacements=@($eligible|Where-Object{Test-EmulatorPoolReplacementQueued $_})
+    if($replacements.Count){return $replacements}
+    return $eligible
 }
 function Get-AdbTransportFailure {
     param([string]$StandardOutput,[string]$StandardError)
@@ -1238,9 +1235,20 @@ function Clear-LauncherRecoveryQueues {
     }
     Write-Host 'All loading, recovery, replacement and pending-update queues were cleared.'
 }
+function Get-EmulatorPoolSetupCandidates {
+    param($Records,$Scheduler,$LaunchGate,[datetime]$Now=[datetime]::UtcNow)
+    $eligible=@($Records|Where-Object{-not $_.BusyRole -and $_.Status -eq 'NeedsSetup' -and $_.NextCheckAt -le $Now})
+    foreach($record in @($eligible|Sort-Object @{Expression={if(Test-EmulatorPoolReplacementQueued $_){0}elseif($Scheduler.Active.ContainsKey([int]$_.Id)){1}else{2}}},@{Expression={[int]$_.Id}})){
+        $reserved=$Scheduler.Active.ContainsKey([int]$record.Id)
+        $row=if($Scheduler.Inventory){$Scheduler.Inventory[[int]$record.Id]}else{$null}
+        $running=$row -and ($row.ProcessId -gt 0 -or $row.AndroidStarted)
+        if((Test-EmulatorPoolReplacementQueued $record) -or $reserved -or $running -or (-not $LaunchGate.Busy -and (-not $LaunchGate.Owner -or $record.LaunchOwner -ceq $LaunchGate.Owner))){$record}
+    }
+}
 function Sync-EmulatorPoolReplacementPriority {
     param($Records,$Scheduler)
     $Scheduler.ReplacementPriorityIds=@($Records|Where-Object{Test-EmulatorPoolReplacementQueued $_}|ForEach-Object{[int]$_.Id}|Sort-Object -Unique)
+    $Scheduler.DispatchedSetupIds=@($Records|Where-Object{$_.BusyRole -eq 'Setup'}|ForEach-Object{[int]$_.Id}|Sort-Object -Unique)
 }
 function Initialize-EmulatorPoolReplacementPriority {
     param($Records,$Settings)
@@ -1249,7 +1257,7 @@ function Initialize-EmulatorPoolReplacementPriority {
     foreach($record in $Records){
         $id=[int]$record.Id
         if($pending.ContainsKey($id) -or (Read-PendingDataReplacement $Settings $id)){
-            $record.StartupReplacementPriority=$true;$record.Status='NeedsSetup'
+            $record.StartupReplacementPriority=$true
         }
     }
     $ids=@($Records|Where-Object{$_.StartupReplacementPriority}|ForEach-Object{[int]$_.Id}|Sort-Object)
@@ -1276,6 +1284,14 @@ function Confirm-AdbTransportFailure {
         if($attempt -lt 3){Wait-FlowPause 1}
     }
     Request-NoRootReplacement ("ADB connection failure confirmed by 3 fresh probes ($($FailureKind.ToLowerInvariant())).") -AdbConnection
+}
+function Select-EmulatorPoolMonitorCandidate {
+    param($Candidates,[int]$LastId)
+    if(-not $Candidates.Count){return $null}
+    if(Test-EmulatorPoolReplacementQueued $Candidates[0]){return $Candidates[0]}
+    $next=@($Candidates|Where-Object{$_.Id -gt $LastId})|Select-Object -First 1
+    if($next){return $next}
+    return $Candidates[0]
 }
 function Reset-DataReplacementRuntime {
     $script:PendingInstanceReplacement=$false;$script:PendingEmulatorRestore=$null
@@ -3422,6 +3438,7 @@ function Update-BootScheduler {
     }
     $Scheduler.InitialPending=@($Scheduler.InitialPending|Where-Object{$AliveIds -contains $_ -and -not $requests.ContainsKey($_)})
     $waiting=@($requests.Keys|Where-Object{$AliveIds -contains $_ -and $requests[$_].Phase -eq 'Waiting' -and -not $Scheduler.Active.ContainsKey($_)})
+    if($Scheduler.ContainsKey('DispatchedSetupIds')){$waiting=@($waiting|Where-Object{$Scheduler.DispatchedSetupIds -contains [int]$_})}
     $policy=Get-LoadingLimitPolicy $settings
     if(-not $policy.Dynamic){
         $Scheduler.CurrentLimit=$policy.LowLimit
@@ -3473,6 +3490,7 @@ function Update-BootScheduler {
     
     $candidates=@($waiting|Where-Object{$inventory.ContainsKey($_) -and ($loading.Count -lt $policy.Limit -or $loading.Contains([int]$_))})
     $pendingEligible=@($Scheduler.InitialPending|Where-Object{$loading.Count -lt $policy.Limit -or $loading.Contains([int]$_)})
+    if($Scheduler.ContainsKey('DispatchedSetupIds')){$pendingEligible=@($pendingEligible|Where-Object{$Scheduler.DispatchedSetupIds -contains [int]$_})}
     $priority=@(@($candidates)+@($pendingEligible)|ForEach-Object{[int]$_}|Sort-Object -Unique)
     $priority=@($priority|Sort-Object @{Expression={if($Scheduler.ReplacementPriorityIds -contains [int]$_){0}else{1}}},@{Expression={[int]$_}})
     
@@ -7049,6 +7067,7 @@ function Invoke-PoolInstanceTurn {
         if($Role -eq 'Setup'){
             Enter-EmulatorLoadingSlot
         }
+        if($Role -eq 'Monitor' -and (Test-EmulatorPoolReplacementQueued $Record)){Assert-PoolSetupTurn}
         $status=Invoke-WorkerWithInstanceReplacement
         if($status -in @('WaitingForData','Monitoring','Retired')){return [string]$status}
         return 'Monitoring'
@@ -7436,8 +7455,8 @@ function Invoke-FixedEmulatorWorkerPool {
             }
             $monitor=$workers[0]
             if(-not $monitor.Task -and (Test-EmulatorPoolWorkDue $monitor)){
-                $eligible=@($records|Where-Object{-not $_.BusyRole -and $_.Status -ne 'NeedsSetup' -and $_.NextCheckAt -le [datetime]::UtcNow}|Sort-Object {[int]$_.Id})
-                $candidate=@($eligible|Where-Object{$_.Id -gt $lastMonitorId})|Select-Object -First 1
+                $eligible=@(Get-EmulatorPoolMonitorCandidates $records)
+                $candidate=Select-EmulatorPoolMonitorCandidate $eligible $lastMonitorId
                 if(-not $candidate){$candidate=$eligible|Select-Object -First 1}
                 if($candidate){$lastMonitorId=[int]$candidate.Id;Start-EmulatorPoolTurn $monitor $candidate $Settings}
             }
