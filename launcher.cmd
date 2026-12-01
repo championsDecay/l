@@ -888,11 +888,11 @@ function Assert-ReplacementCleanupTarget {
 function Get-EmulatorPoolSetupCandidates {
     param($Records,$Scheduler,$LaunchGate,[datetime]$Now=[datetime]::UtcNow)
     $eligible=@($Records|Where-Object{-not $_.BusyRole -and $_.Status -eq 'NeedsSetup' -and $_.NextCheckAt -le $Now})
-    foreach($record in @($eligible|Sort-Object @{Expression={if($Scheduler.Active.ContainsKey([int]$_.Id)){0}else{1}}},@{Expression={[int]$_.Id}})){
+    foreach($record in @($eligible|Sort-Object @{Expression={if(Test-EmulatorPoolReplacementQueued $_){0}elseif($Scheduler.Active.ContainsKey([int]$_.Id)){1}else{2}}},@{Expression={[int]$_.Id}})){
         $reserved=$Scheduler.Active.ContainsKey([int]$record.Id)
         $row=if($Scheduler.Inventory){$Scheduler.Inventory[[int]$record.Id]}else{$null}
         $running=$row -and ($row.ProcessId -gt 0 -or $row.AndroidStarted)
-        if($reserved -or $running -or (-not $LaunchGate.Busy -and (-not $LaunchGate.Owner -or $record.LaunchOwner -ceq $LaunchGate.Owner))){$record}
+        if((Test-EmulatorPoolReplacementQueued $record) -or $reserved -or $running -or (-not $LaunchGate.Busy -and (-not $LaunchGate.Owner -or $record.LaunchOwner -ceq $LaunchGate.Owner))){$record}
     }
 }
 function Get-AdbTransportFailure {
@@ -1129,6 +1129,10 @@ function Assert-DataReplacementClosed {
     if($row.ProcessId -gt 0 -or $row.AndroidStarted -or $row.UiProcessId -gt 0 -or $row.VmProcessId -gt 0){throw 'The affected emulator is still running. Its data disk was kept.'}
     if(@(Get-ReplacementSourceHostProcesses $Settings $Id @($Journal.SourceHostProcesses) $inventory).Count){throw 'The affected emulator still has background processes. Data replacement will retry after they exit.'}
 }
+function Test-EmulatorPoolReplacementQueued {
+    param($Record)
+    return ($Record.StartupReplacementPriority -or ($Record.State -and ($Record.State.PendingInstanceReplacement -or $Record.State.PendingEmulatorRestore)))
+}
 function Restore-ReplacementCleanupRegistration {
     param($Settings,$Journal,[string]$JournalPath)
     $id=[int]$Journal.OldId;$vms=Join-Path $Settings.LdPlayerInstallPath 'vms'
@@ -1234,6 +1238,23 @@ function Clear-LauncherRecoveryQueues {
     }
     Write-Host 'All loading, recovery, replacement and pending-update queues were cleared.'
 }
+function Sync-EmulatorPoolReplacementPriority {
+    param($Records,$Scheduler)
+    $Scheduler.ReplacementPriorityIds=@($Records|Where-Object{Test-EmulatorPoolReplacementQueued $_}|ForEach-Object{[int]$_.Id}|Sort-Object -Unique)
+}
+function Initialize-EmulatorPoolReplacementPriority {
+    param($Records,$Settings)
+    $pending=@{}
+    foreach($entry in @(Get-PendingInstanceReplacements $Settings)){$pending[[int]$entry.OldId]=$true}
+    foreach($record in $Records){
+        $id=[int]$record.Id
+        if($pending.ContainsKey($id) -or (Read-PendingDataReplacement $Settings $id)){
+            $record.StartupReplacementPriority=$true;$record.Status='NeedsSetup'
+        }
+    }
+    $ids=@($Records|Where-Object{$_.StartupReplacementPriority}|ForEach-Object{[int]$_.Id}|Sort-Object)
+    if($ids.Count){Write-Host ('Queued replacements run first: '+($ids -join ', ')+'. Remaining emulators follow in ascending ID order.')}
+}
 function Confirm-AdbTransportFailure {
     param([string]$FailureKind)
     Write-FlowStatus "ADB reported $($FailureKind.ToLowerInvariant()). Confirming with fresh connection probes..." -Key AdbConnection -Emulator
@@ -1281,6 +1302,7 @@ function Write-ReplacementCleanupMetadata {
 }
 function Test-EmulatorPoolNeedsLaunchReservation {
     param($Record,$Scheduler)
+    if(Test-EmulatorPoolReplacementQueued $Record){return $false}
     if($Scheduler.Active.ContainsKey([int]$Record.Id)){return $false}
     $row=if($Scheduler.Inventory){$Scheduler.Inventory[[int]$Record.Id]}else{$null}
     return (-not $row -or ($row.ProcessId -le 0 -and -not $row.AndroidStarted))
@@ -3452,6 +3474,7 @@ function Update-BootScheduler {
     $candidates=@($waiting|Where-Object{$inventory.ContainsKey($_) -and ($loading.Count -lt $policy.Limit -or $loading.Contains([int]$_))})
     $pendingEligible=@($Scheduler.InitialPending|Where-Object{$loading.Count -lt $policy.Limit -or $loading.Contains([int]$_)})
     $priority=@(@($candidates)+@($pendingEligible)|ForEach-Object{[int]$_}|Sort-Object -Unique)
+    $priority=@($priority|Sort-Object @{Expression={if($Scheduler.ReplacementPriorityIds -contains [int]$_){0}else{1}}},@{Expression={[int]$_}})
     
     
     if($null -ne $Scheduler.LaunchOwnerId -and $candidates -contains [int]$Scheduler.LaunchOwnerId){$priority=@([int]$Scheduler.LaunchOwnerId)}
@@ -4323,7 +4346,13 @@ function Get-VisibleAppCrashPackages {
 
 function Get-LauncherSessionState {
     param([datetime]$Deadline=[datetime]::UtcNow.AddSeconds($Config.CommandTimeout),[switch]$RequireReady,[switch]$CheckStartupConnection)
-    $windows=Get-HybridWindowSnapshot -Deadline $Deadline
+    try{$windows=Get-HybridWindowSnapshot -Deadline $Deadline}
+    catch [InvalidOperationException]{
+        if(-not $_.Exception.Data['GameStatusReadFailed']){throw}
+        $script:AppWindowSnapshotTicks=0
+        if($script:HybridPresenceSamples){$script:HybridPresenceSamples.Remove($Config.GamePackage)}
+        return (Publish-GameAppObservation 'Unknown')
+    }
     $package=$Config.GamePackage
     $crashes=@(Get-AppCrashPackagesFromWindows $windows $Config.GamePackages)
     Sync-AppCrashBoot -BootIdentity ([long]$script:CurrentEmulatorInstance.ProcessId)
@@ -7124,6 +7153,7 @@ function Complete-EmulatorPoolTurn {
         if(-not $Worker.StopReason -and -not (Test-FlowStopRequested)){Write-Host ("[LDPlayer $($record.Id)] Worker turn will retry: "+$_.Exception.Message)}
     }finally{
         $record.Status=$status;$record.BusyRole=''
+        if($status -in @('Monitoring','Retired')){$record.StartupReplacementPriority=$false}
         $delay=[math]::Max(1,[int]$Settings.GameCheckInterval)
         if($status -eq 'NeedsSetup'){$delay=[math]::Max(1,[int]$Settings.RetryDelay)}
         $record.NextCheckAt=[datetime]::UtcNow.AddSeconds($delay)
@@ -7306,6 +7336,7 @@ function Invoke-FixedEmulatorWorkerPool {
         $records.Add($record)
     }
     if(-not $records.Count){return @()}
+    Initialize-EmulatorPoolReplacementPriority $records $Settings
     $Settings.PoolLaunchStateFile=$StateFile;$Settings.PoolLaunchMutexName=$MutexName
     $scheduler=New-BootScheduler -Settings $Settings -StateFile $StateFile
     $layoutState=@{NextAttempt=[datetime]::MinValue}
@@ -7344,6 +7375,7 @@ function Invoke-FixedEmulatorWorkerPool {
             catch [OperationCanceledException]{throw}
             catch{Write-Host ('Replacement worker handoff will retry: '+$_.Exception.Message)}
             try{Update-EmulatorWindowLayout -Settings $Settings -State $layoutState}catch{Write-Host ('Window arrangement will retry: '+$_.Exception.Message)}
+            Sync-EmulatorPoolReplacementPriority $records $scheduler
             try{Update-BootScheduler -Scheduler $scheduler -AliveIds @($records|ForEach-Object{[int]$_.Id})}
             catch [System.Management.Automation.PipelineStoppedException]{throw}
             catch [OperationCanceledException]{throw}
@@ -7384,7 +7416,7 @@ function Invoke-FixedEmulatorWorkerPool {
                 foreach($next in $eligible){
                     $otherLoads=$loadingIds.Count
                     if($loadingIds -contains [int]$next.Id){$otherLoads--}
-                    if($dynamic -and (Test-ThresholdLaunchWait $Settings $scheduler.Inventory ([int]$next.Id) $otherLoads)){
+                    if($dynamic -and -not (Test-EmulatorPoolReplacementQueued $next) -and (Test-ThresholdLaunchWait $Settings $scheduler.Inventory ([int]$next.Id) $otherLoads)){
                         if($thresholdWaitId -lt 0){Write-Host "Waiting to start LDPlayer $($next.Id): finish the current loading group before crossing the running threshold and reducing the loading limit.";$thresholdWaitId=[int]$next.Id}
                         continue
                     }
