@@ -21,7 +21,93 @@ powershell.exe -NoProfile -STA -NonInteractive %flowWindow% -Command "$content =
 set "flowExit=%ERRORLEVEL%"
 if not "%flowExit%"=="0" pause
 exit /b %flowExit%
-:LAUNCHER_POWERSHELLfunction Get-LauncherConfigRoot {
+:LAUNCHER_POWERSHELLfunction Update-LauncherServerGroupChoices {
+    if(-not $Ui.ServerGroup -or -not $Ui.ServerGroup.Enabled){return}
+    $links=@($Ui.ServerLinks.Text -split '\r?\n'|Where-Object{-not [string]::IsNullOrWhiteSpace($_)});$selected=[int]$Ui.ServerGroup.SelectedIndex
+    $choices=@('All server links')+@(for($i=1;$i -le $links.Count;$i++){"Server link $i"})
+    if(($choices -join '|') -ceq (($Ui.ServerGroup.Items|ForEach-Object{[string]$_}) -join '|')){return}
+    $Ui.ServerGroup.BeginUpdate()
+    try{$Ui.ServerGroup.Items.Clear();$Ui.ServerGroup.Items.AddRange([object[]]$choices);$Ui.ServerGroup.SelectedIndex=if($selected -ge 0 -and $selected -lt $choices.Count){$selected}else{0}}
+    finally{$Ui.ServerGroup.EndUpdate()}
+}
+function Get-AllLauncherPendingReplacements {
+    param($Settings)
+    $paths=Get-InstanceReplacementPaths $Settings
+    if(-not $paths -or -not [IO.Directory]::Exists($paths.State)){return @()}
+    foreach($file in @(Get-ChildItem -LiteralPath $paths.State -Filter 'replacement-*.json' -File)){
+        $entry=ConvertFrom-Json ([IO.File]::ReadAllText($file.FullName))
+        if($entry.Kind -cne 'InstanceReplacement' -or $entry.OldId -le 0 -or $entry.NewId -le $entry.OldId -or $file.Name -cne "replacement-$($entry.OldId).json"){throw 'An instance replacement journal is invalid; replacement was postponed.'}
+        if(Test-InstanceReplacementPending $entry){$entry}
+    }
+}
+function Test-LauncherServerGroupId {
+    param($Settings,[int]$Id)
+    if(-not $Settings.LauncherServerGroup){return $true}
+    if($Settings.LauncherGroupIds -contains $Id){return $true}
+    if($Settings.ExcludedLdPlayerIds -contains $Id){return $false}
+    $origin=Get-InstanceReplacementOrigin $Id (Read-InstanceReplacementHistory $Settings)
+    return ($Settings.LauncherGroupOrigins -contains $origin)
+}
+function Get-LauncherGroupWindowLayoutPlan {
+    param([object[]]$Windows,$WorkArea)
+    if(-not $Windows.Count){return @()}
+    $ordered=@($Windows|Sort-Object {[int]$_.Id});$rows=[math]::Min(2,$ordered.Count)
+    $topCount=[int][math]::Ceiling($ordered.Count/2.0);$index=0
+    for($row=0;$row -lt $rows;$row++){
+        $count=if($row -eq 0){$topCount}else{$ordered.Count-$topCount}
+        $top=[int][math]::Floor($row*$WorkArea.Height/[double]$rows)
+        $bottom=[int][math]::Floor(($row+1)*$WorkArea.Height/[double]$rows)
+        for($column=0;$column -lt $count;$column++){
+            $window=$ordered[$index++];$left=[int][math]::Floor($column*$WorkArea.Width/[double]$count)
+            $right=[int][math]::Floor(($column+1)*$WorkArea.Width/[double]$count)
+            $width=$right-$left;$height=$bottom-$top
+            if($width -le $window.ChromeWidth -or $height -le $window.ChromeHeight){throw 'The selected group has too many windows to fit on this screen.'}
+            [pscustomobject]@{Id=[int]$window.Id;Handle=$window.Handle;ProcessId=$window.ProcessId;X=([int]$WorkArea.Left+$left);Y=([int]$WorkArea.Top+$top);Width=$width;Height=$height}
+        }
+    }
+}
+function Initialize-LauncherServerGroup {
+    param($Settings,[string]$Selection=$env:LAUNCHER_SERVER_LINK_GROUP)
+    if([string]::IsNullOrWhiteSpace($Selection) -or $Selection -eq '0'){return}
+    $number=0
+    if(-not [int]::TryParse($Selection,[ref]$number) -or $number -lt 1 -or $number -gt $Settings.ServerLinks.Count){throw 'The selected server-link group no longer exists. Choose a valid group or All server links.'}
+    $all=$Settings.Clone();$all.LauncherServerGroup=0
+    $finishing=@(Get-AllLauncherPendingReplacements $all|Where-Object{$_.Phase -in @('Installed','Ready') -and $all.ExcludedLdPlayerIds -notcontains [int]$_.NewId}|ForEach-Object{[int]$_.OldId})
+    $all.LdPlayerIds=@(Get-SelectedLdPlayerIds $all|Where-Object{$all.ExcludedLdPlayerIds -notcontains [int]$_ -or $finishing -contains [int]$_})
+    $assignments=@(Get-AllLauncherServerAssignments $all|Where-Object{$_.LinkNumber -eq $number})
+    if(-not $assignments.Count){throw "Server link $number has no available, included emulators."}
+    $history=Read-InstanceReplacementHistory $all
+    $Settings.LauncherGroupIds=@($assignments|ForEach-Object{[int]$_.InstanceId})
+    $Settings.LauncherGroupOrigins=@($Settings.LauncherGroupIds|ForEach-Object{Get-InstanceReplacementOrigin $_ $history}|Sort-Object -Unique)
+    $Settings.LauncherServerGroup=$number;$Settings.LdPlayerIds=@($Settings.LauncherGroupIds)
+    Write-Host ("Server link $number selected. Emulators: "+(($Settings.LauncherGroupIds|Sort-Object) -join ', ')+'. Other groups remain outside this run.')
+}
+function New-LauncherServerGroupControl {
+    $selector=New-Object Windows.Forms.ComboBox
+    $selector.DropDownStyle='DropDownList';$selector.Size=[Drawing.Size]::new(150,30);$selector.Margin=[Windows.Forms.Padding]::new(0,9,8,4)
+    $selector.AccessibleName='Server-link group';$selector.Items.Add('All server links')|Out-Null;$selector.SelectedIndex=0
+    return $selector
+}
+function Get-AllLauncherServerAssignments {
+    param($Settings)
+    $position=0
+    $history=Read-InstanceReplacementHistory $Settings
+    $positions=@{}
+    $assigned=New-Object 'System.Collections.Generic.List[object]'
+    foreach ($id in ($Settings.LdPlayerIds | Sort-Object -Unique | Sort-Object {Get-InstanceReplacementOrigin ([int]$_) $history})) {
+        $origin=Get-InstanceReplacementOrigin ([int]$id) $history
+        if(-not $positions.ContainsKey($origin)){$positions[$origin]=$position;$position++}
+        $linkIndex=[int][math]::Floor($positions[$origin] / $Settings.EmulatorsPerServerLink)
+        if ($linkIndex -ge $Settings.ServerLinks.Count) {
+            Write-Host "Skipping LDPlayer $id : no server link remains within the $($Settings.EmulatorsPerServerLink)-emulator limit. Add another ServerLink entry."
+        }
+        else {
+            $assigned.Add([pscustomobject]@{InstanceId=$id;ServerLink=$Settings.ServerLinks[$linkIndex];LinkNumber=($linkIndex+1)})
+        }
+    }
+    return @($assigned.ToArray()|Sort-Object InstanceId)
+}
+function Get-LauncherConfigRoot {
     param([string]$Path)
     $parent=[IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($Path))
     if([IO.Path]::GetFileName($parent) -ieq 'config' -and [IO.Path]::GetFileName($Path) -ieq 'config.ini'){return [IO.Path]::GetDirectoryName($parent)}
@@ -1182,6 +1268,7 @@ function Remove-LauncherQueueItem {
 }
 function Invoke-DataReplacement {
     Assert-PoolSetupTurn
+    if(-not (Test-LauncherServerGroupId $Config $InstanceIndex)){throw 'This emulator is outside the selected server-link group.'}
     $id=[int]$InstanceIndex
     if($id -le 0){throw 'Template 0 cannot be changed by automatic data recovery.'}
     Enter-EmulatorLoadingSlot
@@ -1647,6 +1734,7 @@ function Restore-ReplacementCleanupRegistration {
 }
 function Read-PendingDataReplacement {
     param($Settings=$Config,[int]$Id=$InstanceIndex)
+    if(-not (Test-LauncherServerGroupId $Settings $Id)){return $null}
     $path=Get-DataReplacementPath $Settings $Id
     if(-not $path -or -not [IO.File]::Exists($path)){return $null}
     Assert-InstanceReplacementDirectory $path (Get-InstanceReplacementPaths $Settings).State
@@ -3613,30 +3701,19 @@ function Get-SelectedLdPlayerIds {
         if(-not [int]::TryParse($fields[0],[ref]$id)){continue}
         if($Settings.ExcludedLdPlayerIds -notcontains $id -and -not $selected.Contains($id)){$selected.Add($id)}
     }
-    $pending=@(Get-PendingInstanceReplacements $Settings)
+    $pending=@(Get-AllLauncherPendingReplacements $Settings)
     $reserved=@($pending|ForEach-Object{[int]$_.NewId})
     foreach($entry in $pending){if(-not $selected.Contains([int]$entry.OldId)){$selected.Add([int]$entry.OldId)}}
-    return ($selected.ToArray()|Where-Object{$reserved -notcontains $_}|Sort-Object)
+    return ($selected.ToArray()|Where-Object{$reserved -notcontains $_ -and (Test-LauncherServerGroupId $Settings ([int]$_))}|Sort-Object)
 }
 
 function Get-EmulatorServerAssignments {
     param($Settings)
-    $position=0
-    $history=Read-InstanceReplacementHistory $Settings
-    $positions=@{}
-    $assigned=New-Object 'System.Collections.Generic.List[object]'
-    foreach ($id in ($Settings.LdPlayerIds | Sort-Object -Unique | Sort-Object {Get-InstanceReplacementOrigin ([int]$_) $history})) {
-        $origin=Get-InstanceReplacementOrigin ([int]$id) $history
-        if(-not $positions.ContainsKey($origin)){$positions[$origin]=$position;$position++}
-        $linkIndex=[int][math]::Floor($positions[$origin] / $Settings.EmulatorsPerServerLink)
-        if ($linkIndex -ge $Settings.ServerLinks.Count) {
-            Write-Host "Skipping LDPlayer $id : no server link remains within the $($Settings.EmulatorsPerServerLink)-emulator limit. Add another ServerLink entry."
-        }
-        else {
-            $assigned.Add([pscustomobject]@{InstanceId=$id;ServerLink=$Settings.ServerLinks[$linkIndex];LinkNumber=($linkIndex+1)})
-        }
+    if(-not $Settings.LauncherServerGroup){return @(Get-AllLauncherServerAssignments $Settings)}
+    $index=[int]$Settings.LauncherServerGroup-1
+    foreach($id in @($Settings.LdPlayerIds|Sort-Object -Unique)){
+        if(Test-LauncherServerGroupId $Settings ([int]$id)){[pscustomobject]@{InstanceId=[int]$id;ServerLink=$Settings.ServerLinks[$index];LinkNumber=($index+1)}}
     }
-    return @($assigned.ToArray()|Sort-Object InstanceId)
 }
 
 function ConvertTo-NativeArgument {
@@ -4362,6 +4439,7 @@ function Update-EmulatorWindowLayout {
     $listing=Invoke-Ld -Arguments @('list2') -TimeoutSeconds ([math]::Min(10,$Settings.CommandTimeout))
     $included=$Settings.LdPlayerIds
     if($Force){$included=@(foreach($line in ($listing -split '\r?\n')){if($line -match '^(\d+),'){$id=[int]$Matches[1];if($Settings.ExcludedLdPlayerIds -notcontains $id){$id}}})}
+    if($Settings.LauncherServerGroup){$included=@($included|Where-Object{Test-LauncherServerGroupId $Settings ([int]$_)})}
     $entries=@(Get-EmulatorWindowInventory $listing $included)
     if(-not $entries.Count){if($Force){return 0};return}
     Initialize-EmulatorWindowLayoutNative
@@ -4378,14 +4456,14 @@ function Update-EmulatorWindowLayout {
     })
     if(-not $Force -and -not $ready.Count){return}
     $columns=10;if($Settings.InstancesPerRow){$columns=[int]$Settings.InstancesPerRow}
-    $plan=@(Get-EmulatorWindowLayoutPlan $windows $columns (Get-EmulatorWindowWorkArea))
+    $plan=if($Settings.LauncherServerGroup){@(Get-LauncherGroupWindowLayoutPlan $windows (Get-EmulatorWindowWorkArea))}else{@(Get-EmulatorWindowLayoutPlan $windows $columns (Get-EmulatorWindowWorkArea))}
     foreach($placement in $plan){if(-not (Set-EmulatorHostWindowPlacement $placement)){throw "LDPlayer $($placement.Id) window could not be arranged; the layout will retry."}}
     foreach($record in $records){
         $event=$record.Record
         $current=@($entries|Where-Object{$_.Id -eq $event.Id})|Select-Object -First 1
         if($ready -contains $record -or ($current -and $current.ProcessId -ne $event.ProcessId)){[IO.File]::Delete($record.File)}
     }
-    Write-Host "Arranged $($plan.Count) emulator windows in ascending ID order, $columns per row."
+    if($Settings.LauncherServerGroup){Write-Host "Arranged selected group: $($plan.Count) windows filling the screen in $([math]::Min(2,$plan.Count)) row(s)."}else{Write-Host "Arranged $($plan.Count) emulator windows in ascending ID order, $columns per row."}
     if($Force){return $plan.Count}
     }finally{if($held){$mutex.ReleaseMutex()};$mutex.Dispose()}
 }
@@ -5231,9 +5309,10 @@ function Initialize-GameAppDataStore {
     }
     if(@(Get-PendingInstanceReplacements $Config).Count){Write-Host 'An instance replacement is pending. Resuming its saved backup transaction before checking for new backups.';return}
     $inventory=Get-BootInventory $Config
-    $ids=@($inventory.Keys|Where-Object{[int]$_ -gt 0 -and $Config.ExcludedLdPlayerIds -notcontains [int]$_}|Sort-Object {[int]$_})
+    $ids=@($inventory.Keys|Where-Object{[int]$_ -gt 0 -and $Config.ExcludedLdPlayerIds -notcontains [int]$_ -and (Test-LauncherServerGroupId $Config ([int]$_))}|Sort-Object {[int]$_})
     $missing=@($ids|Where-Object{-not (Get-DiskBackupEntry $Config ([int]$_))})
     if(-not $missing.Count){Write-Host 'Verified emulator backups are ready. Root stays OFF.';return}
+    if($Config.LauncherServerGroup){Assert-AllBackupEmulatorsClosed}
     Write-Host 'New backups are needed. Closing all instances before offline account validation...'
     foreach($id in @($inventory.Keys|Sort-Object {[int]$_})){
         if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped before closing the next emulator for backup.')}
@@ -5416,13 +5495,7 @@ function Get-InstanceReplacementOrigin {
 
 function Get-PendingInstanceReplacements {
     param($Settings)
-    $paths=Get-InstanceReplacementPaths $Settings
-    if(-not $paths -or -not [IO.Directory]::Exists($paths.State)){return @()}
-    foreach($file in @(Get-ChildItem -LiteralPath $paths.State -Filter 'replacement-*.json' -File)){
-        $entry=ConvertFrom-Json ([IO.File]::ReadAllText($file.FullName))
-        if($entry.Kind -cne 'InstanceReplacement' -or $entry.OldId -le 0 -or $entry.NewId -le $entry.OldId -or $file.Name -cne "replacement-$($entry.OldId).json"){throw 'An instance replacement journal is invalid; replacement was postponed.'}
-        if(Test-InstanceReplacementPending $entry){$entry}
-    }
+    return @(Get-AllLauncherPendingReplacements $Settings|Where-Object{Test-LauncherServerGroupId $Settings ([int]$_.OldId)})
 }
 
 function New-InstanceReplacementSuccessorIndex {
@@ -5551,7 +5624,7 @@ function Get-NextInstanceReplacementId {
     foreach($item in @(Get-ChildItem -LiteralPath (Join-Path $vms 'config') -Filter 'leidian*.config' -File)){
         if($item.Name -match '^leidian(\d+)\.config$'){$highest=[math]::Max($highest,[int]$Matches[1])}
     }
-    foreach($pending in @(Get-PendingInstanceReplacements $Settings)){$highest=[math]::Max($highest,[int]$pending.NewId)}
+    foreach($pending in @(Get-AllLauncherPendingReplacements $Settings)){$highest=[math]::Max($highest,[int]$pending.NewId)}
     foreach($id in @($Settings.LdPlayerIds)+@((Read-InstanceReplacementHistory $Settings).Keys)){$highest=[math]::Max($highest,[int]$id)}
     
     
@@ -6241,6 +6314,7 @@ function Wait-InstanceReplacementSourcesClosed {
 
 function Invoke-InstanceReplacement {
     param([switch]$FreshData)
+    if(-not (Test-LauncherServerGroupId $Config $InstanceIndex)){throw 'This emulator is outside the selected server-link group.'}
     $paths=Get-InstanceReplacementPaths $Config;$legacy=$null
     $path=Join-Path $paths.State "replacement-$InstanceIndex.json"
     if([IO.File]::Exists($path)){$legacy=ConvertFrom-Json ([IO.File]::ReadAllText($path))}
@@ -6312,6 +6386,7 @@ function Update-InstanceReplacementHandoffs {
     foreach($file in @(Get-ChildItem -LiteralPath $Settings.ReplacementHandoffDirectory -Filter 'handoff-*.json' -File)){
         $event=ConvertFrom-Json ([IO.File]::ReadAllText($file.FullName))
         $oldId=[int]$event.OldId;$newId=[int]$event.NewId
+        if(-not (Test-LauncherServerGroupId $Settings $oldId)){continue}
         if($oldId -le 0 -or $newId -le $oldId -or $event.Token -notmatch '^[a-f0-9]{32}$'){throw 'A replacement worker handoff is invalid.'}
         $commitMutex=New-Object Threading.Mutex $false,($Settings.RestoreMutexName+'-NewInstance');$commitHeld=$false
         try{
@@ -8430,13 +8505,17 @@ function Start-LauncherUiWindowArrangement {
         foreach($row in $Ui.Settings.Rows){if($row.Tag -in @('InstancesPerRow','ExcludedLdPlayerIds','LdPlayerInstallPath','LdConsolePath')){$overrides[[string]$row.Tag]=[string]$row.Cells[1].Value}}
     }
     $settings=Get-LauncherWindowLayoutSettings $Ui.ConfigPath $overrides
-    $names=@('Get-LauncherRunPaths','ConvertTo-NativeArgument','Test-StatusCheckCommand','Wait-StatusCheckSlot','Start-LauncherProcess','Invoke-Ld','New-LdCommandTimeoutError','Clear-ProcessCheckCache','Initialize-EmulatorWindowLayoutNative','Get-EmulatorWindowInventory','Get-EmulatorHostWindowGeometry','Get-EmulatorWindowWorkArea','Get-EmulatorWindowLayoutPlan','Set-EmulatorHostWindowPlacement','Update-EmulatorWindowLayout')
+    if($busy -and $Ui.ServerGroup -and $Ui.ServerGroup.SelectedIndex -gt 0){
+        $groupPath=Join-Path $Ui.RunDirectory 'server-group.json';if(-not [IO.File]::Exists($groupPath)){throw 'Wait for the selected group to finish initializing before arranging windows.'}
+        $group=ConvertFrom-Json ([IO.File]::ReadAllText($groupPath));$settings.LauncherServerGroup=[int]$group.Number;$settings.LauncherGroupIds=@($group.Ids);$settings.LauncherGroupOrigins=@($group.Origins)
+    }
+    $names=@('Get-LauncherRunPaths','ConvertTo-NativeArgument','Test-StatusCheckCommand','Wait-StatusCheckSlot','Start-LauncherProcess','Invoke-Ld','New-LdCommandTimeoutError','Clear-ProcessCheckCache','Initialize-EmulatorWindowLayoutNative','Get-EmulatorWindowInventory','Get-EmulatorHostWindowGeometry','Get-EmulatorWindowWorkArea','Get-EmulatorWindowLayoutPlan','Get-LauncherGroupWindowLayoutPlan','Test-LauncherServerGroupId','Read-InstanceReplacementHistory','Get-InstanceReplacementOrigin','Get-InstanceReplacementPaths','Get-LauncherConfigRoot','Set-EmulatorHostWindowPlacement','Update-EmulatorWindowLayout')
     $definitions=foreach($name in $names){'function '+$name+" {`r`n"+(Get-Command $name -CommandType Function).Definition+"`r`n}"}
     $worker=[Management.Automation.PowerShell]::Create()
     try{
         $code='param($Definitions,$Settings) $ErrorActionPreference="Stop"; . ([scriptblock]::Create($Definitions)); $Config=$Settings; Update-EmulatorWindowLayout -Settings $Settings -State @{} -Force'
         $null=$worker.AddScript($code).AddArgument(($definitions -join "`r`n")).AddArgument($settings)
-        $handle=$worker.BeginInvoke();$Ui.ArrangeTask=@{Worker=$worker;Handle=$handle;Columns=$settings.InstancesPerRow}
+        $handle=$worker.BeginInvoke();$Ui.ArrangeTask=@{Worker=$worker;Handle=$handle;Columns=$settings.InstancesPerRow;Group=[bool]$settings.LauncherServerGroup}
         Set-LauncherUiProperty $Ui.Arrange Enabled $false
         Set-LauncherUiProperty $Ui.ArrangeStatus Text 'Arranging windows...'
         Set-LauncherUiProperty $Ui.ArrangeStatus ForeColor ([Drawing.Color]::FromArgb(153,169,190))
@@ -8450,7 +8529,7 @@ function Complete-LauncherUiWindowArrangement {
         $result=@($task.Worker.EndInvoke($task.Handle))
         if($task.Worker.HadErrors){throw [string]$task.Worker.Streams.Error[0]}
         $count=if($result.Count){[int]$result[-1]}else{0}
-        $message=if($count){"Arranged $count windows, $($task.Columns) per row."}else{'No visible included emulator windows.'}
+        $message=if($count -and $task.Group){"Arranged $count group windows across the screen."}elseif($count){"Arranged $count windows, $($task.Columns) per row."}else{'No visible included emulator windows.'}
         Set-LauncherUiProperty $Ui.ArrangeStatus Text $message
         Set-LauncherUiProperty $Ui.ArrangeStatus ForeColor ([Drawing.Color]::FromArgb(135,211,159))
         Add-LauncherUiLog ($message+"`r`n")
@@ -9207,6 +9286,7 @@ function Start-LauncherUiRun {
     $null=New-Item -ItemType Directory -Path $directory
     $mode=if($Operation -eq 'Reset'){'reset'}else{'worker'}
     $info=New-LauncherWorkerStartInfo -LauncherPath $Ui.LauncherPath -Directory $Ui.Directory -RunDirectory $directory -Mode $mode
+    $info.EnvironmentVariables['LAUNCHER_SERVER_LINK_GROUP']=if($Operation -eq 'Run' -and $Ui.ServerGroup){[string][math]::Max(0,$Ui.ServerGroup.SelectedIndex)}else{'0'}
     $process=New-Object Diagnostics.Process;$process.StartInfo=$info
     Initialize-LauncherOutputReader
     $sink=[LauncherOutputReader]::new($process,(Join-Path $directory 'worker.log'))
@@ -9323,6 +9403,7 @@ function Update-LauncherUi {
     Set-LauncherUiProperty $Ui.Arrange Enabled (-not $resetBusy -and -not $Ui.ArrangeTask -and -not $forceBusy)
     if($Ui.ArrangeTask){Set-LauncherUiProperty $Ui.Reset Enabled $false;$canStart=$false}
     Set-LauncherUiProperty $Ui.Start Enabled ([bool]$canStart)
+    if($Ui.ServerGroup){Set-LauncherUiProperty $Ui.ServerGroup Enabled ([bool]$canStart);if($canStart){Update-LauncherServerGroupChoices}}
     $status=if($forceBusy){$(if($Ui.CloseCancelRequested){'Cancelling instance shutdown - waiting for the current safe step...'}elseif($Ui.ForceCloseTask){if($Ui.CloseInstances){'Closing apps and running LDPlayer instances...'}else{'Force closing LDPlayer processes...'}}else{'Waiting for current operations to stop before closing LDPlayer...'})}elseif($Ui.StopPending -and $busy){'Stopping - waiting for the current operation to finish...'}elseif($resetBusy){'Resetting emulators - settings are locked'}elseif($busy){'Running - settings are locked'}else{'Stopped - settings can be changed'}
     Set-LauncherUiProperty $Ui.Status Text $status
     Set-LauncherUiProperty $Ui.Status ForeColor $(if($busy){[Drawing.Color]::FromArgb(135,211,159)}else{[Drawing.Color]::FromArgb(153,169,190)})
@@ -9453,10 +9534,11 @@ function Show-LauncherUi {
     $title=New-Object Windows.Forms.Label;$Ui.Title=$title;$title.Text='launcher';$title.Font=[Drawing.Font]::new('Segoe UI',14,[Drawing.FontStyle]::Bold);$title.AutoSize=$true;$title.Location=[Drawing.Point]::new(0,7);$brand.Controls.Add($title)
     $subtitle=New-Object Windows.Forms.Label;$subtitle.Text='Multi-instance control';$subtitle.AutoSize=$true;$subtitle.Location=[Drawing.Point]::new(3,43);$brand.Controls.Add($subtitle)
     $actions=New-Object Windows.Forms.FlowLayoutPanel;$Ui.Toolbar=$actions;$actions.Dock='Fill';$actions.WrapContents=$true;$top.Controls.Add($actions,1,0)
-    foreach($entry in @(@('Start','Start tool'),@('Stop','Stop tool'),@('Save','Save settings'),@('Reload','Reload'),@('Reset','Reset emulators'))){
+    foreach($entry in @(@('Start','Start'),@('Stop','Stop'),@('Save','Save settings'),@('Reload','Reload'),@('Reset','Reset emulators'))){
         if($entry[0] -eq 'Reset'){continue}
         $width=switch($entry[0]){'Start'{108};'Stop'{100};'Save'{124};default{88}}
         $button=New-Object LauncherDarkButton;$button.Text=$entry[1];$button.Size=[Drawing.Size]::new($width,36);$button.Margin=[Windows.Forms.Padding]::new(0,4,8,4);$Ui[$entry[0]]=$button;$actions.Controls.Add($button)
+        if($entry[0] -eq 'Start'){$Ui.ServerGroup=New-LauncherServerGroupControl;$actions.Controls.Add($Ui.ServerGroup)}
         if($entry[0] -eq 'Stop'){$stopClose=New-Object LauncherDarkButton;$Ui.StopClose=$stopClose;$stopClose.Text='Stop and close instances';$stopClose.Size=[Drawing.Size]::new(190,36);$stopClose.Margin=[Windows.Forms.Padding]::new(0,4,8,4);$actions.Controls.Add($stopClose)}
     }
     $resetGroup=New-Object Windows.Forms.FlowLayoutPanel;$resetGroup.WrapContents=$false;$resetGroup.Size=[Drawing.Size]::new(274,44);$resetGroup.Margin=[Windows.Forms.Padding]::new(0);$actions.Controls.Add($resetGroup)
@@ -9645,6 +9727,8 @@ try {
     if ($parseErrors.Count) { throw ($parseErrors.Message -join '; ') }
     $functions = $ast.FindAll({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst]}, $true)
     $definitions = $functions.Extent.Text -join "`n"
+    Initialize-LauncherServerGroup $Config
+    if($Config.LauncherServerGroup){[IO.File]::WriteAllText((Join-Path $runDirectory 'server-group.json'),(@{Number=$Config.LauncherServerGroup;Ids=@($Config.LauncherGroupIds);Origins=@($Config.LauncherGroupOrigins)}|ConvertTo-Json -Compress),[Text.UTF8Encoding]::new($false))}
     Initialize-GameAppDataStore
     if(@(Get-ActiveRestoreInstanceIds).Count -gt 0){Write-Host 'Waiting for an existing instance replacement to finish before starting repairs or emulators...'}
     while(@(Get-ActiveRestoreInstanceIds).Count -gt 0 -and -not (Test-FlowStopRequested)){Start-Sleep -Seconds 1}
