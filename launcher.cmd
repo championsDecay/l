@@ -7471,10 +7471,13 @@ function Invoke-ResilientEmulatorFlow {
         $script:RecoveryScope='VPN';Ensure-SessionVpn;$script:RecoveryScope='Game'
         if($script:PoolPendingRecovery){$pending=$script:PoolPendingRecovery;if($apps.ContainsKey([string]$pending.Package)){$apps[[string]$pending.Package].Ready=$false};$script:PoolPendingRecovery=$null}
     }
+    $groupSetup=[bool]$base.LauncherServerGroup -and $script:PoolRole -eq 'Setup'
     try{
+        do{
         foreach($package in $base.GamePackages){
             $Config=$base.Clone();$Config.GamePackage=$package;$Config.LauncherPackage=$package;$script:PoolActivePackage=$package
             $app=$apps[$package];$watch=[Diagnostics.Stopwatch]::StartNew()
+            if($groupSetup -and $app.Ready){continue}
             while($true){
                 if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped during game checks.')}
                 Test-NoRootAppCrashLimit -Instance $instance
@@ -7503,7 +7506,7 @@ function Invoke-ResilientEmulatorFlow {
                 }
                 if($state -in @('Unknown','Minimized','Closed')){
                     $confirmation=Confirm-HybridUnavailableAppState $state $package $app
-                    if($confirmation -eq 'Waiting'){continue}
+                    if($confirmation -eq 'Waiting'){if($groupSetup){break};continue}
                     if($confirmation -eq 'Recovered'){$state='Closed'}
                 }else{
                     $app.RecoveryCheckUtc=$null
@@ -7558,9 +7561,12 @@ function Invoke-ResilientEmulatorFlow {
                         }
                     }
                 if($script:PoolRole -eq 'Monitor'){break}
+                if($groupSetup){break}
                 Wait-FlowPause ([math]::Max(1,$Config.PollInterval))
             }
         }
+        if($groupSetup -and @($base.GamePackages|Where-Object{-not $apps[$_].Ready}).Count){Wait-FlowPause ([math]::Max(1,$base.PollInterval))}
+        }while($groupSetup -and @($base.GamePackages|Where-Object{-not $apps[$_].Ready}).Count)
         if($script:PoolRole -ne 'Monitor'){
             Set-BootRequestPhase Finished
             Write-FlowStatus 'Both apps are in game. Setup slot released.'
