@@ -21,7 +21,295 @@ powershell.exe -NoProfile -STA -NonInteractive %flowWindow% -Command "$content =
 set "flowExit=%ERRORLEVEL%"
 if not "%flowExit%"=="0" pause
 exit /b %flowExit%
-:LAUNCHER_POWERSHELLfunction Get-LauncherDefaultConfigValues {
+:LAUNCHER_POWERSHELLfunction Get-LauncherConfigRoot {
+    param([string]$Path)
+    $parent=[IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($Path))
+    if([IO.Path]::GetFileName($parent) -ieq 'config' -and [IO.Path]::GetFileName($Path) -ieq 'config.ini'){return [IO.Path]::GetDirectoryName($parent)}
+    return $parent
+}
+
+function Get-LauncherConfigPath {
+    param([string]$Directory)
+    $root=[IO.Path]::GetFullPath($Directory);$folder=Join-Path $root 'config';$target=Join-Path $folder 'config.ini';$legacy=Join-Path $root 'config.ini'
+    if(-not [IO.File]::Exists($target) -and [IO.File]::Exists($legacy)){
+        $null=[IO.Directory]::CreateDirectory($folder);[IO.File]::Move($legacy,$target)
+    }
+    if(-not [IO.File]::Exists($target)){
+        $null=[IO.Directory]::CreateDirectory($folder);$defaults=Get-LauncherDefaultConfigValues
+        $lines=@(foreach($key in @($defaults.Keys|Sort-Object)){[string]$key+'='+[string]$defaults[$key]})
+        Write-ReplacementTextFile $target (($lines -join "`r`n")+"`r`n") $folder
+    }
+    return $target
+}
+
+function Read-LauncherLdConfigTemplate {
+    param($Settings,[ValidateSet('leidian0.config','leidians.config')][string]$Name)
+    $folder=Join-Path (Get-LauncherConfigRoot $Settings.ConfigFilePath) 'config';$path=Join-Path $folder $Name
+    if(-not [IO.File]::Exists($path)){
+        $null=[IO.Directory]::CreateDirectory($folder)
+        $defaults=Get-LauncherLdConfigDefaults $Name
+        Write-ReplacementTextFile $path $defaults $folder
+    }
+    $value=ConvertFrom-Json ([IO.File]::ReadAllText($path))
+    if(-not $value -or $value -is [array] -or $value -is [string] -or -not @($value.PSObject.Properties).Count){throw "Invalid LDPlayer settings template: $Name"}
+    return $value
+}
+
+function Set-LauncherLdConfigFile {
+    param([string]$Path,$Value)
+    $text=$Value|ConvertTo-Json -Depth 40
+    $old=if([IO.File]::Exists($Path)){[IO.File]::ReadAllText($Path)}else{''}
+    if($old -ceq $text){return}
+    $temporary=$Path+'.launcher-'+[guid]::NewGuid().ToString('N')+'.tmp'
+    try{
+        [IO.File]::WriteAllText($temporary,$text,[Text.UTF8Encoding]::new($false))
+        $null=ConvertFrom-Json ([IO.File]::ReadAllText($temporary))
+        if([IO.File]::Exists($Path)){[IO.File]::Replace($temporary,$Path,[NullString]::Value)}else{[IO.File]::Move($temporary,$Path)}
+        if([IO.File]::ReadAllText($Path) -cne $text){throw 'LDPlayer settings update did not verify.'}
+    }finally{if([IO.File]::Exists($temporary)){[IO.File]::Delete($temporary)}}
+}
+
+function Apply-LauncherBackupConfig {
+    param($Settings,[int]$Id)
+    if($Id -le 0){throw 'Backup settings cannot be applied to template 0.'}
+    Assert-AllBackupEmulatorsClosed $Settings
+    $template=Read-LauncherLdConfigTemplate $Settings 'leidian0.config'
+    $path=Join-Path $Settings.LdPlayerInstallPath "vms\config\leidian$Id.config"
+    $current=ConvertFrom-Json ([IO.File]::ReadAllText($path))
+    foreach($property in $template.PSObject.Properties){
+        $key=$property.Name
+        if($key -match '^(?:propertySettings\.|statusSettings\.(?:playerName|shared)|basicSettings\.(?:isForstStart|standaloneSysVmdk)$)'){continue}
+        $value=$property.Value
+        if($value -is [string]){$value=$value -replace '(?i)leidian0(?=[\\/."\s]|$)',("leidian$Id")}
+        $current|Add-Member NoteProperty $key $value -Force
+    }
+    $current|Add-Member NoteProperty 'basicSettings.rootMode' $false -Force
+    $current|Add-Member NoteProperty 'basicSettings.autoRun' $false -Force
+    Assert-AllBackupEmulatorsClosed $Settings
+    Set-LauncherLdConfigFile $path $current
+    Write-Host "LDPlayer $Id : template settings applied to its live config before backup."
+}
+
+function Apply-LauncherGlobalLdConfig {
+    param($Settings=$Config)
+    $inventory=Get-BootInventory $Settings
+    if(@($inventory.Values|Where-Object{$_.ProcessId -gt 0 -or $_.AndroidStarted -or $_.UiProcessId -gt 0 -or $_.VmProcessId -gt 0}).Count){Write-Host 'Global LDPlayer settings unchanged: an emulator is running.';return}
+    Assert-AllBackupEmulatorsClosed $Settings
+    $template=Read-LauncherLdConfigTemplate $Settings 'leidians.config'
+    $path=Join-Path $Settings.LdPlayerInstallPath 'vms\config\leidians.config'
+    $current=if([IO.File]::Exists($path)){ConvertFrom-Json ([IO.File]::ReadAllText($path))}else{[pscustomobject]@{}}
+    foreach($property in $template.PSObject.Properties){$current|Add-Member NoteProperty $property.Name $property.Value -Force}
+    Assert-AllBackupEmulatorsClosed $Settings
+    Set-LauncherLdConfigFile $path $current
+    Write-Host 'Global LDPlayer settings applied from config\leidians.config.'
+}
+
+function Get-LauncherLdConfigDefaults {
+    param([string]$Name)
+    switch($Name){
+        'leidian0.config' {return '{
+    "propertySettings.phoneIMEI": "010138025159886",
+    "propertySettings.phoneIMSI": "460001133111870",
+    "propertySettings.phoneSimSerial": "89860031725141778765",
+    "propertySettings.phoneAndroidId": "fd7aa82d82a1a123",
+    "propertySettings.phoneModel": "SM-S908N",
+    "propertySettings.phoneManufacturer": "samsung",
+    "propertySettings.macAddress": "00DB0C3543D3",
+    "statusSettings.playerName": "",
+    "basicSettings.verticalSync": false,
+    "basicSettings.fsAutoSize": 1,
+    "statusSettings.sharedApplications": "C:/Users/manue/OneDrive/Documents/XuanZhi9/Applications",
+    "statusSettings.sharedPictures": "C:/Users/manue/OneDrive/Documents/XuanZhi9/Pictures",
+    "statusSettings.sharedMisc": "C:/Users/manue/OneDrive/Documents/XuanZhi9/Misc",
+    "basicSettings.left": 1479,
+    "basicSettings.top": 568,
+    "basicSettings.width": 480,
+    "basicSettings.height": 270,
+    "basicSettings.realHeigh": 305,
+    "basicSettings.realWidth": 520,
+    "networkSettings.networkEnable": true,
+    "basicSettings.isForstStart": false,
+    "basicSettings.mulFsAddSize": 0,
+    "basicSettings.mulFsAutoSize": 2,
+    "basicSettings.autoRun": false,
+    "basicSettings.rootMode": false,
+    "statusSettings.closeOption": 0,
+    "basicSettings.heightFrameRate": false,
+    "basicSettings.adbDebug": 1,
+    "advancedSettings.resolution": {
+        "width": 480,
+        "height": 270
+    },
+    "advancedSettings.resolutionDpi": 80,
+    "advancedSettings.cpuCount": 2,
+    "advancedSettings.memorySize": 4096,
+    "propertySettings.phoneNumber": "",
+    "basicSettings.autoRotate": true,
+    "basicSettings.isForceLandscape": true,
+    "basicSettings.standaloneSysVmdk": false,
+    "basicSettings.lockWindow": false,
+    "advancedSettings.micphoneName": "",
+    "advancedSettings.speakerName": "",
+    "networkSettings.networkSwitching": true,
+    "networkSettings.networkStatic": false,
+    "networkSettings.networkAddress": "0.0.0.0",
+    "networkSettings.networkGateway": "0.0.0.0",
+    "networkSettings.networkSubnetMask": "255.255.255.0",
+    "networkSettings.networkDNS1": "8.8.8.8",
+    "networkSettings.networkDNS2": "8.8.4.4",
+    "networkSettings.networkInterface": "",
+    "basicSettings.disableMouseFastOpt": true,
+    "basicSettings.cjztdisableMouseFastOpt_new": 0,
+    "basicSettings.HDRQuality": 0,
+    "basicSettings.qjcjdisableMouseFast": 1,
+    "basicSettings.fps": 60,
+    "basicSettings.astc": true,
+    "hotkeySettings.backKey": {
+        "modifiers": 0,
+        "key": 27
+    },
+    "hotkeySettings.homeKey": {
+        "modifiers": 0,
+        "key": 112
+    },
+    "hotkeySettings.appSwitchKey": {
+        "modifiers": 0,
+        "key": 113
+    },
+    "hotkeySettings.menuKey": {
+        "modifiers": 0,
+        "key": 114
+    },
+    "hotkeySettings.zoomInKey": {
+        "modifiers": 0,
+        "key": 115
+    },
+    "hotkeySettings.zoomOutKey": {
+        "modifiers": 0,
+        "key": 116
+    },
+    "hotkeySettings.bossKey": {
+        "modifiers": 2,
+        "key": 81
+    },
+    "hotkeySettings.shakeKey": {
+        "modifiers": 0,
+        "key": 0
+    },
+    "hotkeySettings.operationRecordKey": {
+        "modifiers": 0,
+        "key": 121
+    },
+    "hotkeySettings.operationRecordPauseKey": {
+        "modifiers": 0,
+        "key": 0
+    },
+    "hotkeySettings.operationRecordShowFrame": {
+        "modifiers": 2,
+        "key": 56
+    },
+    "hotkeySettings.fullScreenKey": {
+        "modifiers": 0,
+        "key": 122
+    },
+    "hotkeySettings.showMappingKey": {
+        "modifiers": 0,
+        "key": 123
+    },
+    "hotkeySettings.videoRecordKey": {
+        "modifiers": 0,
+        "key": 119
+    },
+    "hotkeySettings.mappingRecordKey": {
+        "modifiers": 0,
+        "key": 117
+    },
+    "hotkeySettings.keyboardModelKey": {
+        "modifiers": 2,
+        "key": 70
+    },
+    "hotkeySettings.soundAddKey": {
+        "modifiers": 2,
+        "key": 107
+    },
+    "hotkeySettings.soundSubKey": {
+        "modifiers": 2,
+        "key": 109
+    },
+    "hotkeySettings.screenCutKey": {
+        "modifiers": 2,
+        "key": 48
+    },
+    "hotkeySettings.miniKey": {
+        "modifiers": 2,
+        "key": 112
+    },
+    "hotkeySettings.multiKey": {
+        "modifiers": 2,
+        "key": 50
+    },
+    "hotkeySettings.installApkKey": {
+        "modifiers": 2,
+        "key": 51
+    },
+    "hotkeySettings.shareFileKey": {
+        "modifiers": 2,
+        "key": 53
+    },
+    "hotkeySettings.locationKey": {
+        "modifiers": 2,
+        "key": 55
+    },
+    "hotkeySettings.syncKey": {
+        "modifiers": 0,
+        "key": 120
+    }
+}'}
+        'leidians.config' {return '{
+    "languageId": "en_US",
+    "productLanguageId": "en_US",
+    "channelOpenId": "0",
+    "channelLastOpenId": "0",
+    "reduceAudio": true,
+    "isSSD": true,
+    "fromInstall": false,
+    "strp": "apien",
+    "reportPCInfoTime": "20261202",
+    "lastZoneArea": "Asia/Singapore",
+    "lastZoneName": "Malay Peninsula Standard Time",
+    "vipMode": false,
+    "isBaseboard": true,
+    "hyperOptime": "20261201",
+    "nextCheckupdateTime": 1796151195,
+    "noiceUserRed": true,
+    "hasPluginLast": false,
+    "framesPerSecond": 3,
+    "displayMode": false,
+    "vmdkFastMode": false,
+    "cloneFromSmallDisk": false,
+    "windowsAlignType": 0,
+    "windowsRowCount": 5,
+    "windowsAutoSize": true,
+    "sortwndnotoutscreen": true,
+    "moreScreenSortInSame": true,
+    "windowsOrigin": {
+        "x": 0,
+        "y": 0
+    },
+    "windowsOffset": {
+        "x": 40,
+        "y": 40
+    },
+    "batchStartInterval": 5,
+    "batchNewCount": 5,
+    "batchCloneCount": 5,
+    "windowsRecordPos": true
+}'}
+        default{throw 'Unknown LDPlayer settings template.'}
+    }
+}
+
+function Get-LauncherDefaultConfigValues {
     return @{
         'RestoreBackupFile'=''
         'GamePackages'='local.deltalite.a,local.deltalite.b'
@@ -178,7 +466,7 @@ function Receive-LauncherOfflineToolFile {
 }
 function Initialize-LauncherOfflineImportTools {
     param($Settings,[string]$StopPath)
-    $directory=[IO.Path]::GetDirectoryName($Settings.ConfigFilePath);$tools=Join-Path $directory 'offline-tools'
+    $directory=(Get-LauncherConfigRoot $Settings.ConfigFilePath);$tools=Join-Path $directory 'offline-tools'
     $expected=ConvertFrom-Json @'
 {
   "Files": {
@@ -314,7 +602,7 @@ function Write-LauncherImportPhase {
 function Get-LauncherAppImportPlan {
     param($Settings,[string]$ExportDirectory)
     $root=[IO.Path]::GetFullPath($ExportDirectory).TrimEnd('\');Assert-InstanceReplacementDirectory $root ([IO.Path]::GetPathRoot($root))
-    $launcher=[IO.Path]::GetDirectoryName($Settings.ConfigFilePath)
+    $launcher=(Get-LauncherConfigRoot $Settings.ConfigFilePath)
     foreach($folder in @('backup','restore','app-data')){$cleared=[IO.Path]::GetFullPath((Join-Path $launcher $folder));if($root -ieq $cleared -or $root.StartsWith($cleared+'\',[StringComparison]::OrdinalIgnoreCase)){throw 'Keep the selected export outside backup, restore and app-data because import resets those folders.'}}
     $path=Join-Path $root 'export.json';Assert-InstanceReplacementDirectory $path $root
     if(-not [IO.File]::Exists($path)){throw 'Select a completed app-data-export folder containing export.json.'}
@@ -473,7 +761,7 @@ function Invoke-LauncherImportPackage {
 }
 function Invoke-LauncherAppDataExport {
     param($Settings,[string]$StopPath)
-    $Config=$Settings;$directory=[IO.Path]::GetDirectoryName($Settings.ConfigFilePath)
+    $Config=$Settings;$directory=(Get-LauncherConfigRoot $Settings.ConfigFilePath)
     $paths=Get-LauncherRunPaths $directory
     $mutex=[Threading.Mutex]::new($false,$paths.MutexName);$held=$false
     $commit=[Threading.Mutex]::new($false,($Settings.RestoreMutexName+'-NewInstance'));$commitHeld=$false
@@ -644,7 +932,7 @@ function New-LauncherImportInstance {
 }
 function Invoke-LauncherAppDataImport {
     param($Settings,[string]$ExportDirectory,[string]$StopPath)
-    $Config=$Settings;$Config.StopFilePath=$StopPath;$Config.ImportOfflineActive=$true;$directory=[IO.Path]::GetDirectoryName($Settings.ConfigFilePath)
+    $Config=$Settings;$Config.StopFilePath=$StopPath;$Config.ImportOfflineActive=$true;$directory=(Get-LauncherConfigRoot $Settings.ConfigFilePath)
     $paths=Get-LauncherRunPaths $directory;$run=[Threading.Mutex]::new($false,$paths.MutexName);$reset=[Threading.Mutex]::new($false,$Settings.ResetMutexName);$commit=[Threading.Mutex]::new($false,($Settings.RestoreMutexName+'-NewInstance'));$held=@($false,$false,$false)
     $journalPath=Join-Path $directory 'launcher-import.pending.json';$journal=$null;$stage=''
     try{
@@ -1319,7 +1607,7 @@ function Read-PendingDataReplacement {
     return $null
 }
 function Clear-LauncherRecoveryQueues {
-    $directory=[IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($Config.ConfigFilePath));$root=Join-Path $directory 'restore';$keep=''
+    $directory=(Get-LauncherConfigRoot $Config.ConfigFilePath);$root=Join-Path $directory 'restore';$keep=''
     Assert-InstanceReplacementDirectory $root $directory
     $pending=Join-Path $directory 'launcher-import.pending.json'
     if($Config.ImportOfflineActive){
@@ -2074,7 +2362,7 @@ function Copy-CurrentInstanceReplacementSd {
 }
 function Get-DiskBackupRoot {
     param($Settings=$Config)
-    return (Join-Path ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($Settings.ConfigFilePath))) 'backup')
+    return (Join-Path ((Get-LauncherConfigRoot $Settings.ConfigFilePath)) 'backup')
 }
 function Test-NoRootAppCrashLimit {
     param($Instance)
@@ -2111,6 +2399,7 @@ function Save-OfflineEmulatorBackup {
     $target=Join-Path $root "$Id";$stage=Join-Path $root ".pending-$Id"
     foreach($path in @($target,$stage)){Assert-InstanceReplacementDirectory $path $root}
     if(Get-DiskBackupEntry $Settings $Id){return}
+    Apply-LauncherBackupConfig $Settings $Id
     if([IO.Directory]::Exists($target)){throw "Backup $Id has partial files outside its staging folder. They were kept for inspection."}
     $null=[IO.Directory]::CreateDirectory($stage)
     $progressPath=Join-Path $stage 'progress.json';$progress=@{}
@@ -2179,7 +2468,7 @@ function Get-LauncherTemplateFileStatus {
     return @{Missing=$missing.ToArray();Message=$message;Template=@{Root=$vm;VmDirectory=$vm;ConfigFile=$config;Files=@($data,$sd,$registration,$config);DataFile=$data;SdFile=$sd;VmFile=$registration}}
 }
 function Clear-LegacyDiskBackupState {
-    $directory=[IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($Config.ConfigFilePath))
+    $directory=(Get-LauncherConfigRoot $Config.ConfigFilePath)
     $legacy=Join-Path $directory 'app-data'
     if([IO.Directory]::Exists($legacy)){
         Assert-InstanceReplacementDirectory $legacy $directory
@@ -2226,7 +2515,7 @@ function Show-DiskBackupWarning {
 }
 function Set-DiskBackupNotice {
     param([string[]]$Issues)
-    $directory=[IO.Path]::GetDirectoryName($Config.ConfigFilePath)
+    $directory=(Get-LauncherConfigRoot $Config.ConfigFilePath)
     $notice=@{Token=[guid]::NewGuid().ToString('N');Message=('No new backups were created. Missing or unreadable account data:'+"`r`n`r`n"+($Issues -join "`r`n")+"`r`n`r`nLog in to the affected apps, close the emulators, then start the tool again.");CreatedUtc=[datetime]::UtcNow.ToString('o')}
     Write-TemplateStageManifest (Join-Path $directory 'backup-warning.json') $notice
 }
@@ -3121,7 +3410,7 @@ function Read-FlowConfig {
         throw 'LogSnapshotLdPlayerId must be blank (disabled) or a nonnegative LDPlayer index.'
     }
     $values.LogSnapshotLdPlayerId=$snapshotId
-    $values.LogSnapshotDirectory=Join-Path ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($Path))) 'logs'
+    $values.LogSnapshotDirectory=Join-Path (Get-LauncherConfigRoot $Path) 'logs'
     $values.UniversalAdbInterval=Get-UniversalAdbInterval $values
     $values.PollInterval=$values.UniversalAdbInterval;$values.MinCheckDelay=$values.UniversalAdbInterval
     foreach ($key in @('MaxLoadingInstances', 'EmulatorsPerServerLink', 'LdPlayerOpenTimeout', 'CloudflareOpenTimeout', 'CloudflareConnectTimeout', 'LauncherOpenTimeout', 'GameJoinTimeout', 'GameHomeTimeout', 'AppStateRecoveryTimeout', 'CommandTimeout', 'PollInterval', 'MinCheckDelay', 'RetryDelay', 'InstanceLaunchDelay', 'InstanceRelaunchDelay', 'PostSyncDelay', 'MaxInstanceLaunchAttempts', 'MaxCloudflareAttempts', 'LauncherRelaunchDelay', 'MaxServerLinkAttempts', 'MonitorGame', 'GameCheckInterval', 'CloudflarePollInterval', 'CloudflareRetryDelay','SkipRepairNextStart','PackageCheckRetryDelay')) {
@@ -3207,7 +3496,7 @@ function Read-FlowConfig {
 function Initialize-LauncherRecoveryStateDirectory {
     param($Settings,[string]$LegacyDirectory='')
     $configPath=if($Settings.ConfigFilePath){$Settings.ConfigFilePath}else{$Settings.ConfigFilePath}
-    $directory=[IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($configPath))
+    $directory=(Get-LauncherConfigRoot $configPath)
     if($Settings.RestoreMutexName -notmatch '-([A-Fa-f0-9]{24})$'){throw 'The recovery-state installation identity is unavailable.'}
     $digest=$Matches[1].ToUpperInvariant();$root=Join-Path $directory 'restore';$target=Join-Path $root $digest
     if(-not $LegacyDirectory){$LegacyDirectory=Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) ('CodexJoiner\restore\'+$digest)}
@@ -4006,7 +4295,7 @@ function Update-EmulatorWindowLayout {
     if(-not $Force -and -not $Settings.WindowLayoutDirectory){return}
     $files=@(if($Settings.WindowLayoutDirectory){Get-ChildItem -LiteralPath $Settings.WindowLayoutDirectory -Filter 'loaded-*.json' -File})
     if(-not $Force -and (-not $files.Count -or [datetime]::UtcNow -lt $State.NextAttempt)){return}
-    $directory=if($Settings.ConfigFilePath){[IO.Path]::GetDirectoryName($Settings.ConfigFilePath)}else{$Settings.WindowLayoutDirectory}
+    $directory=if($Settings.ConfigFilePath){(Get-LauncherConfigRoot $Settings.ConfigFilePath)}else{$Settings.WindowLayoutDirectory}
     $mutex=New-Object Threading.Mutex $false,((Get-LauncherRunPaths $directory).MutexName+'-Windows');$held=$false
     try{
     try{$held=$mutex.WaitOne($(if($Force){10000}else{0}))}catch [Threading.AbandonedMutexException]{$held=$true}
@@ -4882,6 +5171,7 @@ function Get-GameAppDataRoot {param($Settings=$Config)return (Get-DiskBackupRoot
 
 
 function Initialize-GameAppDataStore {
+    Apply-LauncherGlobalLdConfig
     $recoveryPaths=Get-InstanceReplacementPaths $Config
     if($recoveryPaths -and [IO.Directory]::Exists($recoveryPaths.State)){
         foreach($pendingFile in @(Get-ChildItem -LiteralPath $recoveryPaths.State -Filter 'data-replacement-*.json' -File)){
@@ -4904,7 +5194,7 @@ function Initialize-GameAppDataStore {
             try{Close-NoRootManagedInstance}catch{Write-Host "LDPlayer $id did not close cleanly. Final force close will check its remaining processes."}
         }
     }
-    $directory=[IO.Path]::GetDirectoryName($Config.ConfigFilePath)
+    $directory=(Get-LauncherConfigRoot $Config.ConfigFilePath)
     if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped before the backup force-close pass.')}
     $result=Invoke-LauncherForceCloseProcesses $directory
     if(@($result.Remaining).Count){throw 'Force close did not finish. No backup was started.'}
@@ -5047,8 +5337,8 @@ function Prepare-GameAppDataForOpening {param([string]$Package)if(Get-NoRootRoot
 function Get-InstanceReplacementPaths {
     param($Settings)
     $directory=''
-    if($Settings.ConfigFilePath){$directory=[IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($Settings.ConfigFilePath))}
-    elseif($Settings.ConfigFilePath){$directory=[IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($Settings.ConfigFilePath))}
+    if($Settings.ConfigFilePath){$directory=(Get-LauncherConfigRoot $Settings.ConfigFilePath)}
+    elseif($Settings.ConfigFilePath){$directory=(Get-LauncherConfigRoot $Settings.ConfigFilePath)}
     if(-not $directory){return $null}
     $state=if($Settings.RestoreStateDirectory){Join-Path $Settings.RestoreStateDirectory 'instance-replacements'}else{Join-Path $directory '.instance-replacement-state'}
     return @{History=(Join-Path $directory 'instance-replacements.json');State=$state}
@@ -6650,7 +6940,7 @@ function Set-LauncherConfigValues {
 
 function Write-LauncherConfigValues {
     param([string]$Path,[hashtable]$Values,[switch]$Automatic,[switch]$ReplaceServerLinks)
-    if (-not $Automatic -and (Test-LauncherRunning -Directory ([IO.Path]::GetDirectoryName($Path)))) {throw 'Stop the tool before changing settings.'}
+    if (-not $Automatic -and (Test-LauncherRunning -Directory (Get-LauncherConfigRoot $Path))) {throw 'Stop the tool before changing settings.'}
     $seen=@{}; $lines=New-Object 'System.Collections.Generic.List[string]'
     foreach ($line in [IO.File]::ReadAllLines($Path)) {
         if ($line -match '^\s*([^#;=]+)=(.*)$') {
@@ -7721,9 +8011,9 @@ function Read-LauncherUiConfig {
 
 function Get-LauncherUiRuntimeSettings {
     param([string]$Directory)
-    $values=Read-LauncherUiConfig (Join-Path $Directory 'config.ini')
+    $values=Read-LauncherUiConfig ((Get-LauncherConfigPath $Directory))
     $packages=@(if($values.GamePackages){$values.GamePackages -split ','|ForEach-Object{$_.Trim()}}elseif($values.GamePackage){$values.GamePackage}else{'local.deltalite.a'})
-    return @{ConfigFilePath=(Join-Path $Directory 'config.ini');GamePackages=$packages;GamePackage=$packages[0];CommandTimeout=30}
+    return @{ConfigFilePath=((Get-LauncherConfigPath $Directory));GamePackages=$packages;GamePackage=$packages[0];CommandTimeout=30}
 }
 
 function Set-LauncherUiProperty {
@@ -7794,7 +8084,7 @@ function Copy-LauncherUiLiveLog {
 function Get-LauncherRuntimeSettings {
     param([string]$ConfigPath)
     $values=Read-LauncherUiConfig $ConfigPath
-    $settings=Get-LauncherUiRuntimeSettings ([IO.Path]::GetDirectoryName($ConfigPath))
+    $settings=Get-LauncherUiRuntimeSettings ((Get-LauncherConfigRoot $ConfigPath))
     $folder=$values.LdPlayerInstallPath
     if(-not $folder -and $values.LdConsolePath){$folder=[IO.Path]::GetDirectoryName($values.LdConsolePath)}
     if(-not $folder){$folder='C:\LDPlayer\LDPlayer9'}
@@ -7913,7 +8203,7 @@ function Invoke-LauncherCloseRunningInstances {
     try{
         try{$held=$mutex.WaitOne(0)}catch [Threading.AbandonedMutexException]{$held=$true}
         if(-not $held){throw 'Automation is still running. Wait for Stop to finish before closing instances.'}
-        $configPath=Join-Path $Directory 'config.ini';$Config=Get-LauncherRuntimeSettings $configPath
+        $configPath=(Get-LauncherConfigPath $Directory);$Config=Get-LauncherRuntimeSettings $configPath
         $values=Read-LauncherUiConfig $configPath;$delay=10
         if($values.PostSyncDelay -and (-not [int]::TryParse([string]$values.PostSyncDelay,[ref]$delay) -or $delay -lt 0 -or $delay -gt 3600)){throw 'Pause after disk sync must be between 0 and 3600 seconds.'}
         $Config.PostSyncDelay=$delay;$Config.LauncherRelaunchDelay=0;$Config.CommandTimeout=10;$Config.StopFilePath=$StopFile
@@ -8331,7 +8621,7 @@ function Read-LauncherUiAccounts {
 
 function Get-LauncherResetSettings {
     param([string]$ConfigPath)
-    $directory=[IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($ConfigPath))
+    $directory=(Get-LauncherConfigRoot $ConfigPath)
     $values=Read-LauncherUiConfig $ConfigPath
     $settings=Get-LauncherUiRuntimeSettings $directory
     $count=20
@@ -8590,7 +8880,7 @@ function Publish-LauncherResetFiles {
 
 function Clear-LauncherResetState {
     Clear-LegacyDiskBackupState
-    $directory=[IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($Config.ConfigFilePath))
+    $directory=(Get-LauncherConfigRoot $Config.ConfigFilePath)
     $appData=[IO.Path]::GetFullPath((Get-GameAppDataRoot $Config))
     if($appData -ine (Join-Path $directory 'backup')){throw 'Reset app-data cleanup target is outside the tool folder.'}
     Assert-InstanceReplacementDirectory $appData $directory
@@ -9097,7 +9387,7 @@ function Show-LauncherUi {
     $script:Ui=@{LauncherPath=$LauncherPath;Directory=[IO.Path]::GetDirectoryName($LauncherPath);Process=$null;LastWasBusy=$false;StopPending=$false;CloseWhenStopped=$false;RefreshingAccounts=$false;LastAccountRefresh=[datetime]::MinValue;OutputSink=$null;LastExitCode=0}
     $Ui.LogArchivePath=Join-Path ([IO.Path]::GetTempPath()) ('launcher-live-log-'+[guid]::NewGuid().ToString('N')+'.txt')
     $Ui.LogArchiveWriter=[IO.StreamWriter]::new($Ui.LogArchivePath,$false,[Text.UTF8Encoding]::new($false))
-    $Ui.ConfigPath=Join-Path $Ui.Directory 'config.ini'
+    $Ui.ConfigPath=(Get-LauncherConfigPath $Ui.Directory)
     $form=New-Object Windows.Forms.Form;$Ui.Form=$form
     $form.Text='launcher';$form.StartPosition='CenterScreen';$form.Size=[Drawing.Size]::new(1160,900);$form.MinimumSize=[Drawing.Size]::new(950,750)
     $form.Font=[Drawing.Font]::new('Segoe UI',10);$form.BackColor=[Drawing.Color]::White
@@ -9273,8 +9563,8 @@ try {[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)}catch{}
 $runDirectory = $null
 $runMutex=$null; $runHeld=$false; $runPaths=$null
 try {
-    $configPath = Join-Path ([IO.Path]::GetDirectoryName($env:LAUNCHER_FLOW_FILE)) 'config.ini'
-    $runPaths=Get-LauncherRunPaths ([IO.Path]::GetDirectoryName($configPath))
+    $configPath = (Get-LauncherConfigPath ([IO.Path]::GetDirectoryName($env:LAUNCHER_FLOW_FILE)))
+    $runPaths=Get-LauncherRunPaths ((Get-LauncherConfigRoot $configPath))
     $runMutex=New-Object Threading.Mutex $false,$runPaths.MutexName
     try {$runHeld=$runMutex.WaitOne(0)}catch [Threading.AbandonedMutexException]{$runHeld=$true}
     if(-not $runHeld){throw 'The tool is already running from this folder.'}
@@ -9293,10 +9583,10 @@ try {
         Invoke-LauncherGeneralReset
         exit 0
     }
-    Assert-LauncherResetNotPending ([IO.Path]::GetDirectoryName($configPath))
+    Assert-LauncherResetNotPending ((Get-LauncherConfigRoot $configPath))
     $Config = Read-FlowConfig -Path $configPath
     $Config.StopFilePath=Join-Path $runDirectory 'stop.request'
-    $Config.RestoreBackupPath=Resolve-LauncherRecoverySource -Settings $Config -Directory ([IO.Path]::GetDirectoryName($configPath)) -CheckClosed
+    $Config.RestoreBackupPath=Resolve-LauncherRecoverySource -Settings $Config -Directory ((Get-LauncherConfigRoot $configPath)) -CheckClosed
     $launcher = [IO.File]::ReadAllText($env:LAUNCHER_FLOW_FILE)
     $marker = ':LAUNCHER_' + 'POWERSHELL'
     $source = $launcher.Substring($launcher.LastIndexOf($marker) + $marker.Length)
