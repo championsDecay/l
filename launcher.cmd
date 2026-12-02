@@ -90,18 +90,67 @@ function Apply-LauncherBackupConfig {
     Write-Host "LDPlayer $Id : template settings applied to its live config before backup."
 }
 
+function Get-LauncherManagerDirectories {
+    param($Settings)
+    $install=[IO.Path]::GetFullPath($Settings.LdPlayerInstallPath).TrimEnd('\','/')
+    $candidates=@($install,(Join-Path ([IO.Path]::GetDirectoryName($install)) 'ldmutiplayer'),(Join-Path ([IO.Path]::GetDirectoryName($install)) 'ldmultiplayer'))
+    foreach($process in @(Get-Process -Name dnmultiplayer,dnmultiplayerex,ldmultiplayer -ErrorAction SilentlyContinue)){
+        try{if(-not $process.Path){throw 'Cannot verify the Multi-instance Manager installation path.'};$candidates+=[IO.Path]::GetDirectoryName($process.Path)}finally{$process.Dispose()}
+    }
+    foreach($folder in @($candidates|Sort-Object -Unique)){
+        if([IO.Path]::GetFullPath($folder).TrimEnd('\','/') -ieq $install){$folder;continue}
+        $mapping=Join-Path $folder 'pathconfig.ini'
+        if(-not [IO.File]::Exists($mapping)){continue}
+        foreach($line in [IO.File]::ReadAllLines($mapping)){
+            if($line -match '^\s*player9\s*=\s*(.+?)\s*$'){
+                $player=[Environment]::ExpandEnvironmentVariables($Matches[1].Trim('"'))
+                if([IO.Path]::GetFullPath($player).TrimEnd('\','/') -ieq $install){$folder}
+                break
+            }
+        }
+    }
+}
+
+function Close-LauncherMultiInstanceManagers {
+    param([string[]]$Directories)
+    $deadline=[datetime]::UtcNow.AddSeconds(10);$reported=$false
+    do{
+        $pending=0
+        foreach($process in @(Get-Process -Name dnmultiplayer,dnmultiplayerex,ldmultiplayer -ErrorAction SilentlyContinue)){
+            try{
+                if(-not $process.Path){throw 'Cannot verify the Multi-instance Manager installation path. Global settings were not applied.'}
+                $folder=[IO.Path]::GetDirectoryName($process.Path)
+                if($Directories -inotcontains $folder){continue}
+                $pending++
+                if(-not $reported){Write-Host 'Closing Multi-instance Manager before applying global settings...';$reported=$true}
+                $null=$process.CloseMainWindow()
+            }finally{$process.Dispose()}
+        }
+        if(-not $pending){return}
+        if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped while closing Multi-instance Manager.')}
+        Start-Sleep -Milliseconds 250
+    }while([datetime]::UtcNow -lt $deadline)
+    throw 'Multi-instance Manager has not closed. Global settings were not changed; close the manager and start the tool again.'
+}
+
 function Apply-LauncherGlobalLdConfig {
     param($Settings=$Config)
     $inventory=Get-BootInventory $Settings
     if(@($inventory.Values|Where-Object{$_.ProcessId -gt 0 -or $_.AndroidStarted -or $_.UiProcessId -gt 0 -or $_.VmProcessId -gt 0}).Count){Write-Host 'Global LDPlayer settings unchanged: an emulator is running.';return}
     Assert-AllBackupEmulatorsClosed $Settings
     $template=Read-LauncherLdConfigTemplate $Settings 'leidians.config'
-    $path=Join-Path $Settings.LdPlayerInstallPath 'vms\config\leidians.config'
-    $current=if([IO.File]::Exists($path)){ConvertFrom-Json ([IO.File]::ReadAllText($path))}else{[pscustomobject]@{}}
-    foreach($property in $template.PSObject.Properties){$current|Add-Member NoteProperty $property.Name $property.Value -Force}
-    Assert-AllBackupEmulatorsClosed $Settings
-    Set-LauncherLdConfigFile $path $current
-    Write-Host 'Global LDPlayer settings applied from config\leidians.config.'
+    $directories=@(Get-LauncherManagerDirectories $Settings|Sort-Object -Unique)
+    Close-LauncherMultiInstanceManagers $directories
+    foreach($folder in $directories){
+        $path=Join-Path $folder 'vms\config\leidians.config'
+        if(-not [IO.Directory]::Exists([IO.Path]::GetDirectoryName($path))){throw 'The global LDPlayer config directory is missing.'}
+        $current=if([IO.File]::Exists($path)){ConvertFrom-Json ([IO.File]::ReadAllText($path))}else{[pscustomobject]@{}}
+        foreach($property in $template.PSObject.Properties){$current|Add-Member NoteProperty $property.Name $property.Value -Force}
+        Assert-AllBackupEmulatorsClosed $Settings
+        Close-LauncherMultiInstanceManagers $directories
+        Set-LauncherLdConfigFile $path $current
+        Write-Host "Global LDPlayer settings applied: $path"
+    }
 }
 
 function Get-LauncherLdConfigDefaults {
