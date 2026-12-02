@@ -54,7 +54,7 @@
                 if (-not [IO.File]::Exists($config)) {
                     Invoke-WebRequest -UseBasicParsing -Uri ($baseUrl + '/config.example.ini' + $downloadQuery) -Headers $downloadHeaders -OutFile (Join-Path $stage 'config.ini') -TimeoutSec 60
                 }
-                foreach($templateName in @('leidian0.config','leidians.config')){
+                foreach($templateName in @('leidian0-template-1.config','leidian0-template-2.config','leidians-template-1.config','leidians-template-2.config')){
                     $templateTarget=Join-Path $configFolder $templateName
                     if(-not [IO.File]::Exists($templateTarget)){
                         $templateDownload=Join-Path $stage $templateName
@@ -86,7 +86,7 @@
                     [IO.File]::Replace($download, $launcher, (Join-Path $stage 'previous.cmd'))
                 }
             } else { [IO.File]::Move($download, $launcher) }
-            foreach($templateName in @('leidian0.config','leidians.config')){
+            foreach($templateName in @('leidian0-template-1.config','leidian0-template-2.config','leidians-template-1.config','leidians-template-2.config')){
                 $templateDownload=Join-Path $stage $templateName;$templateTarget=Join-Path $configFolder $templateName
                 if([IO.File]::Exists($templateDownload) -and -not [IO.File]::Exists($templateTarget)){[IO.File]::Move($templateDownload,$templateTarget)}
             }
