@@ -21,7 +21,30 @@ powershell.exe -NoProfile -STA -NonInteractive %flowWindow% -Command "$content =
 set "flowExit=%ERRORLEVEL%"
 if not "%flowExit%"=="0" pause
 exit /b %flowExit%
-:LAUNCHER_POWERSHELLfunction Test-LauncherServerGroupId {
+:LAUNCHER_POWERSHELLfunction Add-LauncherCloudflareToggle {
+    param($Panel)
+    $Panel.RowCount++
+    foreach($control in @($Panel.Controls|Sort-Object {$Panel.GetPositionFromControl($_).Row} -Descending)){
+        $position=$Panel.GetPositionFromControl($control)
+        $Panel.SetCellPosition($control,[Windows.Forms.TableLayoutPanelCellPosition]::new($position.Column,$position.Row+1))
+    }
+    $toggle=New-LauncherCloudflareToggle;$Panel.Controls.Add($toggle,0,0)
+    return $toggle
+}
+function Test-LauncherCloudflareEnabled {
+    param($Settings=$Config)
+    if([string]::IsNullOrWhiteSpace([string]$Settings.EnableCloudflare)){return $true}
+    $value=0
+    if(-not [int]::TryParse([string]$Settings.EnableCloudflare,[ref]$value) -or $value -notin @(0,1)){throw 'EnableCloudflare must be 0 (off) or 1 (on).'}
+    return ($value -eq 1)
+}
+function New-LauncherCloudflareToggle {
+    $toggle=New-Object Windows.Forms.CheckBox
+    $toggle.Text='Enable Cloudflare VPN';$toggle.AutoSize=$true;$toggle.Checked=$true
+    $toggle.Margin=[Windows.Forms.Padding]::new(3,3,3,8)
+    return $toggle
+}
+function Test-LauncherServerGroupId {
     param($Settings,[int]$Id)
     if(-not $Settings.LauncherServerGroup){return $true}
     if($Settings.LauncherGroupIds -contains $Id){return $true}
@@ -790,6 +813,7 @@ function Get-LauncherDefaultConfigValues {
         'ResetInstanceCount'='20'
         'SkipRepairNextStart'='0'
         'GroupServerLink'=''
+        'EnableCloudflare'='1'
     }
 }
 
@@ -3882,6 +3906,7 @@ function Read-FlowConfig {
     if(-not [int]::TryParse([string]$values.InstancesPerRow,[ref]$columns) -or $columns -lt 1 -or $columns -gt 50){throw 'InstancesPerRow must be a whole number from 1 to 50.'}
     $values.InstancesPerRow=$columns
     Assert-LauncherEndpointProxy ([string]$values.RobloxEndpointProxy)
+    $values.EnableCloudflare=[int](Test-LauncherCloudflareEnabled $values)
     $values.ConfigFilePath=[IO.Path]::GetFullPath($Path)
     
     if ($seen.ContainsKey('LdConsolePath') -and -not $seen.ContainsKey('LdPlayerInstallPath')) {
@@ -4587,6 +4612,7 @@ function Wait-FlowPause {
 
 function Ensure-SessionVpn {
     param([switch]$Force)
+    if(-not (Test-LauncherCloudflareEnabled)){return}
     if(-not $Force -and $script:AppDataBootIdentity -gt 0 -and $script:VpnVerifiedBoot -eq $script:AppDataBootIdentity){return}
     $script:RecoveryScope='VPN'
     Ensure-CloudflareConnected
@@ -5515,6 +5541,7 @@ function Test-EmulatorResponsive {
 
 
 function Ensure-CloudflareConnected {
+    if(-not (Test-LauncherCloudflareEnabled)){return}
     $attempt=0
     while ($true) {
         $attempt++
@@ -7139,7 +7166,7 @@ function Confirm-RequiredEmulatorApps {
     Confirm-NoRootAdb -BootIdentity $BootIdentity
     if($script:PendingInstanceReplacement){Request-NoRootReplacement 'An instance replacement is already pending.'}
     $required=@($Config.GamePackages)
-    if(-not $script:NoRootMaintenance){$required=@($CloudflarePackage)+$required}
+    if(-not $script:NoRootMaintenance -and (Test-LauncherCloudflareEnabled)){$required=@($CloudflarePackage)+$required}
     $key="$BootIdentity|$($required -join ',')"
     if($script:RequiredAppsCheckedKey -ceq $key){return}
     if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped during package verification.')}
@@ -8902,7 +8929,7 @@ function Read-LauncherUiSettings {
         'Scheduled restart and shutdown'=@('AutoRestartHours','PostSyncDelay')
         'Game monitoring'=@('RobloxEndpointProxy','MonitorGame','GameReadyLogMarker','LogSnapshotLdPlayerId')
     }
-    $hidden=@('GroupServerLink','PollInterval','MinCheckDelay','RobloxEndpointProxy','LogSnapshotLdPlayerId','GameReadyLogMarker','PackageCheckFailuresBeforeRestart','PackageCheckRetryDelay','ResetInstanceCount','RestoreBackupFile','RecoveryMode','RecoveryTemplateId','SkipRepairNextStart','ServerLink','GameOpenTimeoutLimit','PackageCheckRecoveryCyclesBeforeRestore','MaxInstanceLaunchAttempts')
+    $hidden=@('EnableCloudflare','GroupServerLink','PollInterval','MinCheckDelay','RobloxEndpointProxy','LogSnapshotLdPlayerId','GameReadyLogMarker','PackageCheckFailuresBeforeRestart','PackageCheckRetryDelay','ResetInstanceCount','RestoreBackupFile','RecoveryMode','RecoveryTemplateId','SkipRepairNextStart','ServerLink','GameOpenTimeoutLimit','PackageCheckRecoveryCyclesBeforeRestore','MaxInstanceLaunchAttempts')
     $visible=@($values.Keys|Where-Object{$_ -notin $hidden -and $_ -notmatch '^ServerLink\.[1-9][0-9]*$'})
     $settingNames=New-Object 'System.Collections.Generic.List[string]';$assigned=@{}
     if($visible -contains 'ExcludedLdPlayerIds'){$settingNames.Add('ExcludedLdPlayerIds');$assigned['ExcludedLdPlayerIds']=$true}
@@ -8941,6 +8968,7 @@ function Read-LauncherUiSettings {
     $linkKeys=@($values.Keys|Where-Object{$_ -match '^ServerLink\.[1-9][0-9]*$'}|Sort-Object{[int]($_.Split('.')[1])})
     $links=if($linkKeys.Count){@($linkKeys|ForEach-Object{[string]$values[$_]})}else{@([string]$values.ServerLink)}
     $Ui.ServerLinks.Text=(@($links|Where-Object{$_ -and $_.Trim()}|ForEach-Object{$_.Trim()}) -join "`r`n")
+    if($Ui.EnableCloudflare){$Ui.EnableCloudflare.Checked=Test-LauncherCloudflareEnabled $values}
     if($Ui.GroupServerLink){$Ui.GroupServerLink.Text=[string]$values.GroupServerLink}
     $Ui.NextBatchInventory=[datetime]::MinValue
     if($Ui.EndpointProxy){$Ui.EndpointProxy.Text=[string]$values.RobloxEndpointProxy}
@@ -8994,6 +9022,7 @@ function Save-LauncherUiSettings {
     if($Ui.EndpointProxy){$values.RobloxEndpointProxy=$Ui.EndpointProxy.Text.Trim()}
     Assert-LauncherEndpointProxy ([string]$values.RobloxEndpointProxy)
     if($Ui.GroupServerLink){$values.GroupServerLink=$Ui.GroupServerLink.Text.Trim();Assert-LauncherGroupServerLink ([string]$values.GroupServerLink)}
+    if($Ui.EnableCloudflare){$values.EnableCloudflare=if($Ui.EnableCloudflare.Checked){'1'}else{'0'}}
     $links=@(Get-LauncherUiServerLinks)
     
     for($i=0;$i -lt $links.Count;$i++){$values['ServerLink.'+($i+1)]=$links[$i]}
@@ -9717,6 +9746,7 @@ function Update-LauncherUi {
     Set-LauncherUiProperty $Ui.Arrange Enabled (-not $resetBusy -and -not $Ui.ArrangeTask -and -not $forceBusy)
     if($Ui.ArrangeTask){Set-LauncherUiProperty $Ui.Reset Enabled $false;$canStart=$false}
     Set-LauncherUiProperty $Ui.Start Enabled ([bool]$canStart)
+    if($Ui.EnableCloudflare){Set-LauncherUiProperty $Ui.EnableCloudflare Enabled ([bool]$canStart)}
     if($Ui.GroupServerLink){Set-LauncherUiProperty $Ui.GroupServerLink ReadOnly ([bool]($busy -or $forceBusy -or $Ui.ExportTask -or $Ui.ImportTask))}
     if($Ui.ServerGroup){Set-LauncherUiProperty $Ui.ServerGroup Enabled ([bool]$canStart);if($canStart){Update-LauncherServerGroupChoices}}
     $status=if($forceBusy){$(if($Ui.CloseCancelRequested){'Cancelling instance shutdown - waiting for the current safe step...'}elseif($Ui.ForceCloseTask){if($Ui.CloseInstances){'Closing apps and running LDPlayer instances...'}else{'Force closing LDPlayer processes...'}}else{'Waiting for current operations to stop before closing LDPlayer...'})}elseif($Ui.StopPending -and $busy){'Stopping - waiting for the current operation to finish...'}elseif($resetBusy){'Resetting emulators - settings are locked'}elseif($busy){'Running - settings are locked'}else{'Stopped - settings can be changed'}
@@ -9913,6 +9943,7 @@ function Show-LauncherUi {
     $proxyLabel=New-Object Windows.Forms.Label;$proxyLabel.Text='Roblox endpoint proxy (optional): login:password@hostname:port';$proxyLabel.AutoSize=$true;$proxyLabel.Margin=[Windows.Forms.Padding]::new(3,3,3,5);$linkPanel.Controls.Add($proxyLabel,0,3)
     $groupLinkLabel=New-Object Windows.Forms.Label;$groupLinkLabel.Text='Server link for selected group';$groupLinkLabel.AutoSize=$true;$groupLinkLabel.Margin=[Windows.Forms.Padding]::new(3,8,3,3);$linkPanel.Controls.Add($groupLinkLabel,0,4)
     $groupLinkInput=New-Object Windows.Forms.TextBox;$Ui.GroupServerLink=$groupLinkInput;$groupLinkInput.Dock='Top';$groupLinkInput.MaxLength=8192;$groupLinkInput.Margin=[Windows.Forms.Padding]::new(3,3,3,8);$linkPanel.Controls.Add($groupLinkInput,0,5)
+    $Ui.EnableCloudflare=Add-LauncherCloudflareToggle $linkPanel
     $settingsLayout.Controls.Add($linkPanel,0,0);$settingsLayout.Controls.Add($grid,0,1)
     $linksInput.Add_TextChanged({Update-LauncherUiInputSizes -Part Links});$linksInput.Add_SizeChanged({Update-LauncherUiInputSizes -Part Links})
     $grid.Add_CellDoubleClick({param($sender,$event) if($event.RowIndex -ge 0 -and $event.ColumnIndex -eq 1 -and -not $Ui.Settings.ReadOnly){$null=$Ui.Settings.BeginEdit($true)}})
