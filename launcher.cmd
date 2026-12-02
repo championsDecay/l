@@ -4188,6 +4188,11 @@ function Set-BootRequestPhase {
 
 function Get-LoadingLimitPolicy {
     param($Settings,$Inventory=$null)
+    if($Settings.LauncherServerGroup){
+        $count=[math]::Max(1,@($Settings.LdPlayerIds|Sort-Object -Unique).Count)
+        $running=0;if($null -ne $Inventory){$running=@($Inventory.Values|Where-Object{$_.ProcessId -gt 0 -or $_.AndroidStarted}).Count}
+        return @{Limit=$count;RunningCount=$running;Threshold=0;LowLimit=$count;HighLimit=$count;WorkerCapacity=$count;Dynamic=$false}
+    }
     $low=[math]::Max(1,[int]$Settings.MaxLoadingInstances);$high=$low;$threshold=0
     if($Settings.MaxLoadingInstancesAboveThreshold){$high=[math]::Max(1,[int]$Settings.MaxLoadingInstancesAboveThreshold)}
     if($Settings.LoadingInstanceThreshold){$threshold=[math]::Max(0,[int]$Settings.LoadingInstanceThreshold)}
@@ -4411,7 +4416,7 @@ function Update-BootScheduler {
     if($Scheduler.Active.Count -ge $policy.Limit){return}
     $Scheduler.InitialPending=@($Scheduler.InitialPending|Where-Object{$inventory.ContainsKey($_)})
     $loading=New-Object 'System.Collections.Generic.HashSet[int]'
-    foreach ($row in $inventory.Values) { if ($row.ProcessId -gt 0 -and -not $row.AndroidStarted) { $null=$loading.Add([int]$row.Id) } }
+    foreach ($row in $inventory.Values) { if ($row.ProcessId -gt 0 -and -not $row.AndroidStarted -and (-not $settings.LauncherServerGroup -or $settings.LdPlayerIds -contains [int]$row.Id)) { $null=$loading.Add([int]$row.Id) } }
     foreach ($id in $Scheduler.Active.Keys) { $null=$loading.Add([int]$id) }
     
     $candidates=@($waiting|Where-Object{$inventory.ContainsKey($_) -and ($loading.Count -lt $policy.Limit -or $loading.Contains([int]$_))})
@@ -4492,7 +4497,8 @@ function Invoke-ReservedEmulatorLaunch {
     while($true){
     
     Wait-LoadingActionPermission
-    $mutex = New-Object Threading.Mutex $false, $LaunchMutexName
+    $launchMutex=if($Config.LauncherServerGroup){$LaunchMutexName+'-Group-'+$InstanceIndex}else{$LaunchMutexName}
+    $mutex = New-Object Threading.Mutex $false, $launchMutex
     $held = $false
     try {
         while (-not $held) {
@@ -4501,7 +4507,7 @@ function Invoke-ReservedEmulatorLaunch {
         }
         $spacing = $Config.InstanceLaunchDelay
         if ($Relaunch) { $spacing = $Config.InstanceRelaunchDelay }
-        if (Test-Path -LiteralPath $LaunchStateFile) {
+        if (-not $Config.LauncherServerGroup -and (Test-Path -LiteralPath $LaunchStateFile)) {
             $lastTicks = [long]([IO.File]::ReadAllText($LaunchStateFile))
             $last = [datetime]::new($lastTicks, [DateTimeKind]::Utc)
             $delay = $spacing - ([datetime]::UtcNow - $last).TotalSeconds
@@ -4538,7 +4544,7 @@ function Invoke-ReservedEmulatorLaunch {
         $script:CloudflareUidCacheTicks=0
         try { Invoke-Ld -Arguments @('launch', '--index', "$InstanceIndex") | Out-Null }
         catch [TimeoutException] {Register-FlowStageTimeout -Stage Instance;throw}
-        finally { [IO.File]::WriteAllText($LaunchStateFile, ([datetime]::UtcNow.Ticks).ToString()) }
+        finally { if(-not $Config.LauncherServerGroup){[IO.File]::WriteAllText($LaunchStateFile, ([datetime]::UtcNow.Ticks).ToString())} }
         return
     }
     finally {
