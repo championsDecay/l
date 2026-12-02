@@ -37,7 +37,11 @@
             $stage = Join-Path $directory ('.download-' + [guid]::NewGuid().ToString('N'))
             $null = [IO.Directory]::CreateDirectory($stage)
             $launcher = Join-Path $directory 'launcher.cmd'
-            $config = Join-Path $directory 'config.ini'
+            $configFolder=Join-Path $directory 'config'
+            $null=[IO.Directory]::CreateDirectory($configFolder)
+            $config = Join-Path $configFolder 'config.ini'
+            $legacyConfig=Join-Path $directory 'config.ini'
+            if(-not [IO.File]::Exists($config) -and [IO.File]::Exists($legacyConfig)){[IO.File]::Move($legacyConfig,$config)}
             $download = Join-Path $stage 'launcher.cmd'
             Write-Host 'Downloading the latest tool from GitHub...'
             $oldProtocol = [Net.ServicePointManager]::SecurityProtocol
@@ -45,12 +49,19 @@
                 [Net.ServicePointManager]::SecurityProtocol = $oldProtocol -bor [Net.SecurityProtocolType]::Tls12
                 $downloadQuery = '?launcher=' + [guid]::NewGuid().ToString('N')
                 $downloadHeaders = @{'Cache-Control'='no-cache';'Pragma'='no-cache'}
-                Invoke-WebRequest -UseBasicParsing -Uri ($baseUrl + '/launcher.cmd') -OutFile $download -TimeoutSec 60
                 Invoke-WebRequest -UseBasicParsing -Uri ($baseUrl + '/launcher.cmd' + $downloadQuery) -Headers $downloadHeaders -OutFile $download -TimeoutSec 60
                 
                 if (-not [IO.File]::Exists($config)) {
-                    Invoke-WebRequest -UseBasicParsing -Uri ($baseUrl + '/config.example.ini') -OutFile (Join-Path $stage 'config.ini') -TimeoutSec 60
                     Invoke-WebRequest -UseBasicParsing -Uri ($baseUrl + '/config.example.ini' + $downloadQuery) -Headers $downloadHeaders -OutFile (Join-Path $stage 'config.ini') -TimeoutSec 60
+                }
+                foreach($templateName in @('leidian0.config','leidians.config')){
+                    $templateTarget=Join-Path $configFolder $templateName
+                    if(-not [IO.File]::Exists($templateTarget)){
+                        $templateDownload=Join-Path $stage $templateName
+                        Invoke-WebRequest -UseBasicParsing -Uri ($baseUrl+'/config/'+$templateName+$downloadQuery) -Headers $downloadHeaders -OutFile $templateDownload -TimeoutSec 60
+                        $templateValue=ConvertFrom-Json ([IO.File]::ReadAllText($templateDownload))
+                        if(-not $templateValue -or $templateValue -is [array] -or $templateValue -is [string]){throw 'GitHub returned an invalid LDPlayer config template.'}
+                    }
                 }
             } finally { [Net.ServicePointManager]::SecurityProtocol = $oldProtocol }
             $content = [IO.File]::ReadAllText($download)
@@ -75,6 +86,10 @@
                     [IO.File]::Replace($download, $launcher, (Join-Path $stage 'previous.cmd'))
                 }
             } else { [IO.File]::Move($download, $launcher) }
+            foreach($templateName in @('leidian0.config','leidians.config')){
+                $templateDownload=Join-Path $stage $templateName;$templateTarget=Join-Path $configFolder $templateName
+                if([IO.File]::Exists($templateDownload) -and -not [IO.File]::Exists($templateTarget)){[IO.File]::Move($templateDownload,$templateTarget)}
+            }
         } finally {
             if ($runHeld) { $runMutex.ReleaseMutex() }
             $runMutex.Dispose()
