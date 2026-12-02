@@ -21,32 +21,78 @@ powershell.exe -NoProfile -STA -NonInteractive %flowWindow% -Command "$content =
 set "flowExit=%ERRORLEVEL%"
 if not "%flowExit%"=="0" pause
 exit /b %flowExit%
-:LAUNCHER_POWERSHELLfunction Update-LauncherServerGroupChoices {
-    if(-not $Ui.ServerGroup -or -not $Ui.ServerGroup.Enabled){return}
-    $links=@($Ui.ServerLinks.Text -split '\r?\n'|Where-Object{-not [string]::IsNullOrWhiteSpace($_)});$selected=[int]$Ui.ServerGroup.SelectedIndex
-    $choices=@('All server links')+@(for($i=1;$i -le $links.Count;$i++){"Server link $i"})
-    if(($choices -join '|') -ceq (($Ui.ServerGroup.Items|ForEach-Object{[string]$_}) -join '|')){return}
-    $Ui.ServerGroup.BeginUpdate()
-    try{$Ui.ServerGroup.Items.Clear();$Ui.ServerGroup.Items.AddRange([object[]]$choices);$Ui.ServerGroup.SelectedIndex=if($selected -ge 0 -and $selected -lt $choices.Count){$selected}else{0}}
-    finally{$Ui.ServerGroup.EndUpdate()}
-}
-function Get-AllLauncherPendingReplacements {
-    param($Settings)
-    $paths=Get-InstanceReplacementPaths $Settings
-    if(-not $paths -or -not [IO.Directory]::Exists($paths.State)){return @()}
-    foreach($file in @(Get-ChildItem -LiteralPath $paths.State -Filter 'replacement-*.json' -File)){
-        $entry=ConvertFrom-Json ([IO.File]::ReadAllText($file.FullName))
-        if($entry.Kind -cne 'InstanceReplacement' -or $entry.OldId -le 0 -or $entry.NewId -le $entry.OldId -or $file.Name -cne "replacement-$($entry.OldId).json"){throw 'An instance replacement journal is invalid; replacement was postponed.'}
-        if(Test-InstanceReplacementPending $entry){$entry}
-    }
-}
-function Test-LauncherServerGroupId {
+:LAUNCHER_POWERSHELLfunction Test-LauncherServerGroupId {
     param($Settings,[int]$Id)
     if(-not $Settings.LauncherServerGroup){return $true}
     if($Settings.LauncherGroupIds -contains $Id){return $true}
     if($Settings.ExcludedLdPlayerIds -contains $Id){return $false}
     $origin=Get-InstanceReplacementOrigin $Id (Read-InstanceReplacementHistory $Settings)
     return ($Settings.LauncherGroupOrigins -contains $origin)
+}
+function Get-LauncherBatchNativeListing {
+    param($Settings)
+    $info=[Diagnostics.ProcessStartInfo]::new();$info.FileName=$Settings.LdConsolePath;$info.Arguments='list2';$info.UseShellExecute=$false;$info.CreateNoWindow=$true;$info.RedirectStandardOutput=$true;$info.RedirectStandardError=$true
+    $process=[Diagnostics.Process]::new();$process.StartInfo=$info
+    try{
+        if(-not $process.Start()){throw 'Could not read the emulator list.'}
+        $stdout=$process.StandardOutput.ReadToEndAsync();$stderr=$process.StandardError.ReadToEndAsync()
+        if(-not $process.WaitForExit(5000)){throw 'Emulator list took too long; group selection will retry.'}
+        if(-not [Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($stdout,$stderr),1000) -or $process.ExitCode -ne 0){throw 'Could not read the emulator list.'}
+        if($stdout.Result -notmatch '(?m)^\d+,[^\r\n]*,'){throw 'LDPlayer returned no usable emulator list.'}
+        return $stdout.Result
+    }finally{try{if(-not $process.HasExited){$process.Kill()}}catch{};$process.Dispose()}
+}
+function New-LauncherServerGroupControl {
+    $selector=New-Object Windows.Forms.ComboBox
+    $selector.DropDownStyle='DropDownList';$selector.Size=[Drawing.Size]::new(150,30);$selector.Margin=[Windows.Forms.Padding]::new(0,9,8,4)
+    $selector.AccessibleName='Emulator batch';$selector.Items.Add('All emulators')|Out-Null;$selector.SelectedIndex=0
+    return $selector
+}
+function Get-LauncherBatchAssignments {
+    param($Settings)
+    $size=0
+    if(-not [int]::TryParse([string]$Settings.EmulatorsPerServerLink,[ref]$size) -or $size -lt 1 -or $size -gt 1000){throw 'EmulatorsPerServerLink must be a whole number from 1 to 1000.'}
+    $all=$Settings.Clone();$all.LauncherServerGroup=0
+    $finishing=@(Get-AllLauncherPendingReplacements $all|Where-Object{$_.Phase -in @('Installed','Ready') -and $all.ExcludedLdPlayerIds -notcontains [int]$_.NewId}|ForEach-Object{[int]$_.OldId})
+    $all.LdPlayerIds=@(Get-SelectedLdPlayerIds $all|Where-Object{$all.ExcludedLdPlayerIds -notcontains [int]$_ -or $finishing -contains [int]$_})
+    $history=Read-InstanceReplacementHistory $all
+    $position=0;$positions=@{}
+    foreach($id in @($all.LdPlayerIds|Sort-Object -Unique|Sort-Object {Get-InstanceReplacementOrigin ([int]$_) $history})){
+        $origin=Get-InstanceReplacementOrigin ([int]$id) $history
+        if(-not $positions.ContainsKey($origin)){$positions[$origin]=$position;$position++}
+        [pscustomobject]@{InstanceId=[int]$id;GroupNumber=(1+[int][math]::Floor($positions[$origin]/[double]$size))}
+    }
+}
+function Assert-LauncherGroupServerLink {
+    param([string]$Link,[switch]$Required)
+    if([string]::IsNullOrWhiteSpace($Link)){if($Required){throw 'Enter a group server link before starting a selected group.'};return}
+    $uri=$null
+    if(-not [Uri]::TryCreate($Link,[UriKind]::Absolute,[ref]$uri) -or $uri.Scheme -ne 'https' -or $Link -match '[\r\n]'){throw 'The group server link must be one complete https link.'}
+}
+function Initialize-LauncherServerGroup {
+    param($Settings,[string]$Selection=$env:LAUNCHER_SERVER_LINK_GROUP)
+    if([string]::IsNullOrWhiteSpace($Selection) -or $Selection -eq '0'){return}
+    $number=0
+    if(-not [int]::TryParse($Selection,[ref]$number) -or $number -lt 1){throw 'Choose a valid emulator group or All emulators.'}
+    Assert-LauncherGroupServerLink ([string]$Settings.GroupServerLink) -Required
+    $assignments=@(Get-LauncherBatchAssignments $Settings|Where-Object{$_.GroupNumber -eq $number})
+    if(-not $assignments.Count){throw "Group $number has no available, included emulators. Refresh the group selection."}
+    $history=Read-InstanceReplacementHistory $Settings
+    $Settings.LauncherGroupIds=@($assignments|ForEach-Object{[int]$_.InstanceId})
+    $Settings.LauncherGroupOrigins=@($Settings.LauncherGroupIds|ForEach-Object{Get-InstanceReplacementOrigin $_ $history}|Sort-Object -Unique)
+    $Settings.LauncherServerGroup=$number;$Settings.LdPlayerIds=@($Settings.LauncherGroupIds)
+    Write-Host ("Group $number selected. Emulators: "+(($Settings.LauncherGroupIds|Sort-Object) -join ', ')+'. Using the group server link.')
+}
+function Get-LauncherBatchUiSettings {
+    $overrides=@{}
+    foreach($row in $Ui.Settings.Rows){if($row.Tag -in @('LdPlayerInstallPath','LdConsolePath','ExcludedLdPlayerIds','EmulatorsPerServerLink')){$overrides[[string]$row.Tag]=[string]$row.Cells[1].Value}}
+    $settings=Get-LauncherWindowLayoutSettings $Ui.ConfigPath $overrides
+    $values=Read-LauncherUiConfig $Ui.ConfigPath
+    $settings.EmulatorsPerServerLink=if($overrides.ContainsKey('EmulatorsPerServerLink')){$overrides.EmulatorsPerServerLink}else{$values.EmulatorsPerServerLink}
+    $hash=[Security.Cryptography.SHA256]::Create()
+    try{$digest=[BitConverter]::ToString($hash.ComputeHash([Text.Encoding]::UTF8.GetBytes([IO.Path]::GetFullPath($settings.LdPlayerInstallPath).ToLowerInvariant()))).Replace('-','').Substring(0,24)}finally{$hash.Dispose()}
+    $settings.RestoreStateDirectory=Join-Path (Get-LauncherConfigRoot $Ui.ConfigPath) ('restore\'+$digest)
+    return $settings
 }
 function Get-LauncherGroupWindowLayoutPlan {
     param([object[]]$Windows,$WorkArea,[int[]]$GroupIds=@())
@@ -68,27 +114,25 @@ function Get-LauncherGroupWindowLayoutPlan {
         }
     }
 }
-function Initialize-LauncherServerGroup {
-    param($Settings,[string]$Selection=$env:LAUNCHER_SERVER_LINK_GROUP)
-    if([string]::IsNullOrWhiteSpace($Selection) -or $Selection -eq '0'){return}
-    $number=0
-    if(-not [int]::TryParse($Selection,[ref]$number) -or $number -lt 1 -or $number -gt $Settings.ServerLinks.Count){throw 'The selected server-link group no longer exists. Choose a valid group or All server links.'}
-    $all=$Settings.Clone();$all.LauncherServerGroup=0
-    $finishing=@(Get-AllLauncherPendingReplacements $all|Where-Object{$_.Phase -in @('Installed','Ready') -and $all.ExcludedLdPlayerIds -notcontains [int]$_.NewId}|ForEach-Object{[int]$_.OldId})
-    $all.LdPlayerIds=@(Get-SelectedLdPlayerIds $all|Where-Object{$all.ExcludedLdPlayerIds -notcontains [int]$_ -or $finishing -contains [int]$_})
-    $assignments=@(Get-AllLauncherServerAssignments $all|Where-Object{$_.LinkNumber -eq $number})
-    if(-not $assignments.Count){throw "Server link $number has no available, included emulators."}
-    $history=Read-InstanceReplacementHistory $all
-    $Settings.LauncherGroupIds=@($assignments|ForEach-Object{[int]$_.InstanceId})
-    $Settings.LauncherGroupOrigins=@($Settings.LauncherGroupIds|ForEach-Object{Get-InstanceReplacementOrigin $_ $history}|Sort-Object -Unique)
-    $Settings.LauncherServerGroup=$number;$Settings.LdPlayerIds=@($Settings.LauncherGroupIds)
-    Write-Host ("Server link $number selected. Emulators: "+(($Settings.LauncherGroupIds|Sort-Object) -join ', ')+'. Other groups remain outside this run.')
+function Get-AllLauncherPendingReplacements {
+    param($Settings)
+    $paths=Get-InstanceReplacementPaths $Settings
+    if(-not $paths -or -not [IO.Directory]::Exists($paths.State)){return @()}
+    foreach($file in @(Get-ChildItem -LiteralPath $paths.State -Filter 'replacement-*.json' -File)){
+        $entry=ConvertFrom-Json ([IO.File]::ReadAllText($file.FullName))
+        if($entry.Kind -cne 'InstanceReplacement' -or $entry.OldId -le 0 -or $entry.NewId -le $entry.OldId -or $file.Name -cne "replacement-$($entry.OldId).json"){throw 'An instance replacement journal is invalid; replacement was postponed.'}
+        if(Test-InstanceReplacementPending $entry){$entry}
+    }
 }
-function New-LauncherServerGroupControl {
-    $selector=New-Object Windows.Forms.ComboBox
-    $selector.DropDownStyle='DropDownList';$selector.Size=[Drawing.Size]::new(150,30);$selector.Margin=[Windows.Forms.Padding]::new(0,9,8,4)
-    $selector.AccessibleName='Server-link group';$selector.Items.Add('All server links')|Out-Null;$selector.SelectedIndex=0
-    return $selector
+function Update-LauncherServerGroupChoices {
+    if(-not $Ui.ServerGroup -or -not $Ui.ServerGroup.Enabled){return}
+    Update-LauncherBatchInventory
+    $selected=[int]$Ui.ServerGroup.SelectedIndex
+    $choices=@('All emulators')+@(for($i=1;$i -le [int]$Ui.BatchGroupCount;$i++){"Group $i"})
+    if(($choices -join '|') -ceq (($Ui.ServerGroup.Items|ForEach-Object{[string]$_}) -join '|')){return}
+    $Ui.ServerGroup.BeginUpdate()
+    try{$Ui.ServerGroup.Items.Clear();$Ui.ServerGroup.Items.AddRange([object[]]$choices);$Ui.ServerGroup.SelectedIndex=if($selected -ge 0 -and $selected -lt $choices.Count){$selected}else{0}}
+    finally{$Ui.ServerGroup.EndUpdate()}
 }
 function Get-AllLauncherServerAssignments {
     param($Settings)
@@ -108,6 +152,30 @@ function Get-AllLauncherServerAssignments {
         }
     }
     return @($assigned.ToArray()|Sort-Object InstanceId)
+}
+function Update-LauncherBatchInventory {
+    if($Ui.BatchInventoryTask){
+        $task=$Ui.BatchInventoryTask
+        if(-not $task.Handle.IsCompleted){return}
+        try{
+            $entries=@($task.Worker.EndInvoke($task.Handle));if($task.Worker.HadErrors){throw $task.Worker.Streams.Error[0]}
+            $Ui.BatchGroupCount=if($entries.Count){[int]($entries|Measure-Object GroupNumber -Maximum).Maximum}else{0}
+            $Ui.BatchInventoryError=''
+        }catch{$Ui.BatchInventoryError=$_.Exception.Message}
+        finally{$task.Worker.Dispose();$Ui.BatchInventoryTask=$null}
+    }
+    try{$settings=Get-LauncherBatchUiSettings}catch{return}
+    $fingerprint=$settings|ConvertTo-Json -Compress
+    if($fingerprint -ceq $Ui.BatchInventoryFingerprint -and [datetime]::UtcNow -lt $Ui.NextBatchInventory){return}
+    $Ui.BatchInventoryFingerprint=$fingerprint;$Ui.NextBatchInventory=[datetime]::UtcNow.AddSeconds(15)
+    $names=@('Get-LauncherBatchAssignments','Get-LauncherBatchNativeListing','Get-SelectedLdPlayerIds','Get-AllLauncherPendingReplacements','Test-InstanceReplacementPending','Test-LauncherServerGroupId','Get-InstanceReplacementPaths','Get-LauncherConfigRoot','Read-InstanceReplacementHistory','Get-InstanceReplacementOrigin')
+    $definitions=foreach($name in $names){'function '+$name+" {`n"+(Get-Command $name -CommandType Function).Definition+"`n}"}
+    $worker=[Management.Automation.PowerShell]::Create()
+    try{
+        $code='param($Definitions,$Settings) $ErrorActionPreference="Stop"; . ([scriptblock]::Create($Definitions)); function Invoke-Ld {param($Arguments) Get-LauncherBatchNativeListing $Settings}; Get-LauncherBatchAssignments $Settings'
+        $null=$worker.AddScript($code).AddArgument(($definitions -join "`n")).AddArgument($settings)
+        $Ui.BatchInventoryTask=@{Worker=$worker;Handle=$worker.BeginInvoke()}
+    }catch{$worker.Dispose();$Ui.BatchInventoryError=$_.Exception.Message}
 }
 function Get-LauncherConfigRoot {
     param([string]$Path)
@@ -721,6 +789,7 @@ function Get-LauncherDefaultConfigValues {
         'InstancesPerRow'='10'
         'ResetInstanceCount'='20'
         'SkipRepairNextStart'='0'
+        'GroupServerLink'=''
     }
 }
 
@@ -3938,9 +4007,9 @@ function Get-SelectedLdPlayerIds {
 function Get-EmulatorServerAssignments {
     param($Settings)
     if(-not $Settings.LauncherServerGroup){return @(Get-AllLauncherServerAssignments $Settings)}
-    $index=[int]$Settings.LauncherServerGroup-1
+    Assert-LauncherGroupServerLink ([string]$Settings.GroupServerLink) -Required
     foreach($id in @($Settings.LdPlayerIds|Sort-Object -Unique)){
-        if(Test-LauncherServerGroupId $Settings ([int]$id)){[pscustomobject]@{InstanceId=[int]$id;ServerLink=$Settings.ServerLinks[$index];LinkNumber=($index+1)}}
+        if(Test-LauncherServerGroupId $Settings ([int]$id)){[pscustomobject]@{InstanceId=[int]$id;ServerLink=$Settings.GroupServerLink;LinkNumber=[int]$Settings.LauncherServerGroup}}
     }
 }
 
@@ -8827,7 +8896,7 @@ function Read-LauncherUiSettings {
         'Scheduled restart and shutdown'=@('AutoRestartHours','PostSyncDelay')
         'Game monitoring'=@('RobloxEndpointProxy','MonitorGame','GameReadyLogMarker','LogSnapshotLdPlayerId')
     }
-    $hidden=@('PollInterval','MinCheckDelay','RobloxEndpointProxy','LogSnapshotLdPlayerId','GameReadyLogMarker','PackageCheckFailuresBeforeRestart','PackageCheckRetryDelay','ResetInstanceCount','RestoreBackupFile','RecoveryMode','RecoveryTemplateId','SkipRepairNextStart','ServerLink','GameOpenTimeoutLimit','PackageCheckRecoveryCyclesBeforeRestore','MaxInstanceLaunchAttempts')
+    $hidden=@('GroupServerLink','PollInterval','MinCheckDelay','RobloxEndpointProxy','LogSnapshotLdPlayerId','GameReadyLogMarker','PackageCheckFailuresBeforeRestart','PackageCheckRetryDelay','ResetInstanceCount','RestoreBackupFile','RecoveryMode','RecoveryTemplateId','SkipRepairNextStart','ServerLink','GameOpenTimeoutLimit','PackageCheckRecoveryCyclesBeforeRestore','MaxInstanceLaunchAttempts')
     $visible=@($values.Keys|Where-Object{$_ -notin $hidden -and $_ -notmatch '^ServerLink\.[1-9][0-9]*$'})
     $settingNames=New-Object 'System.Collections.Generic.List[string]';$assigned=@{}
     if($visible -contains 'ExcludedLdPlayerIds'){$settingNames.Add('ExcludedLdPlayerIds');$assigned['ExcludedLdPlayerIds']=$true}
@@ -8866,6 +8935,8 @@ function Read-LauncherUiSettings {
     $linkKeys=@($values.Keys|Where-Object{$_ -match '^ServerLink\.[1-9][0-9]*$'}|Sort-Object{[int]($_.Split('.')[1])})
     $links=if($linkKeys.Count){@($linkKeys|ForEach-Object{[string]$values[$_]})}else{@([string]$values.ServerLink)}
     $Ui.ServerLinks.Text=(@($links|Where-Object{$_ -and $_.Trim()}|ForEach-Object{$_.Trim()}) -join "`r`n")
+    if($Ui.GroupServerLink){$Ui.GroupServerLink.Text=[string]$values.GroupServerLink}
+    $Ui.NextBatchInventory=[datetime]::MinValue
     if($Ui.EndpointProxy){$Ui.EndpointProxy.Text=[string]$values.RobloxEndpointProxy}
     $Ui.SkipRepair.Checked=($values.SkipRepairNextStart -eq '1')
     $count=20
@@ -8916,6 +8987,7 @@ function Save-LauncherUiSettings {
     }
     if($Ui.EndpointProxy){$values.RobloxEndpointProxy=$Ui.EndpointProxy.Text.Trim()}
     Assert-LauncherEndpointProxy ([string]$values.RobloxEndpointProxy)
+    if($Ui.GroupServerLink){$values.GroupServerLink=$Ui.GroupServerLink.Text.Trim();Assert-LauncherGroupServerLink ([string]$values.GroupServerLink)}
     $links=@(Get-LauncherUiServerLinks)
     
     for($i=0;$i -lt $links.Count;$i++){$values['ServerLink.'+($i+1)]=$links[$i]}
@@ -9521,6 +9593,7 @@ function Start-LauncherUiRun {
     $null=New-Item -ItemType Directory -Path $directory
     $mode=if($Operation -eq 'Reset'){'reset'}else{'worker'}
     $info=New-LauncherWorkerStartInfo -LauncherPath $Ui.LauncherPath -Directory $Ui.Directory -RunDirectory $directory -Mode $mode
+    if($Operation -eq 'Run' -and $Ui.ServerGroup -and $Ui.ServerGroup.SelectedIndex -gt 0){Assert-LauncherGroupServerLink ([string]$settings.GroupServerLink) -Required}
     $info.EnvironmentVariables['LAUNCHER_SERVER_LINK_GROUP']=if($Operation -eq 'Run' -and $Ui.ServerGroup){[string][math]::Max(0,$Ui.ServerGroup.SelectedIndex)}else{'0'}
     $process=New-Object Diagnostics.Process;$process.StartInfo=$info
     Initialize-LauncherOutputReader
@@ -9638,6 +9711,7 @@ function Update-LauncherUi {
     Set-LauncherUiProperty $Ui.Arrange Enabled (-not $resetBusy -and -not $Ui.ArrangeTask -and -not $forceBusy)
     if($Ui.ArrangeTask){Set-LauncherUiProperty $Ui.Reset Enabled $false;$canStart=$false}
     Set-LauncherUiProperty $Ui.Start Enabled ([bool]$canStart)
+    if($Ui.GroupServerLink){Set-LauncherUiProperty $Ui.GroupServerLink ReadOnly ([bool]($busy -or $forceBusy -or $Ui.ExportTask -or $Ui.ImportTask))}
     if($Ui.ServerGroup){Set-LauncherUiProperty $Ui.ServerGroup Enabled ([bool]$canStart);if($canStart){Update-LauncherServerGroupChoices}}
     $status=if($forceBusy){$(if($Ui.CloseCancelRequested){'Cancelling instance shutdown - waiting for the current safe step...'}elseif($Ui.ForceCloseTask){if($Ui.CloseInstances){'Closing apps and running LDPlayer instances...'}else{'Force closing LDPlayer processes...'}}else{'Waiting for current operations to stop before closing LDPlayer...'})}elseif($Ui.StopPending -and $busy){'Stopping - waiting for the current operation to finish...'}elseif($resetBusy){'Resetting emulators - settings are locked'}elseif($busy){'Running - settings are locked'}else{'Stopped - settings can be changed'}
     Set-LauncherUiProperty $Ui.Status Text $status
@@ -9824,13 +9898,15 @@ function Show-LauncherUi {
     $settingsLayout=New-Object Windows.Forms.TableLayoutPanel;$settingsLayout.Dock='Fill';$settingsLayout.ColumnCount=1;$settingsLayout.RowCount=2
     $null=$settingsLayout.ColumnStyles.Add([Windows.Forms.ColumnStyle]::new([Windows.Forms.SizeType]::Percent,100))
     $null=$settingsLayout.RowStyles.Add([Windows.Forms.RowStyle]::new([Windows.Forms.SizeType]::AutoSize));$null=$settingsLayout.RowStyles.Add([Windows.Forms.RowStyle]::new([Windows.Forms.SizeType]::Percent,100));$settingsTab.Controls.Add($settingsLayout)
-    $linkPanel=New-Object Windows.Forms.TableLayoutPanel;$linkPanel.Dock='Top';$linkPanel.AutoSize=$true;$linkPanel.ColumnCount=1;$linkPanel.RowCount=5
+    $linkPanel=New-Object Windows.Forms.TableLayoutPanel;$linkPanel.Dock='Top';$linkPanel.AutoSize=$true;$linkPanel.ColumnCount=1;$linkPanel.RowCount=7
     $null=$linkPanel.ColumnStyles.Add([Windows.Forms.ColumnStyle]::new([Windows.Forms.SizeType]::Percent,100))
     $linkLabel=New-Object Windows.Forms.Label;$linkLabel.Text='Server links';$linkLabel.AutoSize=$true;$linkPanel.Controls.Add($linkLabel,0,0)
     $linksInput=New-Object Windows.Forms.TextBox;$Ui.ServerLinks=$linksInput;$linksInput.Multiline=$true;$linksInput.AcceptsReturn=$true;$linksInput.WordWrap=$true;$linksInput.ScrollBars='Vertical';$linksInput.Dock='Top';$linksInput.Height=48;$linksInput.MaxLength=1048576;$linkPanel.Controls.Add($linksInput,0,1)
-    $linkCount=New-Object Windows.Forms.Label;$Ui.LinkCount=$linkCount;$linkCount.AutoSize=$true;$linkCount.Margin=[Windows.Forms.Padding]::new(3,3,3,10);$linkCount.ForeColor=[Drawing.Color]::FromArgb(153,169,190);$linkPanel.Controls.Add($linkCount,0,4)
+    $linkCount=New-Object Windows.Forms.Label;$Ui.LinkCount=$linkCount;$linkCount.AutoSize=$true;$linkCount.Margin=[Windows.Forms.Padding]::new(3,3,3,10);$linkCount.ForeColor=[Drawing.Color]::FromArgb(153,169,190);$linkPanel.Controls.Add($linkCount,0,6)
     $proxyInput=New-Object Windows.Forms.TextBox;$Ui.EndpointProxy=$proxyInput;$proxyInput.Dock='Top';$proxyInput.MaxLength=8192;$proxyInput.Margin=[Windows.Forms.Padding]::new(3,5,3,0);$linkPanel.Controls.Add($proxyInput,0,2)
     $proxyLabel=New-Object Windows.Forms.Label;$proxyLabel.Text='Roblox endpoint proxy (optional): login:password@hostname:port';$proxyLabel.AutoSize=$true;$proxyLabel.Margin=[Windows.Forms.Padding]::new(3,3,3,5);$linkPanel.Controls.Add($proxyLabel,0,3)
+    $groupLinkLabel=New-Object Windows.Forms.Label;$groupLinkLabel.Text='Server link for selected group';$groupLinkLabel.AutoSize=$true;$groupLinkLabel.Margin=[Windows.Forms.Padding]::new(3,8,3,3);$linkPanel.Controls.Add($groupLinkLabel,0,4)
+    $groupLinkInput=New-Object Windows.Forms.TextBox;$Ui.GroupServerLink=$groupLinkInput;$groupLinkInput.Dock='Top';$groupLinkInput.MaxLength=8192;$groupLinkInput.Margin=[Windows.Forms.Padding]::new(3,3,3,8);$linkPanel.Controls.Add($groupLinkInput,0,5)
     $settingsLayout.Controls.Add($linkPanel,0,0);$settingsLayout.Controls.Add($grid,0,1)
     $linksInput.Add_TextChanged({Update-LauncherUiInputSizes -Part Links});$linksInput.Add_SizeChanged({Update-LauncherUiInputSizes -Part Links})
     $grid.Add_CellDoubleClick({param($sender,$event) if($event.RowIndex -ge 0 -and $event.ColumnIndex -eq 1 -and -not $Ui.Settings.ReadOnly){$null=$Ui.Settings.BeginEdit($true)}})
@@ -9902,7 +9978,7 @@ function Show-LauncherUi {
         Read-LauncherUiSettings;Read-LauncherUiAccounts;Update-LauncherUi;$timer.Start()
         $null=$form.ShowDialog()
     }finally{
-        $timer.Stop();$timer.Dispose();if($Ui.EndpointTip){$Ui.EndpointTip.Dispose()};$form.Dispose()
+        if($Ui.BatchInventoryTask){$Ui.BatchInventoryTask.Worker.Stop();$Ui.BatchInventoryTask.Worker.Dispose();$Ui.BatchInventoryTask=$null};$timer.Stop();$timer.Dispose();if($Ui.EndpointTip){$Ui.EndpointTip.Dispose()};$form.Dispose()
         if($Ui.ArrangeTask){$Ui.ArrangeTask.Worker.Stop();$Ui.ArrangeTask.Worker.Dispose()}
         if($Ui.ForceCloseTask){$Ui.ForceCloseTask.Worker.Stop();$Ui.ForceCloseTask.Worker.Dispose()}
         if($Ui.LogArchiveWriter){$Ui.LogArchiveWriter.Dispose();[IO.File]::Delete($Ui.LogArchivePath)}
