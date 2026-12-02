@@ -132,11 +132,15 @@ function Get-LauncherConfigPath {
 }
 
 function Read-LauncherLdConfigTemplate {
-    param($Settings,[ValidateSet('leidian0.config','leidians.config')][string]$Name)
+    param($Settings,[ValidateSet('leidian0.config','leidians.config','leidian0-template-1.config','leidian0-template-2.config','leidians-template-1.config','leidians-template-2.config')][string]$Name)
+    $legacy=$Name -replace '-template-[12](?=\.config$)',''
+    if($Name -in @('leidian0.config','leidians.config')){$Name=$Name.Replace('.config','-template-1.config')}
     $folder=Join-Path (Get-LauncherConfigRoot $Settings.ConfigFilePath) 'config';$path=Join-Path $folder $Name
     if(-not [IO.File]::Exists($path)){
         $null=[IO.Directory]::CreateDirectory($folder)
-        $defaults=Get-LauncherLdConfigDefaults $Name
+        $legacyPath=Join-Path $folder $legacy
+        $defaults=if($Name -like '*-template-1.config' -and [IO.File]::Exists($legacyPath)){[IO.File]::ReadAllText($legacyPath)}else{Get-LauncherLdConfigDefaults $Name}
+        $null=ConvertFrom-Json $defaults
         Write-ReplacementTextFile $path $defaults $folder
     }
     $value=ConvertFrom-Json ([IO.File]::ReadAllText($path))
@@ -161,8 +165,29 @@ function Set-LauncherLdConfigFile {
 function Apply-LauncherBackupConfig {
     param($Settings,[int]$Id)
     if($Id -le 0){throw 'Backup settings cannot be applied to template 0.'}
-    Assert-AllBackupEmulatorsClosed $Settings
-    $template=Read-LauncherLdConfigTemplate $Settings 'leidian0.config'
+    Apply-LauncherInstanceConfig $Settings $Id 'leidian0-template-1.config' -BeforeBackup
+}
+
+function Assert-LauncherInstanceConfigClosed {
+    param($Settings,[int]$Id,[switch]$InventoryOnly)
+    $inventory=Get-BootInventory $Settings
+    if(-not $inventory.ContainsKey($Id)){throw "LDPlayer $Id is missing. Its settings were not changed."}
+    $entry=$inventory[$Id]
+    if($entry.ProcessId -gt 0 -or $entry.AndroidStarted -or $entry.UiProcessId -gt 0 -or $entry.VmProcessId -gt 0){throw "LDPlayer $Id must finish closing before its launch settings can change."}
+    if(-not $InventoryOnly -and $Id -gt 0 -and @(Get-ReplacementSourceHostProcesses -Settings $Settings -OldId $Id -Inventory $inventory).Count){throw "LDPlayer $Id still has a background process. Its launch settings were not changed."}
+}
+
+function Apply-LauncherLaunchConfig {
+    param($Settings=$Config,[int]$Id=$InstanceIndex)
+    $set=if($Settings.LauncherServerGroup){2}else{1}
+    Apply-LauncherInstanceConfig $Settings $Id "leidian0-template-$set.config"
+}
+
+function Apply-LauncherInstanceConfig {
+    param($Settings,[int]$Id,[string]$Name,[switch]$BeforeBackup)
+    if($Id -lt 0){throw 'Invalid emulator ID for settings.'}
+    if($BeforeBackup){Assert-AllBackupEmulatorsClosed $Settings}else{Assert-LauncherInstanceConfigClosed $Settings $Id}
+    $template=Read-LauncherLdConfigTemplate $Settings $Name
     $path=Join-Path $Settings.LdPlayerInstallPath "vms\config\leidian$Id.config"
     $current=ConvertFrom-Json ([IO.File]::ReadAllText($path))
     foreach($property in $template.PSObject.Properties){
@@ -174,9 +199,10 @@ function Apply-LauncherBackupConfig {
     }
     $current|Add-Member NoteProperty 'basicSettings.rootMode' $false -Force
     $current|Add-Member NoteProperty 'basicSettings.autoRun' $false -Force
-    Assert-AllBackupEmulatorsClosed $Settings
+    if($BeforeBackup){Assert-AllBackupEmulatorsClosed $Settings}else{Assert-LauncherInstanceConfigClosed $Settings $Id -InventoryOnly}
     Set-LauncherLdConfigFile $path $current
-    Write-Host "LDPlayer $Id : template settings applied to its live config before backup."
+    $phase=if($BeforeBackup){'backup'}else{'launch'}
+    Write-Host "LDPlayer $Id settings: $Name applied before $phase."
 }
 
 function Get-LauncherManagerDirectories {
@@ -227,7 +253,9 @@ function Apply-LauncherGlobalLdConfig {
     $inventory=Get-BootInventory $Settings
     if(@($inventory.Values|Where-Object{$_.ProcessId -gt 0 -or $_.AndroidStarted -or $_.UiProcessId -gt 0 -or $_.VmProcessId -gt 0}).Count){Write-Host 'Global LDPlayer settings unchanged: an emulator is running.';return}
     Assert-AllBackupEmulatorsClosed $Settings
-    $template=Read-LauncherLdConfigTemplate $Settings 'leidians.config'
+    $set=if($Settings.LauncherServerGroup){2}else{1}
+    $name="leidians-template-$set.config"
+    $template=Read-LauncherLdConfigTemplate $Settings $name
     $directories=@(Get-LauncherManagerDirectories $Settings|Sort-Object -Unique)
     Close-LauncherMultiInstanceManagers $directories
     foreach($folder in $directories){
@@ -238,14 +266,14 @@ function Apply-LauncherGlobalLdConfig {
         Assert-AllBackupEmulatorsClosed $Settings
         Close-LauncherMultiInstanceManagers $directories
         Set-LauncherLdConfigFile $path $current
-        Write-Host "Global LDPlayer settings applied: $path"
+        Write-Host "Global LDPlayer settings: $name applied to $path"
     }
 }
 
 function Get-LauncherLdConfigDefaults {
     param([string]$Name)
     switch($Name){
-        'leidian0.config' {return '{
+        'leidian0-template-1.config' {return '{
     "propertySettings.phoneIMEI": "010138025159886",
     "propertySettings.phoneIMSI": "460001133111870",
     "propertySettings.phoneSimSerial": "89860031725141778765",
@@ -403,7 +431,165 @@ function Get-LauncherLdConfigDefaults {
         "key": 120
     }
 }'}
-        'leidians.config' {return '{
+        'leidian0-template-2.config' {return '{
+    "propertySettings.phoneIMEI": "010138025159886",
+    "propertySettings.phoneIMSI": "460001133111870",
+    "propertySettings.phoneSimSerial": "89860031725141778765",
+    "propertySettings.phoneAndroidId": "fd7aa82d82a1a123",
+    "propertySettings.phoneModel": "SM-S908N",
+    "propertySettings.phoneManufacturer": "samsung",
+    "propertySettings.macAddress": "00DB0C3543D3",
+    "statusSettings.playerName": "",
+    "basicSettings.verticalSync": false,
+    "basicSettings.fsAutoSize": 1,
+    "statusSettings.sharedApplications": "C:/Users/manue/OneDrive/Documents/XuanZhi9/Applications",
+    "statusSettings.sharedPictures": "C:/Users/manue/OneDrive/Documents/XuanZhi9/Pictures",
+    "statusSettings.sharedMisc": "C:/Users/manue/OneDrive/Documents/XuanZhi9/Misc",
+    "basicSettings.left": 1479,
+    "basicSettings.top": 568,
+    "basicSettings.width": 480,
+    "basicSettings.height": 270,
+    "basicSettings.realHeigh": 305,
+    "basicSettings.realWidth": 520,
+    "networkSettings.networkEnable": true,
+    "basicSettings.isForstStart": false,
+    "basicSettings.mulFsAddSize": 0,
+    "basicSettings.mulFsAutoSize": 2,
+    "basicSettings.autoRun": false,
+    "basicSettings.rootMode": false,
+    "statusSettings.closeOption": 0,
+    "basicSettings.heightFrameRate": false,
+    "basicSettings.adbDebug": 1,
+    "advancedSettings.resolution": {
+        "width": 1920,
+        "height": 1080
+    },
+    "advancedSettings.resolutionDpi": 80,
+    "advancedSettings.cpuCount": 4,
+    "advancedSettings.memorySize": 8192,
+    "propertySettings.phoneNumber": "",
+    "basicSettings.autoRotate": true,
+    "basicSettings.isForceLandscape": true,
+    "basicSettings.standaloneSysVmdk": false,
+    "basicSettings.lockWindow": false,
+    "advancedSettings.micphoneName": "",
+    "advancedSettings.speakerName": "",
+    "networkSettings.networkSwitching": true,
+    "networkSettings.networkStatic": false,
+    "networkSettings.networkAddress": "0.0.0.0",
+    "networkSettings.networkGateway": "0.0.0.0",
+    "networkSettings.networkSubnetMask": "255.255.255.0",
+    "networkSettings.networkDNS1": "8.8.8.8",
+    "networkSettings.networkDNS2": "8.8.4.4",
+    "networkSettings.networkInterface": "",
+    "basicSettings.disableMouseFastOpt": true,
+    "basicSettings.cjztdisableMouseFastOpt_new": 0,
+    "basicSettings.HDRQuality": 0,
+    "basicSettings.qjcjdisableMouseFast": 1,
+    "basicSettings.fps": 60,
+    "basicSettings.astc": true,
+    "hotkeySettings.backKey": {
+        "modifiers": 0,
+        "key": 27
+    },
+    "hotkeySettings.homeKey": {
+        "modifiers": 0,
+        "key": 112
+    },
+    "hotkeySettings.appSwitchKey": {
+        "modifiers": 0,
+        "key": 113
+    },
+    "hotkeySettings.menuKey": {
+        "modifiers": 0,
+        "key": 114
+    },
+    "hotkeySettings.zoomInKey": {
+        "modifiers": 0,
+        "key": 115
+    },
+    "hotkeySettings.zoomOutKey": {
+        "modifiers": 0,
+        "key": 116
+    },
+    "hotkeySettings.bossKey": {
+        "modifiers": 2,
+        "key": 81
+    },
+    "hotkeySettings.shakeKey": {
+        "modifiers": 0,
+        "key": 0
+    },
+    "hotkeySettings.operationRecordKey": {
+        "modifiers": 0,
+        "key": 121
+    },
+    "hotkeySettings.operationRecordPauseKey": {
+        "modifiers": 0,
+        "key": 0
+    },
+    "hotkeySettings.operationRecordShowFrame": {
+        "modifiers": 2,
+        "key": 56
+    },
+    "hotkeySettings.fullScreenKey": {
+        "modifiers": 0,
+        "key": 122
+    },
+    "hotkeySettings.showMappingKey": {
+        "modifiers": 0,
+        "key": 123
+    },
+    "hotkeySettings.videoRecordKey": {
+        "modifiers": 0,
+        "key": 119
+    },
+    "hotkeySettings.mappingRecordKey": {
+        "modifiers": 0,
+        "key": 117
+    },
+    "hotkeySettings.keyboardModelKey": {
+        "modifiers": 2,
+        "key": 70
+    },
+    "hotkeySettings.soundAddKey": {
+        "modifiers": 2,
+        "key": 107
+    },
+    "hotkeySettings.soundSubKey": {
+        "modifiers": 2,
+        "key": 109
+    },
+    "hotkeySettings.screenCutKey": {
+        "modifiers": 2,
+        "key": 48
+    },
+    "hotkeySettings.miniKey": {
+        "modifiers": 2,
+        "key": 112
+    },
+    "hotkeySettings.multiKey": {
+        "modifiers": 2,
+        "key": 50
+    },
+    "hotkeySettings.installApkKey": {
+        "modifiers": 2,
+        "key": 51
+    },
+    "hotkeySettings.shareFileKey": {
+        "modifiers": 2,
+        "key": 53
+    },
+    "hotkeySettings.locationKey": {
+        "modifiers": 2,
+        "key": 55
+    },
+    "hotkeySettings.syncKey": {
+        "modifiers": 0,
+        "key": 120
+    }
+}'}
+        'leidians-template-1.config' {return '{
     "languageId": "en_US",
     "productLanguageId": "en_US",
     "channelOpenId": "0",
@@ -422,6 +608,46 @@ function Get-LauncherLdConfigDefaults {
     "noiceUserRed": true,
     "hasPluginLast": false,
     "framesPerSecond": 3,
+    "displayMode": false,
+    "vmdkFastMode": false,
+    "cloneFromSmallDisk": false,
+    "windowsAlignType": 0,
+    "windowsRowCount": 5,
+    "windowsAutoSize": true,
+    "sortwndnotoutscreen": true,
+    "moreScreenSortInSame": true,
+    "windowsOrigin": {
+        "x": 0,
+        "y": 0
+    },
+    "windowsOffset": {
+        "x": 40,
+        "y": 40
+    },
+    "batchStartInterval": 5,
+    "batchNewCount": 5,
+    "batchCloneCount": 5,
+    "windowsRecordPos": true
+}'}
+        'leidians-template-2.config' {return '{
+    "languageId": "en_US",
+    "productLanguageId": "en_US",
+    "channelOpenId": "0",
+    "channelLastOpenId": "0",
+    "reduceAudio": true,
+    "isSSD": true,
+    "fromInstall": false,
+    "strp": "apien",
+    "reportPCInfoTime": "20261202",
+    "lastZoneArea": "Asia/Singapore",
+    "lastZoneName": "Malay Peninsula Standard Time",
+    "vipMode": false,
+    "isBaseboard": true,
+    "hyperOptime": "20261201",
+    "nextCheckupdateTime": 1796151195,
+    "noiceUserRed": true,
+    "hasPluginLast": false,
+    "framesPerSecond": 30,
     "displayMode": false,
     "vmdkFastMode": false,
     "cloneFromSmallDisk": false,
@@ -4236,6 +4462,7 @@ function Invoke-ReservedEmulatorLaunch {
         }
         if(-not (Test-LoadingActionPermission)){continue}
         Assert-PoolSetupTurn
+        Apply-LauncherLaunchConfig $Config $InstanceIndex
         Write-FlowStatus 'Starting emulator...'
         Set-EmulatorLiveObservation -EmulatorState Starting -ResetApps
         $script:GameLinkSentAt=@{}
