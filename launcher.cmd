@@ -49,19 +49,22 @@ function Test-LauncherServerGroupId {
     return ($Settings.LauncherGroupOrigins -contains $origin)
 }
 function Get-LauncherGroupWindowLayoutPlan {
-    param([object[]]$Windows,$WorkArea)
+    param([object[]]$Windows,$WorkArea,[int[]]$GroupIds=@())
     if(-not $Windows.Count){return @()}
-    $ordered=@($Windows|Sort-Object {[int]$_.Id});$rows=[math]::Min(2,$ordered.Count)
-    $topCount=[int][math]::Ceiling($ordered.Count/2.0);$index=0
+    $ids=if($GroupIds.Count){@($GroupIds|Sort-Object -Unique)}else{@($Windows|ForEach-Object{[int]$_.Id}|Sort-Object -Unique)}
+    $visible=@{};foreach($window in $Windows){$visible[[int]$window.Id]=$window}
+    $rows=[math]::Min(2,$ids.Count)
+    $topCount=[int][math]::Ceiling($ids.Count/2.0);$index=0
     for($row=0;$row -lt $rows;$row++){
-        $count=if($row -eq 0){$topCount}else{$ordered.Count-$topCount}
+        $count=if($row -eq 0){$topCount}else{$ids.Count-$topCount}
         $top=[int][math]::Floor($row*$WorkArea.Height/[double]$rows)
         $bottom=[int][math]::Floor(($row+1)*$WorkArea.Height/[double]$rows)
         for($column=0;$column -lt $count;$column++){
-            $window=$ordered[$index++];$left=[int][math]::Floor($column*$WorkArea.Width/[double]$count)
+            $id=[int]$ids[$index++];$left=[int][math]::Floor($column*$WorkArea.Width/[double]$count)
             $right=[int][math]::Floor(($column+1)*$WorkArea.Width/[double]$count)
             $width=$right-$left;$height=$bottom-$top
-            if($width -le $window.ChromeWidth -or $height -le $window.ChromeHeight){throw 'The selected group has too many windows to fit on this screen.'}
+            if($width -le 32 -or $height -le 36){throw 'The selected group has too many windows to fit on this screen.'}
+            if(-not $visible.ContainsKey($id)){continue};$window=$visible[$id]
             [pscustomobject]@{Id=[int]$window.Id;Handle=$window.Handle;ProcessId=$window.ProcessId;X=([int]$WorkArea.Left+$left);Y=([int]$WorkArea.Top+$top);Width=$width;Height=$height}
         }
     }
@@ -4456,14 +4459,14 @@ function Update-EmulatorWindowLayout {
     })
     if(-not $Force -and -not $ready.Count){return}
     $columns=10;if($Settings.InstancesPerRow){$columns=[int]$Settings.InstancesPerRow}
-    $plan=if($Settings.LauncherServerGroup){@(Get-LauncherGroupWindowLayoutPlan $windows (Get-EmulatorWindowWorkArea))}else{@(Get-EmulatorWindowLayoutPlan $windows $columns (Get-EmulatorWindowWorkArea))}
+    $plan=@(if($Settings.LauncherServerGroup){Get-LauncherGroupWindowLayoutPlan $windows (Get-EmulatorWindowWorkArea) $included}else{Get-EmulatorWindowLayoutPlan $windows $columns (Get-EmulatorWindowWorkArea)})
     foreach($placement in $plan){if(-not (Set-EmulatorHostWindowPlacement $placement)){throw "LDPlayer $($placement.Id) window could not be arranged; the layout will retry."}}
     foreach($record in $records){
         $event=$record.Record
         $current=@($entries|Where-Object{$_.Id -eq $event.Id})|Select-Object -First 1
         if($ready -contains $record -or ($current -and $current.ProcessId -ne $event.ProcessId)){[IO.File]::Delete($record.File)}
     }
-    if($Settings.LauncherServerGroup){Write-Host "Arranged selected group: $($plan.Count) windows filling the screen in $([math]::Min(2,$plan.Count)) row(s)."}else{Write-Host "Arranged $($plan.Count) emulator windows in ascending ID order, $columns per row."}
+    if($Settings.LauncherServerGroup){$top=[int][math]::Ceiling($included.Count/2.0);$bottom=$included.Count-$top;Write-Host "Arranged $($plan.Count)/$($included.Count) group windows: $top top, $bottom bottom."}else{Write-Host "Arranged $($plan.Count) emulator windows in ascending ID order, $columns per row."}
     if($Force){return $plan.Count}
     }finally{if($held){$mutex.ReleaseMutex()};$mutex.Dispose()}
 }
