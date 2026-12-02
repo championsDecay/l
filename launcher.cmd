@@ -55,15 +55,14 @@ function Get-LauncherGroupWindowLayoutPlan {
     $visible=@{};foreach($window in $Windows){$visible[[int]$window.Id]=$window}
     $rows=[math]::Min(2,$ids.Count)
     $topCount=[int][math]::Ceiling($ids.Count/2.0);$index=0
+    $width=[int][math]::Floor($WorkArea.Width/[double]$topCount)
+    $height=[int][math]::Floor($WorkArea.Height/[double]$rows)
+    if($width -le 32 -or $height -le 36){throw 'The selected group has too many windows to fit on this screen.'}
     for($row=0;$row -lt $rows;$row++){
         $count=if($row -eq 0){$topCount}else{$ids.Count-$topCount}
-        $top=[int][math]::Floor($row*$WorkArea.Height/[double]$rows)
-        $bottom=[int][math]::Floor(($row+1)*$WorkArea.Height/[double]$rows)
+        $top=$row*$height
         for($column=0;$column -lt $count;$column++){
-            $id=[int]$ids[$index++];$left=[int][math]::Floor($column*$WorkArea.Width/[double]$count)
-            $right=[int][math]::Floor(($column+1)*$WorkArea.Width/[double]$count)
-            $width=$right-$left;$height=$bottom-$top
-            if($width -le 32 -or $height -le 36){throw 'The selected group has too many windows to fit on this screen.'}
+            $id=[int]$ids[$index++];$left=$column*$width
             if(-not $visible.ContainsKey($id)){continue};$window=$visible[$id]
             [pscustomobject]@{Id=[int]$window.Id;Handle=$window.Handle;ProcessId=$window.ProcessId;X=([int]$WorkArea.Left+$left);Y=([int]$WorkArea.Top+$top);Width=$width;Height=$height}
         }
