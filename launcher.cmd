@@ -21,7 +21,150 @@ powershell.exe -NoProfile -STA -NonInteractive %flowWindow% -Command "$content =
 set "flowExit=%ERRORLEVEL%"
 if not "%flowExit%"=="0" pause
 exit /b %flowExit%
-:LAUNCHER_POWERSHELLfunction Assert-LauncherSdBackupsReady {
+:LAUNCHER_POWERSHELLfunction Get-LauncherSupportedConfigValues {
+    $values=@{
+        ExcludedLdPlayerIds = ''; LdPlayerInstallPath = 'C:\LDPlayer\LDPlayer9'; LdConsolePath = ''; LogSnapshotLdPlayerId = ''
+        GamePackages = ''; GamePackage = 'local.deltalite.a'; LauncherPackage = ''; ServerLink = ''; EmulatorsPerServerLink = '5'
+        LdPlayerOpenTimeout = '120'; LauncherOpenTimeout = '60'; GameJoinTimeout = '120'; GameHomeTimeout = '60'; AppStateRecoveryTimeout = '10'; GameReadyLogMarker = ''
+        UniversalAdbInterval = '2'; CommandTimeout = '30'; PollInterval = '1'; MinCheckDelay = '1'; RetryDelay = '2'
+        InstanceLaunchDelay = '5'; InstanceRelaunchDelay = '10'
+        MaxLoadingInstances = '5'; InstancesPerRow = '10'; LoadingInstanceThreshold = '10'; MaxLoadingInstancesAboveThreshold = '3'
+        MaxLoadingApps = '2'
+        AutoRestartHours = '0'; PostSyncDelay = '20'
+        
+         SkipRepairNextStart = '0'
+        InstanceOpenTimeoutLimit = '2'; GameOpenTimeoutLimit = '2'; AppCrashLimit = '2'; AppAttemptFailureLimit = '2'
+        PackageCheckFailuresBeforeRestart = '2'; PackageCheckRecoveryCyclesBeforeRestore = '2'; PackageCheckRetryDelay = '10'
+        MaxReplacingInstances = '1'; RestoreBackupFile = ''; RecoveryMode = 'Backup'; RecoveryTemplateId = '0'; ResetInstanceCount = '20'
+        MaxInstanceLaunchAttempts = '3'; LauncherRelaunchDelay = '3'; MaxServerLinkAttempts = '0'
+        MonitorGame = '1'; GameCheckInterval = '5'; RobloxEndpointProxy = ''
+        }
+    $defaults=Get-LauncherDefaultConfigValues
+    foreach($key in $defaults.Keys){$values[$key]=$defaults[$key]}
+    return $values
+}
+
+function Update-LauncherConfigFormat {
+    param([string]$Path)
+    if(-not [IO.File]::Exists($Path)){return}
+    $Path=[IO.Path]::GetFullPath($Path)
+    $hash=[Security.Cryptography.SHA256]::Create()
+    try{$digest=[BitConverter]::ToString($hash.ComputeHash([Text.Encoding]::UTF8.GetBytes($Path.ToLowerInvariant()))).Replace('-','')}finally{$hash.Dispose()}
+    $mutex=[Threading.Mutex]::new($false,('Local\LauncherConfigUpgrade-'+$digest.Substring(0,24)));$held=$false
+    try{
+        try{$held=$mutex.WaitOne(10000)}catch [Threading.AbandonedMutexException]{$held=$true}
+        if(-not $held){throw 'Config update is busy. Try again after the current settings operation finishes.'}
+        $original=[IO.File]::ReadAllText($Path)
+        $defaults=Get-LauncherDefaultConfigValues;$supported=Get-LauncherSupportedConfigValues
+        $entries=[Collections.Generic.List[object]]::new()
+        $trimmed=$original.Trim()
+        if($trimmed.StartsWith('{')){
+            try{
+                $json=ConvertFrom-Json $trimmed -ErrorAction Stop
+                foreach($property in $json.PSObject.Properties){
+                    if($property.Name -ieq 'ServerLinks' -and $property.Value -is [array]){
+                        $index=0;foreach($link in $property.Value){$index++;$entries.Add(@{Name="ServerLink.$index";Value=[string]$link})};continue
+                    }
+                    $value=if($property.Value -is [array]){$property.Value -join ','}elseif($null -eq $property.Value){''}else{[string]$property.Value}
+                    $entries.Add(@{Name=$property.Name;Value=$value})
+                }
+            }catch{$entries.Clear()}
+        }
+        if(-not $entries.Count){
+            foreach($line in ($original -split '\r?\n')){
+                if($line -match '^\s*([A-Za-z][A-Za-z0-9_.]*)\s*[=:]\s*(.*?)\s*$'){
+                    $value=$Matches[2];$name=$Matches[1]
+                    if($value.Length -ge 2 -and (($value[0] -eq '"' -and $value[$value.Length-1] -eq '"') -or ($value[0] -eq "'" -and $value[$value.Length-1] -eq "'"))){$value=$value.Substring(1,$value.Length-2)}
+                    $entries.Add(@{Name=$name;Value=$value})
+                }
+            }
+        }
+        $values=@{};$priority=@{};$explicit=@{}
+        foreach($entry in $entries){
+            $raw=[string]$entry.Name;$name=ConvertTo-LauncherConfigKey $raw
+            if($name -match '^ServerLink\.([1-9][0-9]*)$'){
+                $number=0;if(-not [int]::TryParse($Matches[1],[ref]$number)){continue};$name="ServerLink.$number"
+            }elseif(-not $supported.ContainsKey($name)){continue}
+            $rank=if($raw -ieq $name){2}else{1}
+            if($priority.ContainsKey($name) -and $priority[$name] -gt $rank){continue}
+            $value=[string]$entry.Value
+            if($value -match '[\r\n]'){continue}
+            if($name -in @('EnableVpnCheck','MonitorGame','SkipRepairNextStart')){
+                if($value -ieq 'true'){$value='1'}elseif($value -ieq 'false'){$value='0'}
+            }
+            $values[$name]=$value;$priority[$name]=$rank;$explicit[$name]=$true
+        }
+        if(-not $explicit.ContainsKey('GamePackages')){
+            if($explicit.ContainsKey('GamePackage')){$values.GamePackages=$values.GamePackage}
+            elseif($explicit.ContainsKey('LauncherPackage')){$values.GamePackages=$values.LauncherPackage}
+        }
+        if(-not $explicit.ContainsKey('LdPlayerInstallPath') -and $explicit.ContainsKey('LdConsolePath') -and $values.LdConsolePath){$values.LdPlayerInstallPath=[IO.Path]::GetDirectoryName($values.LdConsolePath.Trim('"'))}
+        foreach($key in $defaults.Keys){if(-not $values.ContainsKey($key)){$values[$key]=[string]$defaults[$key]}}
+        if($values.ContainsKey('UniversalAdbInterval')){
+            $values.PollInterval=$values.UniversalAdbInterval;$values.MinCheckDelay=$values.UniversalAdbInterval
+        }
+        $numbered=@($values.Keys|Where-Object{$_ -match '^ServerLink\.[1-9][0-9]*$'}|Sort-Object {[int]($_ -split '\.')[1]})
+        if($numbered.Count){$values.Remove('ServerLink')}
+        $keys=@('ExcludedLdPlayerIds','EnableVpnCheck')+@($values.Keys|Where-Object{$_ -notin @('ExcludedLdPlayerIds','EnableVpnCheck') -and $_ -notmatch '^ServerLink\.[1-9][0-9]*$'}|Sort-Object)+$numbered
+        $lines=@(foreach($key in $keys){if($values.ContainsKey($key)){$key+'='+[string]$values[$key]}})
+        $updated=($lines -join "`r`n")+"`r`n"
+        if($updated -ceq $original){return}
+        $temporary=$Path+'.upgrade-'+[guid]::NewGuid().ToString('N')+'.tmp'
+        try{
+            [IO.File]::WriteAllText($temporary,$updated,[Text.UTF8Encoding]::new($false))
+            if([IO.File]::ReadAllText($Path) -cne $original){throw 'Config changed during its upgrade. Retry to preserve the latest values.'}
+            [IO.File]::Replace($temporary,$Path,($Path+'.previous'))
+        }finally{if([IO.File]::Exists($temporary)){[IO.File]::Delete($temporary)}}
+        Write-Host 'Config updated. Existing supported values kept; missing settings filled with current defaults.'
+    }finally{if($held){$mutex.ReleaseMutex()};$mutex.Dispose()}
+}
+
+function Test-LauncherVpnEnabled {
+    param($Settings=$Config)
+    if([string]::IsNullOrWhiteSpace([string]$Settings.EnableVpnCheck)){return $true}
+    $value=0
+    if(-not [int]::TryParse([string]$Settings.EnableVpnCheck,[ref]$value) -or $value -notin @(0,1)){throw 'EnableVpnCheck must be 0 (off) or 1 (on).'}
+    return ($value -eq 1)
+}
+function ConvertTo-LauncherVpnConnected {
+    param([string]$Connectivity)
+    if($Connectivity -match 'DUMP TIMEOUT'){throw 'Android VPN status is unavailable.'}
+    foreach($agent in [regex]::Matches($Connectivity,'(?m)^\s*NetworkAgentInfo[^\r\n]*')){
+        if(($agent.Value -match '\btype:\s*VPN\[' -and $agent.Value -match '\bstate:\s*CONNECTED/CONNECTED\b') -or $agent.Value -match '\bni\{VPN\s+CONNECTED\b'){return $true}
+    }
+    return $false
+}
+function Test-LauncherVpnConnected {
+    param([int]$Seconds=6)
+    $text=Invoke-Android 'shell dumpsys -t 5 connectivity' -TimeoutSeconds ([math]::Max(1,[math]::Min(6,$Seconds)))
+    return (ConvertTo-LauncherVpnConnected $text)
+}
+function Invoke-LauncherVpnRestart {
+    Assert-PoolSetupTurn
+    $instance=Get-NoRootInstance
+    if(-not $instance -or $instance.ProcessId -le 0 -or $instance.ProcessId -eq $script:VpnFailureBoot){
+        Write-FlowStatus 'VPN did not connect. Restarting this emulator through normal recovery.' -Key VpnRecovery -Emulator
+        Invoke-SpacedEmulatorLaunch -Relaunch -RestartRunning
+    }
+    $script:VpnRestartPending=$false;$script:VpnVerifiedBoot=0;$script:NoRootReadyBoot=0;$script:NoRootAdbCheckedBoot=0;$script:RequiredAppsCheckedKey=$null
+    $script:HybridForceJoinAfterRecovery=$true
+    $signal=[OperationCanceledException]::new('VPN recovery restart requested. Continuing normal emulator setup on its next turn.')
+    $signal.Data['PoolNeedsSetup']=$true;throw $signal
+}
+function Add-LauncherVpnToggle {
+    param($Panel)
+    $Panel.RowCount++
+    foreach($control in @($Panel.Controls|Sort-Object {$Panel.GetPositionFromControl($_).Row} -Descending)){
+        $position=$Panel.GetPositionFromControl($control);$Panel.SetCellPosition($control,[Windows.Forms.TableLayoutPanelCellPosition]::new($position.Column,$position.Row+1))
+    }
+    $toggle=New-LauncherVpnToggle;$Panel.Controls.Add($toggle,0,0);return $toggle
+}
+function New-LauncherVpnToggle {
+    $toggle=New-Object Windows.Forms.CheckBox;$toggle.Text='Enable VPN check';$toggle.AutoSize=$true;$toggle.Checked=$true
+    $toggle.Margin=[Windows.Forms.Padding]::new(3,3,3,8);return $toggle
+}
+function Get-LauncherVpnTime {return [datetime]::UtcNow}
+function Assert-LauncherSdBackupsReady {
     param($Settings=$Config)
     $state=$Settings.RestoreStateDirectory
     if(-not $state){
@@ -187,7 +330,7 @@ function Update-LauncherUiSdReplacement {
     $active=[bool]$Ui.SdTask
     Set-LauncherUiProperty $Ui.ReplaceSd Enabled ([bool]($active -or (-not ($Ui.Process -and -not $Ui.Process.HasExited) -and -not (Test-LauncherRunning $Ui.Directory) -and -not $Ui.ExportTask -and -not $Ui.ImportTask -and -not $Ui.ArrangeTask -and -not $Ui.ForceClosePending -and -not $Ui.ForceCloseTask)))
     if($active){
-        foreach($name in @('Start','Stop','StopClose','Save','Reload','Reset','ResetCount','SkipRepair','ForceClose','Arrange','ExportData','ImportData','EnableCloudflare','ServerGroup')){Set-LauncherUiProperty $Ui[$name] Enabled $false}
+        foreach($name in @('Start','Stop','StopClose','Save','Reload','Reset','ResetCount','SkipRepair','ForceClose','Arrange','ExportData','ImportData','EnableVpnCheck','ServerGroup')){Set-LauncherUiProperty $Ui[$name] Enabled $false}
         foreach($name in @('Settings','ServerLinks','GroupServerLink','EndpointProxy')){Set-LauncherUiProperty $Ui[$name] ReadOnly $true}
         Set-LauncherUiProperty $Ui.Status Text 'Replacing SD disks - all emulators must remain closed'
         Set-LauncherUiProperty $Ui.Workers Text 'Workers: stopped during SD replacement'
@@ -261,29 +404,9 @@ function Get-LauncherSdBackupPlans {
         @{Id=$id;Uuid=$uuid;VmHash=(Get-FileHash -LiteralPath $vm).Hash;OriginalManifestHash=(Get-FileHash -LiteralPath $manifest).Hash;OriginalManifest=$backup.Manifest;NewManifest=$null;ManifestHash='';Hash='';Phase='Pending'}
     }
 }
-function Add-LauncherCloudflareToggle {
-    param($Panel)
-    $Panel.RowCount++
-    foreach($control in @($Panel.Controls|Sort-Object {$Panel.GetPositionFromControl($_).Row} -Descending)){
-        $position=$Panel.GetPositionFromControl($control)
-        $Panel.SetCellPosition($control,[Windows.Forms.TableLayoutPanelCellPosition]::new($position.Column,$position.Row+1))
-    }
-    $toggle=New-LauncherCloudflareToggle;$Panel.Controls.Add($toggle,0,0)
-    return $toggle
-}
-function Test-LauncherCloudflareEnabled {
-    param($Settings=$Config)
-    if([string]::IsNullOrWhiteSpace([string]$Settings.EnableCloudflare)){return $true}
-    $value=0
-    if(-not [int]::TryParse([string]$Settings.EnableCloudflare,[ref]$value) -or $value -notin @(0,1)){throw 'EnableCloudflare must be 0 (off) or 1 (on).'}
-    return ($value -eq 1)
-}
-function New-LauncherCloudflareToggle {
-    $toggle=New-Object Windows.Forms.CheckBox
-    $toggle.Text='Enable Cloudflare VPN';$toggle.AutoSize=$true;$toggle.Checked=$true
-    $toggle.Margin=[Windows.Forms.Padding]::new(3,3,3,8)
-    return $toggle
-}
+
+
+
 function Test-LauncherServerGroupId {
     param($Settings,[int]$Id)
     if(-not $Settings.LauncherServerGroup){return $true}
@@ -458,6 +581,7 @@ function Get-LauncherConfigPath {
         $lines=@(foreach($key in @($defaults.Keys|Sort-Object)){[string]$key+'='+[string]$defaults[$key]})
         Write-ReplacementTextFile $target (($lines -join "`r`n")+"`r`n") $folder
     }
+    Update-LauncherConfigFormat $target
     return $target
 }
 
@@ -1019,8 +1143,6 @@ function Get-LauncherDefaultConfigValues {
         'LogSnapshotLdPlayerId'=''
         'LdPlayerInstallPath'='C:\LDPlayer\LDPlayer9'
         'LdPlayerOpenTimeout'='60'
-        'CloudflareOpenTimeout'='60'
-        'CloudflareConnectTimeout'='20'
         'LauncherOpenTimeout'='60'
         'GameJoinTimeout'='240'
         'GameHomeTimeout'='60'
@@ -1029,16 +1151,12 @@ function Get-LauncherDefaultConfigValues {
         'UniversalAdbInterval'='2'
         'PollInterval'='2'
         'RetryDelay'='3'
-        'MaxCloudflareAttempts'='0'
         'LauncherRelaunchDelay'='3'
         'MaxServerLinkAttempts'='0'
         'MinCheckDelay'='2'
         'MonitorGame'='1'
         'GameCheckInterval'='20'
         'RobloxEndpointProxy'=''
-        'CloudflarePollInterval'='2'
-        'CloudflareRetryDelay'='2'
-        'CloudflareTimeoutLimit'='2'
         'InstanceOpenTimeoutLimit'='2'
         'AppCrashLimit'='2'
         'PackageCheckFailuresBeforeRestart'='1'
@@ -1053,7 +1171,10 @@ function Get-LauncherDefaultConfigValues {
         'ResetInstanceCount'='20'
         'SkipRepairNextStart'='0'
         'GroupServerLink'=''
-        'EnableCloudflare'='1'
+        'EnableVpnCheck'='1'
+        'VpnConnectTimeout'='30'
+        'VpnPollInterval'='2'
+        'VpnFailuresBeforeDataReplacement'='2'
     }
 }
 
@@ -2410,11 +2531,12 @@ function Reset-DataReplacementRuntime {
     $script:ActiveDataReplacementToken=$null
     $script:NoRootAdbCheckedBoot=0;$script:NoRootReadyBoot=0;$script:RequiredAppsCheckedKey=$null
     $script:CurrentEmulatorInstance=$null;$script:StartupFailureCount=0;$script:VpnVerifiedBoot=0
-    $script:CloudflareUidCache=$null;$script:EmulatorUptimeProcessId=0;$script:FlowTimeoutCounts=@{}
+    $script:EmulatorUptimeProcessId=0;$script:FlowTimeoutCounts=@{}
     $script:HybridApps=$null;$script:HybridBoot=0;$script:HybridCapture=$null;$script:HybridPresenceSamples=$null
     $script:AppWindowSnapshotTicks=0;$script:NoRootCrashCheckTicks=0;$script:PoolPendingRecovery=$null
     $script:PoolAppState=$null;$script:GameLinkSentAt=@{}
     Reset-AppCrashTracking;Reset-PackageCheckRecovery;Clear-ProcessCheckCache
+    $script:VpnConnectionFailureCount=0;$script:VpnFailureBoot=0;$script:VpnRestartPending=$false
     $script:HybridForceJoinAfterRecovery=$true
 }
 function Write-ReplacementCleanupMetadata {
@@ -3878,7 +4000,7 @@ function Close-NoRootManagedInstance {
     if($instance.ProcessId -gt 0 -or $instance.AndroidStarted){
         $probe=Invoke-NoRootNative @('adb','--index',"$InstanceIndex",'--command','shell echo LAUNCHER_ADB_READY') 2 -IgnoreStop
         if($probe.Success -and $probe.Output -ceq 'LAUNCHER_ADB_READY'){
-            $packages=@(@($Config.GamePackages)+@($CloudflarePackage)|Where-Object{$_ -match '^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$'}|Select-Object -Unique)
+            $packages=@(@($Config.GamePackages)|Where-Object{$_ -match '^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$'}|Select-Object -Unique)
             $command='shell for p in '+($packages -join ' ')+'; do am force-stop $p; done; sync'
             $null=Invoke-NoRootNative @('adb','--index',"$InstanceIndex",'--command',$command) 5 -IgnoreStop
         }
@@ -3986,7 +4108,7 @@ function Get-NoRootConfigPath {
 }
 
 $ErrorActionPreference = 'Stop'
-$CloudflarePackage = 'com.cloudflare.onedotonedotonedotone'
+
 $UiDumpPath = '/sdcard/launcher-flow.xml'
 
 function Get-LauncherPowerShellPath {
@@ -4023,6 +4145,7 @@ function Start-LauncherProcess {
 
 function ConvertTo-LauncherConfigKey {
     param([string]$Name)
+    if($Name -ieq 'EnableCloudflare'){return 'EnableVpnCheck'}
     if($Name -ieq 'MaxRestoringInstances'){return 'MaxReplacingInstances'}
     if($Name -match '^(?:Delta|Noka)(Package|OpenTimeout|RelaunchDelay)$'){return ('Launcher'+$Matches[1])}
     return $Name
@@ -4030,12 +4153,12 @@ function ConvertTo-LauncherConfigKey {
 
 function Read-FlowConfig {
     param([string]$Path)
+    Update-LauncherConfigFormat $Path
     if (-not (Test-Path -LiteralPath $Path)) { throw "Config file not found: $Path" }
     $values = @{
         ExcludedLdPlayerIds = ''; LdPlayerInstallPath = 'C:\LDPlayer\LDPlayer9'; LdConsolePath = ''; LogSnapshotLdPlayerId = ''
         GamePackages = ''; GamePackage = 'local.deltalite.a'; LauncherPackage = ''; ServerLink = ''; EmulatorsPerServerLink = '5'
-        LdPlayerOpenTimeout = '120'; CloudflareOpenTimeout = '60'
-        CloudflareConnectTimeout = '20'; LauncherOpenTimeout = '60'; GameJoinTimeout = '120'; GameHomeTimeout = '60'; AppStateRecoveryTimeout = '10'; GameReadyLogMarker = ''
+        LdPlayerOpenTimeout = '120'; LauncherOpenTimeout = '60'; GameJoinTimeout = '120'; GameHomeTimeout = '60'; AppStateRecoveryTimeout = '10'; GameReadyLogMarker = ''
         UniversalAdbInterval = '2'; CommandTimeout = '30'; PollInterval = '1'; MinCheckDelay = '1'; RetryDelay = '2'
         InstanceLaunchDelay = '5'; InstanceRelaunchDelay = '10'
         MaxLoadingInstances = '5'; InstancesPerRow = '10'; LoadingInstanceThreshold = '10'; MaxLoadingInstancesAboveThreshold = '3'
@@ -4043,14 +4166,12 @@ function Read-FlowConfig {
         AutoRestartHours = '0'; PostSyncDelay = '20'
         
          SkipRepairNextStart = '0'
-        CloudflareTimeoutLimit = '2'; InstanceOpenTimeoutLimit = '2'; GameOpenTimeoutLimit = '2'; AppCrashLimit = '2'; AppAttemptFailureLimit = '2'
+        InstanceOpenTimeoutLimit = '2'; GameOpenTimeoutLimit = '2'; AppCrashLimit = '2'; AppAttemptFailureLimit = '2'
         PackageCheckFailuresBeforeRestart = '2'; PackageCheckRecoveryCyclesBeforeRestore = '2'; PackageCheckRetryDelay = '10'
         MaxReplacingInstances = '1'; RestoreBackupFile = ''; RecoveryMode = 'Backup'; RecoveryTemplateId = '0'; ResetInstanceCount = '20'
-        MaxInstanceLaunchAttempts = '3'; MaxCloudflareAttempts = '0'
-        LauncherRelaunchDelay = '3'; MaxServerLinkAttempts = '0'
+        MaxInstanceLaunchAttempts = '3'; LauncherRelaunchDelay = '3'; MaxServerLinkAttempts = '0'
         MonitorGame = '1'; GameCheckInterval = '5'; RobloxEndpointProxy = ''
-        CloudflarePollInterval = '1'; CloudflareRetryDelay = '1'
-    }
+        }
     $capturedDefaults=Get-LauncherDefaultConfigValues
     foreach($key in $capturedDefaults.Keys){$values[$key]=$capturedDefaults[$key]}
     $seen = @{}
@@ -4061,6 +4182,7 @@ function Read-FlowConfig {
         $parts = $line -split '=', 2
         if ($parts.Count -ne 2) { throw "Invalid config line: $line" }
         $key = ConvertTo-LauncherConfigKey $parts[0].Trim()
+        if($key -in @('CloudflareOpenTimeout','CloudflareConnectTimeout','CloudflarePollInterval','CloudflareRetryDelay','CloudflareTimeoutLimit','MaxCloudflareAttempts')){continue}
         if ($key -eq 'LdPlayerIds') { throw 'Replace LdPlayerIds with ExcludedLdPlayerIds. The script discovers all other instances automatically.' }
         $isNumberedLink=$key -match '^ServerLink\.([1-9][0-9]*)$'
         $linkNumber=0
@@ -4115,10 +4237,10 @@ function Read-FlowConfig {
     $values.LogSnapshotDirectory=Join-Path (Get-LauncherConfigRoot $Path) 'logs'
     $values.UniversalAdbInterval=Get-UniversalAdbInterval $values
     $values.PollInterval=$values.UniversalAdbInterval;$values.MinCheckDelay=$values.UniversalAdbInterval
-    foreach ($key in @('MaxLoadingInstances', 'EmulatorsPerServerLink', 'LdPlayerOpenTimeout', 'CloudflareOpenTimeout', 'CloudflareConnectTimeout', 'LauncherOpenTimeout', 'GameJoinTimeout', 'GameHomeTimeout', 'AppStateRecoveryTimeout', 'CommandTimeout', 'PollInterval', 'MinCheckDelay', 'RetryDelay', 'InstanceLaunchDelay', 'InstanceRelaunchDelay', 'PostSyncDelay', 'MaxInstanceLaunchAttempts', 'MaxCloudflareAttempts', 'LauncherRelaunchDelay', 'MaxServerLinkAttempts', 'MonitorGame', 'GameCheckInterval', 'CloudflarePollInterval', 'CloudflareRetryDelay','SkipRepairNextStart','PackageCheckRetryDelay')) {
+    foreach ($key in @('MaxLoadingInstances', 'EmulatorsPerServerLink', 'LdPlayerOpenTimeout',   'LauncherOpenTimeout', 'GameJoinTimeout', 'GameHomeTimeout', 'AppStateRecoveryTimeout', 'CommandTimeout', 'PollInterval', 'MinCheckDelay', 'RetryDelay', 'InstanceLaunchDelay', 'InstanceRelaunchDelay', 'PostSyncDelay', 'MaxInstanceLaunchAttempts',  'LauncherRelaunchDelay', 'MaxServerLinkAttempts', 'MonitorGame', 'GameCheckInterval',  'SkipRepairNextStart','PackageCheckRetryDelay')) {
         $number = 0
         $minimum = 1
-        if ($key -in @('RetryDelay', 'InstanceLaunchDelay', 'InstanceRelaunchDelay', 'PostSyncDelay', 'MaxInstanceLaunchAttempts', 'MaxCloudflareAttempts', 'LauncherRelaunchDelay', 'MaxServerLinkAttempts', 'MonitorGame','SkipRepairNextStart')) { $minimum = 0 }
+        if ($key -in @('RetryDelay', 'InstanceLaunchDelay', 'InstanceRelaunchDelay', 'PostSyncDelay', 'MaxInstanceLaunchAttempts',  'LauncherRelaunchDelay', 'MaxServerLinkAttempts', 'MonitorGame','SkipRepairNextStart')) { $minimum = 0 }
         if (-not [int]::TryParse($values[$key], [ref]$number) -or $number -lt $minimum -or $number -gt 86400) {
             throw "$key must be a whole number from $minimum to 86400."
         }
@@ -4138,7 +4260,7 @@ function Read-FlowConfig {
     if ($values.MonitorGame -gt 1) { throw 'MonitorGame must be 0 (off) or 1 (on).' }
     
     if ($values.SkipRepairNextStart -gt 1) { throw 'SkipRepairNextStart must be 0 (off) or 1 (on).' }
-    foreach($key in @('CloudflareTimeoutLimit','InstanceOpenTimeoutLimit','GameOpenTimeoutLimit','AppCrashLimit','AppAttemptFailureLimit','MaxReplacingInstances','PackageCheckFailuresBeforeRestart','PackageCheckRecoveryCyclesBeforeRestore')){
+    foreach($key in @('InstanceOpenTimeoutLimit','GameOpenTimeoutLimit','AppCrashLimit','AppAttemptFailureLimit','MaxReplacingInstances','PackageCheckFailuresBeforeRestart','PackageCheckRecoveryCyclesBeforeRestore')){
         $number=0
         if(-not [int]::TryParse($values[$key],[ref]$number) -or $number -lt 1 -or $number -gt 1000){throw "$key must be a whole number from 1 to 1000."}
         $values[$key]=$number
@@ -4150,7 +4272,8 @@ function Read-FlowConfig {
     if(-not [int]::TryParse([string]$values.InstancesPerRow,[ref]$columns) -or $columns -lt 1 -or $columns -gt 50){throw 'InstancesPerRow must be a whole number from 1 to 50.'}
     $values.InstancesPerRow=$columns
     Assert-LauncherEndpointProxy ([string]$values.RobloxEndpointProxy)
-    $values.EnableCloudflare=[int](Test-LauncherCloudflareEnabled $values)
+    $values.EnableVpnCheck=[int](Test-LauncherVpnEnabled $values)
+    foreach($key in @('VpnConnectTimeout','VpnPollInterval','VpnFailuresBeforeDataReplacement')){$number=0;if(-not [int]::TryParse([string]$values[$key],[ref]$number) -or $number -lt 1 -or $number -gt 86400){throw "$key must be a whole number from 1 to 86400."};$values[$key]=$number}
     $values.ConfigFilePath=[IO.Path]::GetFullPath($Path)
     
     if ($seen.ContainsKey('LdConsolePath') -and -not $seen.ContainsKey('LdPlayerInstallPath')) {
@@ -4790,7 +4913,7 @@ function Invoke-ReservedEmulatorLaunch {
         if($null -eq $current -or $current.ProcessId -le 0 -or $RestartRunning){Reserve-DynamicEmulatorLaunch $current}
         if ($null -ne $current -and $current.ProcessId -gt 0) {
             if (-not $RestartRunning) { return }
-            Write-FlowStatus 'Scheduled restart slot and delay are available. Closing running user apps first...'
+            Write-FlowStatus 'Restart slot available. Closing running user apps first...'
             Set-EmulatorLiveObservation -EmulatorState Restarting -ResetApps
             Close-AppsBeforeEmulatorRestart
             Invoke-Ld -Arguments @('quit','--index',"$InstanceIndex") | Out-Null
@@ -4800,7 +4923,7 @@ function Invoke-ReservedEmulatorLaunch {
                 if ($null -eq $current -or $current.ProcessId -le 0) { break }
                 Start-Sleep -Seconds ([math]::Max(1,$Config.PollInterval))
             } while ([datetime]::UtcNow -lt $closeDeadline)
-            if ($null -ne $current -and $current.ProcessId -gt 0) { throw [TimeoutException]::new('LDPlayer did not close for its scheduled restart.') }
+            if ($null -ne $current -and $current.ProcessId -gt 0) { throw [TimeoutException]::new('LDPlayer did not close for restart.') }
             Start-Sleep -Seconds $Config.InstanceRelaunchDelay
         }
         if(-not (Test-LoadingActionPermission)){continue}
@@ -4809,8 +4932,8 @@ function Invoke-ReservedEmulatorLaunch {
         Write-FlowStatus 'Starting emulator...'
         Set-EmulatorLiveObservation -EmulatorState Starting -ResetApps
         $script:GameLinkSentAt=@{}
-        $script:CloudflareUidCache=$null
-        $script:CloudflareUidCacheTicks=0
+        
+        
         try { Invoke-Ld -Arguments @('launch', '--index', "$InstanceIndex") | Out-Null }
         catch [TimeoutException] {Register-FlowStageTimeout -Stage Instance;throw}
         finally { if(-not $Config.LauncherServerGroup){[IO.File]::WriteAllText($LaunchStateFile, ([datetime]::UtcNow.Ticks).ToString())} }
@@ -4827,7 +4950,7 @@ function Close-AppsBeforeEmulatorRestart {
     
     
     $installed=Invoke-Android 'shell pm list packages -3'
-    $packages=@($Config.GamePackages)+@($CloudflarePackage)
+    $packages=@($Config.GamePackages)
     foreach ($line in ($installed -split '\r?\n')) {
         if ($line -match '^package:([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+)\s*$') { $packages+= $Matches[1] }
     }
@@ -4856,11 +4979,39 @@ function Wait-FlowPause {
 
 function Ensure-SessionVpn {
     param([switch]$Force)
-    if(-not (Test-LauncherCloudflareEnabled)){return}
+    if(-not (Test-LauncherVpnEnabled)){return}
+    Assert-PoolSetupTurn
+    $limit=2;if($Config.VpnFailuresBeforeDataReplacement){$limit=[int]$Config.VpnFailuresBeforeDataReplacement}
+    if([int]$script:VpnConnectionFailureCount -ge $limit){Request-NoRootReplacement "VPN failed to connect for $limit consecutive checks."}
+    if($script:VpnRestartPending){Invoke-LauncherVpnRestart}
     if(-not $Force -and $script:AppDataBootIdentity -gt 0 -and $script:VpnVerifiedBoot -eq $script:AppDataBootIdentity){return}
-    $script:RecoveryScope='VPN'
-    Ensure-CloudflareConnected
-    $script:RecoveryScope='Game';$script:VpnVerifiedBoot=$script:AppDataBootIdentity
+    $seconds=30;if($Config.VpnConnectTimeout){$seconds=[int]$Config.VpnConnectTimeout}
+    $interval=2;if($Config.VpnPollInterval){$interval=[int]$Config.VpnPollInterval}
+    $deadline=(Get-LauncherVpnTime).AddSeconds($seconds);$script:RecoveryScope='VPN'
+    Write-FlowStatus "Waiting up to ${seconds}s for any connected VPN..." -Key VpnConnection
+    while((Get-LauncherVpnTime) -lt $deadline){
+        Assert-PoolSetupTurn
+        if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped during VPN connection checks.')}
+        $remaining=[int][math]::Ceiling(($deadline-(Get-LauncherVpnTime)).TotalSeconds)
+        $connected=$false
+        try{$connected=Test-LauncherVpnConnected -Seconds ([math]::Min(6,$remaining))}
+        catch [System.Management.Automation.PipelineStoppedException]{throw}
+        catch [OperationCanceledException]{throw}
+        catch { }
+        if($connected){
+            $script:VpnConnectionFailureCount=0;$script:VpnFailureBoot=0;$script:VpnRestartPending=$false
+            $script:VpnVerifiedBoot=$script:AppDataBootIdentity;$script:RecoveryScope='Game'
+            Write-FlowStatus 'VPN connected. Consecutive VPN failures reset.' -Key VpnConnection;return
+        }
+        $remaining=[int][math]::Ceiling(($deadline-(Get-LauncherVpnTime)).TotalSeconds)
+        if($remaining -gt 0){Wait-FlowPause ([math]::Min($interval,$remaining))}
+    }
+    if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped before VPN recovery.')}
+    $boot=[long]$script:AppDataBootIdentity
+    if($script:VpnFailureBoot -ne $boot -or [int]$script:VpnConnectionFailureCount -eq 0){$script:VpnConnectionFailureCount=1+[int]$script:VpnConnectionFailureCount;$script:VpnFailureBoot=$boot}
+    Write-FlowStatus "No VPN connected for ${seconds}s. Consecutive failures: $($script:VpnConnectionFailureCount)/$limit." -Key VpnFailure -Emulator
+    if([int]$script:VpnConnectionFailureCount -ge $limit){Request-NoRootReplacement "VPN did not connect within ${seconds}s on $limit consecutive emulator boots."}
+    $script:VpnRestartPending=$true;Invoke-LauncherVpnRestart
 }
 
 
@@ -5056,25 +5207,7 @@ function Get-ScreenXml {
     return ,$screen
 }
 
-function Wait-CloudflareState {
-    param([string[]]$States, [int]$Seconds)
-    $deadline = [datetime]::UtcNow.AddSeconds($Seconds)
-    while ([datetime]::UtcNow -lt $deadline) {
-        if($script:PoolRole -eq 'Setup'){Assert-PoolSetupTurn}
-        try { $screen = Get-ScreenXml -Deadline $deadline }
-        catch [TimeoutException] { return '' }
-        if ($null -ne $screen) {
-            foreach ($node in $screen.SelectNodes('//node')) {
-                if ($node.GetAttribute('resource-id') -eq ($CloudflarePackage + ':id/connectionStateTv')) {
-                    $state = $node.GetAttribute('text')
-                    if ($States -ccontains $state) { return $state }
-                }
-            }
-        }
-        Start-Sleep -Seconds $Config.CloudflarePollInterval
-    }
-    return ''
-}
+
 
 function Tap-ScreenCenter {
     $sizeOutput = Invoke-Android 'shell wm size'
@@ -5328,44 +5461,9 @@ function Test-AppRunning {
     return ($pids -match '^\d+(?:\s+\d+)*$')
 }
 
-function Get-AppUid {
-    param([string]$Package)
-    $owner = Invoke-Android "shell stat -c %u /data/user/0/$Package"
-    if ($owner.Trim() -match '^\d+$') { return [int]$owner.Trim() }
-    $app = Get-AndroidProcesses | Where-Object { $_.Name -ceq $Package -and $_.State -notmatch '^[ZX]' } | Select-Object -First 1
-    if ($null -ne $app) { return $app.Uid }
-    return $null
-}
 
-function Test-CloudflareVpnConnected {
-    
-    $uid=$null
-    if ($script:CloudflareUidCacheTicks -gt 0 -and $script:CloudflareUidCacheInstance -eq $InstanceIndex) {
-        $age=([Diagnostics.Stopwatch]::GetTimestamp()-$script:CloudflareUidCacheTicks)/[double][Diagnostics.Stopwatch]::Frequency
-        if ($age -lt 60) { $uid=$script:CloudflareUidCache }
-    }
-    if ($null -eq $uid) {
-        $uid=Get-AppUid -Package $CloudflarePackage
-        if ($null -ne $uid) {
-            $script:CloudflareUidCache=$uid
-            $script:CloudflareUidCacheInstance=$InstanceIndex
-            $script:CloudflareUidCacheTicks=[Diagnostics.Stopwatch]::GetTimestamp()
-        }
-    }
-    if ($null -eq $uid) { return $false }
-    $uidPattern = '\b(?:EstablishingAppUid|OwnerUid|mOwnerUID)\s*[:=]\s*' + $uid + '\b'
-    $connectivity = Invoke-Android 'shell dumpsys -t 5 connectivity'
-    if ($connectivity -match 'DUMP TIMEOUT') { throw 'Android VPN service is not responding.' }
-    
-    foreach ($agent in [regex]::Matches($connectivity, '(?m)^\s*NetworkAgentInfo\{[^\r\n]*')) {
-        if ($agent.Value -match '\btype:\s*VPN\[' -and
-            $agent.Value -match '\bstate:\s*CONNECTED/CONNECTED\b' -and
-            $agent.Value -match $uidPattern) {
-            return $true
-        }
-    }
-    return $false
-}
+
+
 
 
 
@@ -5784,68 +5882,7 @@ function Test-EmulatorResponsive {
 
 
 
-function Ensure-CloudflareConnected {
-    if(-not (Test-LauncherCloudflareEnabled)){return}
-    $attempt=0
-    while ($true) {
-        $attempt++
-        $connectionTimedOut=$false
-        Write-FlowStatus "Checking VPN (attempt $attempt)..."
-        try {
-            $connected=$false
-            try { $connected=Test-CloudflareVpnConnected }
-            catch [System.Management.Automation.PipelineStoppedException] { throw }
-            catch [OperationCanceledException] { throw }
-            catch { Write-FlowStatus ('Background VPN status is unavailable: '+$_.Exception.Message+'. Checking Cloudflare itself.') }
-            if ($connected) {
-                Reset-FlowStageTimeout -Stage Cloudflare
-                Write-FlowStatus 'VPN connected.'
-                return
-            }
-            if (Test-AppForeground -Package $CloudflarePackage) {
 
-            }
-            else {
-                Write-FlowStatus "Opening VPN app..."
-                Invoke-Ld -Arguments @('killapp', '--index', "$InstanceIndex", '--packagename', $CloudflarePackage) | Out-Null
-                Start-Sleep -Seconds $Config.CloudflareRetryDelay
-                Invoke-Ld -Arguments @('runapp', '--index', "$InstanceIndex", '--packagename', $CloudflarePackage) | Out-Null
-            }
-            $state = Wait-CloudflareState -States @('Disconnected', 'Connected') -Seconds $Config.CloudflareOpenTimeout
-            if ($state -ceq 'Connected') { Reset-FlowStageTimeout -Stage Cloudflare;Write-FlowStatus 'VPN connected.'; return }
-            if ($state -ceq 'Disconnected') {
-                Tap-ScreenCenter
-                Write-FlowStatus "Waiting for VPN connection (up to $($Config.CloudflareConnectTimeout)s)..."
-                $state = Wait-CloudflareState -States @('Connected') -Seconds $Config.CloudflareConnectTimeout
-                if ($state -ceq 'Connected') { Reset-FlowStageTimeout -Stage Cloudflare;Write-FlowStatus 'VPN connected.'; return }
-            }
-            $connectionTimedOut=$true
-        }
-        catch [System.Management.Automation.PipelineStoppedException] { throw }
-        catch [OperationCanceledException] { throw }
-        catch [TimeoutException] {$connectionTimedOut=$true;Write-FlowStatus 'Cloudflare check timed out. Rechecking the background connection before recovery.'}
-        catch { Write-FlowStatus ('Cloudflare check failed: '+$_.Exception.Message+'. Retrying Cloudflare; the game app stays untouched.') }
-
-        
-        try {
-            if (Test-CloudflareVpnConnected) { Reset-FlowStageTimeout -Stage Cloudflare;Write-FlowStatus 'VPN connected.'; return }
-        }
-        catch [System.Management.Automation.PipelineStoppedException] { throw }
-        catch [OperationCanceledException] { throw }
-        catch { }
-        if($connectionTimedOut){Register-FlowStageTimeout -Stage Cloudflare}
-        if (-not (Test-EmulatorResponsive)) { throw [TimeoutException]::new('Emulator stopped responding during Cloudflare setup.') }
-        try {
-            Invoke-Ld -Arguments @('killapp', '--index', "$InstanceIndex", '--packagename', $CloudflarePackage) | Out-Null
-        }
-        catch [System.Management.Automation.PipelineStoppedException] { throw }
-        catch [OperationCanceledException] { throw }
-        catch { Write-FlowStatus ('Could not close Cloudflare yet: '+$_.Exception.Message) }
-        if ($Config.MaxCloudflareAttempts -gt 0 -and $attempt -ge $Config.MaxCloudflareAttempts) { throw "Cloudflare did not connect after $attempt attempts. The game app was left untouched." }
-        Write-FlowStatus 'Cloudflare is not connected. Reopening Cloudflare before proceeding.'
-        Start-Sleep -Seconds $Config.CloudflareRetryDelay
-    }
-}
 
 
 
@@ -6934,7 +6971,7 @@ function Invoke-WorkerWithInstanceReplacement {
             $script:PackageCheckRestartPending=$false;Reset-PackageCheckRecovery
             $script:CurrentEmulatorInstance=$null;$script:RequiredAppsCheckedKey=$null;;$script:AppDataBootIdentity=0;$script:AppDataAdbSerial=$null
             ;;$script:LoadedAppDataCaptures=@{};;;;
-            $script:VpnVerifiedBoot=0;$script:CloudflareUidCache=$null;$script:EmulatorUptimeProcessId=0;$script:StartupFailureCount=0;$script:GameLinkSentAt=@{}
+            $script:VpnVerifiedBoot=0;$script:EmulatorUptimeProcessId=0;$script:StartupFailureCount=0;$script:GameLinkSentAt=@{}
             Clear-ProcessCheckCache
             Write-FlowStatus "Worker assigned to instance $InstanceIndex. Starting normal setup." -Emulator
         }catch{
@@ -7279,7 +7316,7 @@ function Set-EmulatorRestoreRequired {
 }
 
 function Register-FlowStageTimeout {
-    param([ValidateSet('Cloudflare','Instance','Game')][string]$Stage,[string]$Reason='Game attempt timed out.')
+    param([ValidateSet('Instance','Game')][string]$Stage,[string]$Reason='Game attempt timed out.')
     
     if($Stage -eq 'Game'){Register-GameAttemptFailure -Reason $Reason;return}
     if($Stage -eq 'Instance'){return}
@@ -7287,7 +7324,7 @@ function Register-FlowStageTimeout {
     if($null -eq $script:FlowTimeoutCounts){$script:FlowTimeoutCounts=@{}}
     $key=$Stage
     if($Stage -eq 'Game'){$key+='|'+$Config.GamePackage}
-    $limit=switch($Stage){'Cloudflare'{$Config.CloudflareTimeoutLimit};'Instance'{$Config.InstanceOpenTimeoutLimit};'Game'{$Config.GameOpenTimeoutLimit}}
+    $limit=switch($Stage){'Instance'{$Config.InstanceOpenTimeoutLimit};'Game'{$Config.GameOpenTimeoutLimit}}
     if(-not $limit){return}
     $script:FlowTimeoutCounts[$key]=1+[int]$script:FlowTimeoutCounts[$key]
     Write-FlowStatus ("$Stage timeout $($script:FlowTimeoutCounts[$key])/$limit.")
@@ -7411,7 +7448,7 @@ function Confirm-RequiredEmulatorApps {
     Confirm-NoRootAdb -BootIdentity $BootIdentity
     if($script:PendingInstanceReplacement){Request-NoRootReplacement 'An instance replacement is already pending.'}
     $required=@($Config.GamePackages)
-    if(-not $script:NoRootMaintenance -and (Test-LauncherCloudflareEnabled)){$required=@($CloudflarePackage)+$required}
+
     $key="$BootIdentity|$($required -join ',')"
     if($script:RequiredAppsCheckedKey -ceq $key){return}
     if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped during package verification.')}
@@ -7645,6 +7682,7 @@ function Write-LauncherConfigValues {
     foreach ($line in [IO.File]::ReadAllLines($Path)) {
         if ($line -match '^\s*([^#;=]+)=(.*)$') {
             $name=ConvertTo-LauncherConfigKey $Matches[1].Trim()
+            if($name -in @('CloudflareOpenTimeout','CloudflareConnectTimeout','CloudflarePollInterval','CloudflareRetryDelay','CloudflareTimeoutLimit','MaxCloudflareAttempts')){continue}
             if ($ReplaceServerLinks -and ($name -eq 'ServerLink' -or $name -match '^ServerLink\.[1-9][0-9]*$')) {continue}
             if ($Values.ContainsKey($name)) {
                 $value=[string]$Values[$name]
@@ -8265,7 +8303,7 @@ function Invoke-PoolInstanceTurn {
     
     $PoolWorkerControl=$Record
     $Config=$Record.Config.Clone();$Config.LdPlayerIds=@($Settings.LdPlayerIds)
-    $InstanceIndex=[int]$Record.Id;$CloudflarePackage='com.cloudflare.onedotonedotonedotone';$UiDumpPath='/sdcard/launcher-flow.xml'
+    $InstanceIndex=[int]$Record.Id;$UiDumpPath='/sdcard/launcher-flow.xml'
     $LaunchStateFile=$Settings.PoolLaunchStateFile;$LaunchMutexName=$Settings.PoolLaunchMutexName
     try{
         if($Role -eq 'Setup'){
@@ -8706,11 +8744,12 @@ function Invoke-SelectedEmulators {
 
 function Read-LauncherUiConfig {
     param([string]$Path)
+    Update-LauncherConfigFormat $Path
     $values=[ordered]@{}
     $capturedDefaults=Get-LauncherDefaultConfigValues
     foreach($key in $capturedDefaults.Keys){$values[$key]=$capturedDefaults[$key]}
     foreach($line in [IO.File]::ReadAllLines($Path)) {
-        if($line -match '^\s*([^#;=]+)=(.*)$') {$values[(ConvertTo-LauncherConfigKey $Matches[1].Trim())]=$Matches[2].Trim()}
+        if($line -match '^\s*([^#;=]+)=(.*)$') {$key=ConvertTo-LauncherConfigKey $Matches[1].Trim();if($key -notin @('CloudflareOpenTimeout','CloudflareConnectTimeout','CloudflarePollInterval','CloudflareRetryDelay','CloudflareTimeoutLimit','MaxCloudflareAttempts')){$values[$key]=$Matches[2].Trim()}}
     }
     return $values
 }
@@ -8841,7 +8880,7 @@ function Invoke-LauncherForceCloseProcesses {
 }
 
 function Close-AppsBeforeManualShutdown {
-    $packages=@(@($Config.GamePackages)+@('com.cloudflare.onedotonedotonedotone')|Select-Object -Unique)
+    $packages=@(@($Config.GamePackages)|Select-Object -Unique)
     foreach($package in $packages){if($package -notmatch '^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$'){throw 'Invalid app package in the shutdown settings.'}}
     foreach($package in $packages){
         if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Instance shutdown cancelled before the next app close.')}
@@ -9158,7 +9197,7 @@ function Read-LauncherUiSettings {
 
     if(-not $values.Contains('RecoveryMode')){$values['RecoveryMode']='Backup'}
     if(-not $values.Contains('RecoveryTemplateId')){$values['RecoveryTemplateId']='0'}
-    $labels=@{UniversalAdbInterval='Universal ADB interval (seconds)';RobloxEndpointProxy='Roblox endpoint proxy (login:password@host:port)';AppStateRecoveryTimeout='Unknown/hidden/closed app timeout (seconds)';AppAttemptFailureLimit='Failed app/game attempts before data replacement';GamePackages='Game app packages';MaxLoadingInstances='Emulators loading at once';MaxReplacingInstances='Concurrent recoveries (data/instance)';CloudflareTimeoutLimit='VPN timeouts before data replacement';InstanceOpenTimeoutLimit='Startup timeouts before data replacement';GameOpenTimeoutLimit='Game timeouts before data replacement';RestoreBackupFile='Restore backup (.ldbk)';AutoRestartHours='Restart after (hours)';PostSyncDelay='Pause after disk sync (seconds)';ExcludedLdPlayerIds='Excluded emulator IDs';LdPlayerInstallPath='LDPlayer installation folder';GameCheckInterval='Game check interval (seconds)';GameHomeTimeout='Home timeout after link (seconds)';GameJoinTimeout='Join timeout (seconds)';LauncherOpenTimeout='Game app opening timeout (seconds)'}
+    $labels=@{VpnConnectTimeout='VPN connection timeout (seconds)';VpnPollInterval='VPN check interval (seconds)';VpnFailuresBeforeDataReplacement='Consecutive VPN failures before data replacement';UniversalAdbInterval='Universal ADB interval (seconds)';RobloxEndpointProxy='Roblox endpoint proxy (login:password@host:port)';AppStateRecoveryTimeout='Unknown/hidden/closed app timeout (seconds)';AppAttemptFailureLimit='Failed app/game attempts before data replacement';GamePackages='Game app packages';MaxLoadingInstances='Emulators loading at once';MaxReplacingInstances='Concurrent recoveries (data/instance)';InstanceOpenTimeoutLimit='Startup timeouts before data replacement';GameOpenTimeoutLimit='Game timeouts before data replacement';RestoreBackupFile='Restore backup (.ldbk)';AutoRestartHours='Restart after (hours)';PostSyncDelay='Pause after disk sync (seconds)';ExcludedLdPlayerIds='Excluded emulator IDs';LdPlayerInstallPath='LDPlayer installation folder';GameCheckInterval='Game check interval (seconds)';GameHomeTimeout='Home timeout after link (seconds)';GameJoinTimeout='Join timeout (seconds)';LauncherOpenTimeout='Game app opening timeout (seconds)'}
     $Ui.Settings.Rows.Clear()
     $labels['InstancesPerRow']='Instances per row'
     $labels['ResetInstanceCount']='Game emulators after reset (plus template 0)'
@@ -9174,13 +9213,13 @@ function Read-LauncherUiSettings {
     $labels['MaxLoadingInstancesAboveThreshold']='Loading limit above running threshold'
     $groups=[ordered]@{
         'Instances and workload'=@('LdPlayerInstallPath','LdConsolePath','GamePackages','MaxLoadingInstances','LoadingInstanceThreshold','MaxLoadingInstancesAboveThreshold','MaxReplacingInstances','EmulatorsPerServerLink','InstancesPerRow')
-        'Timeout and failure counts'=@('InstanceOpenTimeoutLimit','CloudflareTimeoutLimit','PackageCheckFailuresBeforeRestart','AppCrashLimit','AppAttemptFailureLimit','MaxCloudflareAttempts','MaxServerLinkAttempts')
-        'Timeouts (seconds)'=@('LdPlayerOpenTimeout','CloudflareOpenTimeout','CloudflareConnectTimeout','LauncherOpenTimeout','GameJoinTimeout','GameHomeTimeout','AppStateRecoveryTimeout','CommandTimeout')
-        'Check intervals and retry delays (seconds)'=@('UniversalAdbInterval','GameCheckInterval','PollInterval','MinCheckDelay','RetryDelay','PackageCheckRetryDelay','CloudflarePollInterval','CloudflareRetryDelay','InstanceLaunchDelay','InstanceRelaunchDelay','LauncherRelaunchDelay')
+        'Timeout and failure counts'=@('VpnFailuresBeforeDataReplacement','InstanceOpenTimeoutLimit','PackageCheckFailuresBeforeRestart','AppCrashLimit','AppAttemptFailureLimit','MaxServerLinkAttempts')
+        'Timeouts (seconds)'=@('VpnConnectTimeout','LdPlayerOpenTimeout','LauncherOpenTimeout','GameJoinTimeout','GameHomeTimeout','AppStateRecoveryTimeout','CommandTimeout')
+        'Check intervals and retry delays (seconds)'=@('VpnPollInterval','UniversalAdbInterval','GameCheckInterval','PollInterval','MinCheckDelay','RetryDelay','PackageCheckRetryDelay','InstanceLaunchDelay','InstanceRelaunchDelay','LauncherRelaunchDelay')
         'Scheduled restart and shutdown'=@('AutoRestartHours','PostSyncDelay')
         'Game monitoring'=@('RobloxEndpointProxy','MonitorGame','GameReadyLogMarker','LogSnapshotLdPlayerId')
     }
-    $hidden=@('EnableCloudflare','GroupServerLink','PollInterval','MinCheckDelay','RobloxEndpointProxy','LogSnapshotLdPlayerId','GameReadyLogMarker','PackageCheckFailuresBeforeRestart','PackageCheckRetryDelay','ResetInstanceCount','RestoreBackupFile','RecoveryMode','RecoveryTemplateId','SkipRepairNextStart','ServerLink','GameOpenTimeoutLimit','PackageCheckRecoveryCyclesBeforeRestore','MaxInstanceLaunchAttempts')
+    $hidden=@('EnableVpnCheck','GroupServerLink','PollInterval','MinCheckDelay','RobloxEndpointProxy','LogSnapshotLdPlayerId','GameReadyLogMarker','PackageCheckFailuresBeforeRestart','PackageCheckRetryDelay','ResetInstanceCount','RestoreBackupFile','RecoveryMode','RecoveryTemplateId','SkipRepairNextStart','ServerLink','GameOpenTimeoutLimit','PackageCheckRecoveryCyclesBeforeRestore','MaxInstanceLaunchAttempts')
     $visible=@($values.Keys|Where-Object{$_ -notin $hidden -and $_ -notmatch '^ServerLink\.[1-9][0-9]*$'})
     $settingNames=New-Object 'System.Collections.Generic.List[string]';$assigned=@{}
     if($visible -contains 'ExcludedLdPlayerIds'){$settingNames.Add('ExcludedLdPlayerIds');$assigned['ExcludedLdPlayerIds']=$true}
@@ -9219,7 +9258,7 @@ function Read-LauncherUiSettings {
     $linkKeys=@($values.Keys|Where-Object{$_ -match '^ServerLink\.[1-9][0-9]*$'}|Sort-Object{[int]($_.Split('.')[1])})
     $links=if($linkKeys.Count){@($linkKeys|ForEach-Object{[string]$values[$_]})}else{@([string]$values.ServerLink)}
     $Ui.ServerLinks.Text=(@($links|Where-Object{$_ -and $_.Trim()}|ForEach-Object{$_.Trim()}) -join "`r`n")
-    if($Ui.EnableCloudflare){$Ui.EnableCloudflare.Checked=Test-LauncherCloudflareEnabled $values}
+    if($Ui.EnableVpnCheck){$Ui.EnableVpnCheck.Checked=Test-LauncherVpnEnabled $values}
     if($Ui.GroupServerLink){$Ui.GroupServerLink.Text=[string]$values.GroupServerLink}
     $Ui.NextBatchInventory=[datetime]::MinValue
     if($Ui.EndpointProxy){$Ui.EndpointProxy.Text=[string]$values.RobloxEndpointProxy}
@@ -9275,7 +9314,7 @@ function Save-LauncherUiSettings {
     if($Ui.EndpointProxy){$values.RobloxEndpointProxy=$Ui.EndpointProxy.Text.Trim()}
     Assert-LauncherEndpointProxy ([string]$values.RobloxEndpointProxy)
     if($Ui.GroupServerLink){$values.GroupServerLink=$Ui.GroupServerLink.Text.Trim();Assert-LauncherGroupServerLink ([string]$values.GroupServerLink)}
-    if($Ui.EnableCloudflare){$values.EnableCloudflare=if($Ui.EnableCloudflare.Checked){'1'}else{'0'}}
+    if($Ui.EnableVpnCheck){$values.EnableVpnCheck=if($Ui.EnableVpnCheck.Checked){'1'}else{'0'}}
     $links=@(Get-LauncherUiServerLinks)
     
     for($i=0;$i -lt $links.Count;$i++){$values['ServerLink.'+($i+1)]=$links[$i]}
@@ -10005,7 +10044,7 @@ function Update-LauncherUi {
     if($Ui.ArrangeTask){Set-LauncherUiProperty $Ui.Reset Enabled $false;$canStart=$false}
     if($Ui.SdTask){$canStart=$false}
     Set-LauncherUiProperty $Ui.Start Enabled ([bool]$canStart)
-    if($Ui.EnableCloudflare){Set-LauncherUiProperty $Ui.EnableCloudflare Enabled ([bool]$canStart)}
+    if($Ui.EnableVpnCheck){Set-LauncherUiProperty $Ui.EnableVpnCheck Enabled ([bool]$canStart)}
     if($Ui.GroupServerLink){Set-LauncherUiProperty $Ui.GroupServerLink ReadOnly ([bool]($busy -or $forceBusy -or $Ui.ExportTask -or $Ui.ImportTask))}
     if($Ui.ServerGroup){Set-LauncherUiProperty $Ui.ServerGroup Enabled ([bool]$canStart);if($canStart){Update-LauncherServerGroupChoices}}
     $status=if($forceBusy){$(if($Ui.CloseCancelRequested){'Cancelling instance shutdown - waiting for the current safe step...'}elseif($Ui.ForceCloseTask){if($Ui.CloseInstances){'Closing apps and running LDPlayer instances...'}else{'Force closing LDPlayer processes...'}}else{'Waiting for current operations to stop before closing LDPlayer...'})}elseif($Ui.StopPending -and $busy){'Stopping - waiting for the current operation to finish...'}elseif($resetBusy){'Resetting emulators - settings are locked'}elseif($busy){'Running - settings are locked'}else{'Stopped - settings can be changed'}
@@ -10204,7 +10243,7 @@ function Show-LauncherUi {
     $proxyLabel=New-Object Windows.Forms.Label;$proxyLabel.Text='Roblox endpoint proxy (optional): login:password@hostname:port';$proxyLabel.AutoSize=$true;$proxyLabel.Margin=[Windows.Forms.Padding]::new(3,3,3,5);$linkPanel.Controls.Add($proxyLabel,0,3)
     $groupLinkLabel=New-Object Windows.Forms.Label;$groupLinkLabel.Text='Server link for selected group';$groupLinkLabel.AutoSize=$true;$groupLinkLabel.Margin=[Windows.Forms.Padding]::new(3,8,3,3);$linkPanel.Controls.Add($groupLinkLabel,0,4)
     $groupLinkInput=New-Object Windows.Forms.TextBox;$Ui.GroupServerLink=$groupLinkInput;$groupLinkInput.Dock='Top';$groupLinkInput.MaxLength=8192;$groupLinkInput.Margin=[Windows.Forms.Padding]::new(3,3,3,8);$linkPanel.Controls.Add($groupLinkInput,0,5)
-    $Ui.EnableCloudflare=Add-LauncherCloudflareToggle $linkPanel
+    $Ui.EnableVpnCheck=Add-LauncherVpnToggle $linkPanel
     $settingsLayout.Controls.Add($linkPanel,0,0);$settingsLayout.Controls.Add($grid,0,1)
     $linksInput.Add_TextChanged({Update-LauncherUiInputSizes -Part Links});$linksInput.Add_SizeChanged({Update-LauncherUiInputSizes -Part Links})
     $grid.Add_CellDoubleClick({param($sender,$event) if($event.RowIndex -ge 0 -and $event.ColumnIndex -eq 1 -and -not $Ui.Settings.ReadOnly){$null=$Ui.Settings.BeginEdit($true)}})
