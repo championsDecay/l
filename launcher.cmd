@@ -21,7 +21,21 @@ powershell.exe -NoProfile -STA -NonInteractive %flowWindow% -Command "$content =
 set "flowExit=%ERRORLEVEL%"
 if not "%flowExit%"=="0" pause
 exit /b %flowExit%
-:LAUNCHER_POWERSHELLfunction Assert-LauncherSdClosed {
+:LAUNCHER_POWERSHELLfunction Assert-LauncherSdBackupsReady {
+    param($Settings=$Config)
+    $state=$Settings.RestoreStateDirectory
+    if(-not $state){
+        $hash=[Security.Cryptography.SHA256]::Create()
+        try{$digest=[BitConverter]::ToString($hash.ComputeHash([Text.Encoding]::UTF8.GetBytes([IO.Path]::GetFullPath($Settings.LdPlayerInstallPath).ToLowerInvariant()))).Replace('-','').Substring(0,24)}finally{$hash.Dispose()}
+        $state=Join-Path (Get-LauncherConfigRoot $Settings.ConfigFilePath) ('restore\'+$digest)
+    }
+    $path=Join-Path $state 'sd-replacement.json'
+    if([IO.File]::Exists($path)){
+        $journal=ConvertFrom-Json ([IO.File]::ReadAllText($path))
+        if($journal.Kind -ceq 'TemplateSdReplacement' -and $journal.Phase -ne 'Completed' -and @($journal.Backups).Count){throw 'SD backup updates are unfinished. Use Replace all SD cards to resume before starting the tool.'}
+    }
+}
+function Assert-LauncherSdClosed {
     param($Settings)
     try{Assert-AllBackupEmulatorsClosed $Settings}catch{throw 'Close all LDPlayer instances and their background processes before replacing SD disks, including LDPlayer 0.'}
 }
@@ -32,7 +46,7 @@ function Start-LauncherUiSdReplacement {
     Assert-LauncherSdClosed $settings
     $inventory=Get-BootInventory $settings;$count=@($inventory.Keys|Where-Object{[int]$_ -gt 0}).Count
     if(-not $inventory.ContainsKey(0) -or -not $count){throw 'LDPlayer 0 and at least one destination emulator must exist.'}
-    $message="Replace SD contents in ALL $count registered emulators except LDPlayer 0, including excluded IDs?`r`n`r`nSource: installed LDPlayer 0 sdcard.vmdk.`r`nExisting destination SD files, scripts and preferences will be overwritten. Data disks, VM identities and saved backups stay unchanged. All emulators must remain closed."
+    $message="Replace SD contents in ALL $count registered emulators except LDPlayer 0, including excluded IDs, AND all existing saved emulator backups?`r`n`r`nSource: installed LDPlayer 0 sdcard.vmdk.`r`nExisting destination SD files, scripts and preferences will be overwritten. Backup SD checksums will be updated. Data disks and VM identities stay unchanged. All emulators must remain closed."
     if([Windows.Forms.MessageBox]::Show($Ui.Form,$message,'Replace all SD cards',[Windows.Forms.MessageBoxButtons]::YesNo,[Windows.Forms.MessageBoxIcon]::Warning) -ne [Windows.Forms.DialogResult]::Yes){return}
     $text=[IO.File]::ReadAllText($Ui.LauncherPath);$marker=':LAUNCHER_'+'POWERSHELL';$t=$null;$e=$null
     $ast=[Management.Automation.Language.Parser]::ParseInput($text.Substring($text.LastIndexOf($marker)+$marker.Length),[ref]$t,[ref]$e);if($e.Count){throw 'Could not prepare the SD replacement worker.'}
@@ -41,7 +55,7 @@ function Start-LauncherUiSdReplacement {
     try{
         $null=$worker.AddScript('param($Definitions,$Settings,$StopPath) $ErrorActionPreference="Stop"; . ([scriptblock]::Create($Definitions)); Invoke-LauncherSdReplacement $Settings $StopPath').AddArgument($definitions).AddArgument($settings).AddArgument($stop)
         $Ui.SdTask=@{Worker=$worker;Handle=$worker.BeginInvoke();StopPath=$stop};Set-LauncherUiProperty $Ui.ReplaceSd Text 'Cancel SD replacement'
-        if($Ui.Tabs){$Ui.Tabs.SelectedTab=$Ui.LogTab};Add-LauncherUiLog "Replacing all emulator SD disks from LDPlayer 0. Saved backups are unchanged.`r`n";Update-LauncherUi
+        if($Ui.Tabs){$Ui.Tabs.SelectedTab=$Ui.LogTab};Add-LauncherUiLog "Replacing emulator and saved-backup SD disks from LDPlayer 0.`r`n";Update-LauncherUi
     }catch{$worker.Dispose();throw}
 }
 function Copy-LauncherSdDisk {
@@ -106,6 +120,11 @@ function Invoke-LauncherSdReplacement {
             $journal=@{Kind='TemplateSdReplacement';Token=[guid]::NewGuid().ToString('N');Phase='Working';SourceHash=$sourceHash;SourceUuid=$sourceUuid;Length=$sourceLock.Length;Rows=$rows}
             $null=[IO.Directory]::CreateDirectory($Settings.RestoreStateDirectory);Write-TemplateStageManifest $state $journal
         }
+        if(-not ($journal.PSObject.Properties.Name -contains 'Backups') -and -not ($journal -is [hashtable] -and $journal.ContainsKey('Backups'))){
+            $plans=@(Get-LauncherSdBackupPlans $Settings $sourceUuid)
+            if($journal -is [hashtable]){$journal.Backups=$plans}else{$journal|Add-Member NoteProperty Backups $plans -Force}
+            Write-TemplateStageManifest $state $journal
+        }
         Initialize-OfflineDiskNative
         foreach($row in $journal.Rows){
             if([IO.File]::Exists($StopPath)){throw [OperationCanceledException]::new('SD replacement cancelled. Use the same button to resume.')}
@@ -136,11 +155,16 @@ function Invoke-LauncherSdReplacement {
             $row.Phase='Completed';Write-TemplateStageManifest $state $journal
             Write-Host "LDPlayer $($row.Id): SD replacement verified."
         }
+        foreach($backup in @($journal.Backups)){Update-LauncherSdBackup $Settings $journal $backup $state $source $StopPath}
         Assert-LauncherSdClosed $Settings
-        if(@($journal.Rows|Where-Object{$_.Phase -ne 'Completed'}).Count){throw 'Some SD replacements remain unfinished.'}
+        if(@($journal.Rows|Where-Object{$_.Phase -ne 'Completed'}).Count -or @($journal.Backups|Where-Object{$_.Phase -ne 'Completed'}).Count){throw 'Some SD replacements remain unfinished.'}
         $journal.Phase='Completed';Write-TemplateStageManifest $state $journal
-        return @{Count=$journal.Rows.Count}
+        return @{Count=$journal.Rows.Count;Backups=@($journal.Backups).Count}
     }finally{if($sourceLock){$sourceLock.Dispose()};for($i=$mutexes.Count-1;$i -ge 0;$i--){if($held[$i]){$mutexes[$i].ReleaseMutex()};$mutexes[$i].Dispose()}}
+}
+function Set-LauncherSdBackupFile {
+    param([string]$Stage,[string]$Target)
+    [IO.File]::Replace($Stage,$Target,[NullString]::Value)
 }
 function Update-LauncherUiSdReplacement {
     $task=$Ui.SdTask
@@ -151,7 +175,7 @@ function Update-LauncherUiSdReplacement {
             try{
                 $result=@($task.Worker.EndInvoke($task.Handle));if($task.Worker.HadErrors){throw $task.Worker.Streams.Error[0].Exception}
                 if(-not $result.Count -or -not $result[-1].Count){throw 'SD replacement returned no completed result.'}
-                $message="Replaced and verified $($result[-1].Count) SD disks. Saved backups were unchanged."
+                $message="Replaced and verified $($result[-1].Count) emulator SD disks and $($result[-1].Backups) saved SD backups."
                 Add-LauncherUiLog ($message+"`r`n");Show-LauncherAppDataNotice $message 'SD replacement complete'
             }catch{
                 $message='SD replacement did not finish: '+(Get-LauncherImportFailureMessage $_)+'. Use the button again to resume.';Add-LauncherUiLog ($message+"`r`n")
@@ -167,6 +191,74 @@ function Update-LauncherUiSdReplacement {
         foreach($name in @('Settings','ServerLinks','GroupServerLink','EndpointProxy')){Set-LauncherUiProperty $Ui[$name] ReadOnly $true}
         Set-LauncherUiProperty $Ui.Status Text 'Replacing SD disks - all emulators must remain closed'
         Set-LauncherUiProperty $Ui.Workers Text 'Workers: stopped during SD replacement'
+    }
+}
+function Update-LauncherSdBackup {
+    param($Settings,$Journal,$Row,[string]$StatePath,[string]$Source,[string]$StopPath)
+    $root=Get-DiskBackupRoot $Settings;$folder=Join-Path $root ([string][int]$Row.Id)
+    $target=Join-Path $folder 'sdcard.vmdk';$vm=Join-Path $folder 'leidian.vbox';$manifest=Join-Path $folder 'manifest.json'
+    $stage=$target+'.sd-replace-'+$Journal.Token+'.tmp';$manifestStage=$manifest+'.sd-replace-'+$Journal.Token+'.tmp'
+    foreach($file in @($target,$vm,$manifest,$stage,$manifestStage)){Assert-InstanceReplacementDirectory $file $root}
+    if((Get-FileHash -LiteralPath $vm).Hash -ine $Row.VmHash){throw "Backup $($Row.Id) VM registration changed during SD replacement."}
+    $manifestHash=(Get-FileHash -LiteralPath $manifest).Hash
+    if($manifestHash -ine $Row.OriginalManifestHash -and (-not $Row.ManifestHash -or $manifestHash -ine $Row.ManifestHash)){throw "Backup $($Row.Id) manifest changed during SD replacement."}
+    $installed=$Row.Hash -and (Test-DataReplacementDisk $target $Journal.Length $Row.Hash $Row.Uuid)
+    if($Row.Phase -eq 'Completed'){
+        if(-not $installed -or $manifestHash -ine $Row.ManifestHash){throw "Backup $($Row.Id) changed after SD replacement."};return
+    }
+    if([IO.File]::Exists($StopPath)){throw [OperationCanceledException]::new('Stopped before updating SD backups.')}
+    Assert-LauncherSdClosed $Settings
+    Write-Host "Backup $($Row.Id): updating and verifying SD disk..."
+    if(-not $installed -and -not ($Row.Hash -and (Test-DataReplacementDisk $stage $Journal.Length $Row.Hash $Row.Uuid))){
+        $hash=Copy-LauncherSdDisk $Source $stage $StopPath
+        if($hash -ine $Journal.SourceHash -or (Get-FileHash -LiteralPath $stage).Hash -ine $Journal.SourceHash){throw 'The backup SD copy did not verify.'}
+        Set-TemplateDiskHostUuid $stage $Row.Uuid;$Row.Hash=(Get-FileHash -LiteralPath $stage).Hash
+        if(-not (Test-DataReplacementDisk $stage $Journal.Length $Row.Hash $Row.Uuid)){throw 'The staged backup SD failed verification.'}
+    }
+    if(-not $Row.NewManifest){
+        $Row.NewManifest=ConvertFrom-Json ($Row.OriginalManifest|ConvertTo-Json -Depth 40)
+        $Row.NewManifest.Files.'sdcard.vmdk'.Length=[long]$Journal.Length;$Row.NewManifest.Files.'sdcard.vmdk'.Sha256=$Row.Hash
+        $Row.NewManifest|Add-Member NoteProperty SdUpdatedUtc ([datetime]::UtcNow.ToString('o')) -Force
+    }
+    if(-not [IO.File]::Exists($manifestStage)){Write-TemplateStageManifest $manifestStage $Row.NewManifest}
+    $stagedManifestHash=(Get-FileHash -LiteralPath $manifestStage).Hash
+    if($Row.ManifestHash -and $Row.ManifestHash -ine $stagedManifestHash){throw 'The staged backup manifest changed.'}
+    $Row.ManifestHash=$stagedManifestHash;$Row.Phase='Staged';Write-TemplateStageManifest $StatePath $Journal
+    Assert-LauncherSdClosed $Settings
+    if([IO.File]::Exists($StopPath)){throw [OperationCanceledException]::new('Stopped before backup SD installation.')}
+    if((Get-FileHash -LiteralPath $vm).Hash -ine $Row.VmHash -or (Get-FileHash -LiteralPath $manifest).Hash -notin @($Row.OriginalManifestHash,$Row.ManifestHash)){throw 'Backup registration or manifest changed before installation.'}
+    if([IO.File]::Exists($target)){$lock=[IO.File]::Open($target,[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None);$lock.Dispose()}
+    $Row.Phase='Installing';Write-TemplateStageManifest $StatePath $Journal
+    if(-not $installed){Set-LauncherSdBackupFile $stage $target}
+    if(-not (Test-DataReplacementDisk $target $Journal.Length $Row.Hash $Row.Uuid)){throw 'Installed backup SD verification failed.'}
+    if((Get-FileHash -LiteralPath $manifest).Hash -ine $Row.ManifestHash){Set-LauncherSdBackupFile $manifestStage $manifest}
+    if((Get-FileHash -LiteralPath $manifest).Hash -ine $Row.ManifestHash){throw 'The SD backup manifest update did not verify.'}
+    $verified=Get-DiskBackupEntry $Settings ([int]$Row.Id)
+    if(-not $verified -or $verified.Manifest.Files.'sdcard.vmdk'.Sha256 -ine $Row.Hash){throw 'The updated SD backup is not usable.'}
+    foreach($file in @($stage,$manifestStage)){if([IO.File]::Exists($file)){[IO.File]::Delete($file)}}
+    $Row.Phase='Completed';Write-TemplateStageManifest $StatePath $Journal
+    Write-Host "Backup $($Row.Id): SD disk and manifest verified."
+}
+function Get-LauncherSdBackupPlans {
+    param($Settings,[string]$SourceUuid)
+    $root=Get-DiskBackupRoot $Settings
+    if(-not [IO.Directory]::Exists($root)){return @()}
+    foreach($folder in @(Get-ChildItem -LiteralPath $root -Directory|Where-Object{$_.Name -match '^[1-9][0-9]*$'}|Sort-Object {[int]$_.Name})){
+        $id=[int]$folder.Name;$backup=Get-DiskBackupEntry $Settings $id
+        if(-not $backup){throw "Backup $id is incomplete. Repair it before replacing SD disks."}
+        $path=Join-Path $folder.FullName 'sdcard.vmdk';$vm=Join-Path $folder.FullName 'leidian.vbox';$manifest=Join-Path $folder.FullName 'manifest.json'
+        foreach($file in @($path,$vm,$manifest)){Assert-InstanceReplacementDirectory $file $root}
+        if((Get-FileHash -LiteralPath $path).Hash -ine $backup.Manifest.Files.'sdcard.vmdk'.Sha256){throw "Backup $id SD checksum does not match its manifest."}
+        $uuid=(Get-TemplateDiskDescriptor $path).Uuid
+        if(-not $uuid){$uuid=Get-TemplateTargetUuid $SourceUuid 0 ([int]$backup.Manifest.SourceId)}
+        $xml=[xml]::new();$xml.XmlResolver=$null;$xml.Load($vm);$machine=$xml.SelectSingleNode('//*[local-name()="Machine"]')
+        if(-not $machine -or $machine.name -cne "leidian$($backup.Manifest.SourceId)"){throw "Backup $id VM source identity does not match its manifest."}
+        $disks=@($machine.SelectNodes('.//*[local-name()="HardDisk"]')|Where-Object{[IO.Path]::GetFileName([string]$_.location) -ieq 'sdcard.vmdk'})
+        if($disks.Count -gt 1){throw "Backup $id has duplicate SD registrations."}
+        if($disks.Count){$uuid=([string]$disks[0].uuid).Trim('{}')}
+        if($uuid -notmatch '^[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}$'){throw "Backup $id has no valid SD UUID."}
+        $lock=[IO.File]::Open($path,[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None);$lock.Dispose()
+        @{Id=$id;Uuid=$uuid;VmHash=(Get-FileHash -LiteralPath $vm).Hash;OriginalManifestHash=(Get-FileHash -LiteralPath $manifest).Hash;OriginalManifest=$backup.Manifest;NewManifest=$null;ManifestHash='';Hash='';Phase='Pending'}
     }
 }
 function Add-LauncherCloudflareToggle {
@@ -5781,6 +5873,7 @@ function Get-GameAppDataRoot {param($Settings=$Config)return (Get-DiskBackupRoot
 
 
 function Initialize-GameAppDataStore {
+    Assert-LauncherSdBackupsReady $Config
     Apply-LauncherGlobalLdConfig
     $recoveryPaths=Get-InstanceReplacementPaths $Config
     if($recoveryPaths -and [IO.Directory]::Exists($recoveryPaths.State)){
@@ -9889,6 +9982,7 @@ function Update-LauncherUi {
     $canStart=-not $busy -and -not $forceBusy
     try{
         $savedSettings=Read-LauncherUiConfig $Ui.ConfigPath
+        if(-not $Ui.SdTask){$sdSettings=@{};foreach($key in $savedSettings.Keys){$sdSettings[$key]=$savedSettings[$key]};$sdSettings.ConfigFilePath=$Ui.ConfigPath;Assert-LauncherSdBackupsReady $sdSettings}
         if($busy -or $Ui.LastWasBusy){
             foreach($row in $Ui.Settings.Rows){if($row.Tag -ceq 'ExcludedLdPlayerIds' -and [string]$row.Cells[1].Value -cne [string]$savedSettings.ExcludedLdPlayerIds){$row.Cells[1].Value=[string]$savedSettings.ExcludedLdPlayerIds}}
         }
