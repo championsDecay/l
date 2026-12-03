@@ -119,50 +119,455 @@ function Update-LauncherConfigFormat {
     }finally{if($held){$mutex.ReleaseMutex()};$mutex.Dispose()}
 }
 
-function Test-LauncherVpnEnabled {
-    param($Settings=$Config)
-    if([string]::IsNullOrWhiteSpace([string]$Settings.EnableVpnCheck)){return $true}
-    $value=0
-    if(-not [int]::TryParse([string]$Settings.EnableVpnCheck,[ref]$value) -or $value -notin @(0,1)){throw 'EnableVpnCheck must be 0 (off) or 1 (on).'}
-    return ($value -eq 1)
+function Test-LauncherUiVpnOnly {
+    return ($Ui.LaunchMode -and $Ui.LaunchMode.SelectedIndex -eq 1)
 }
-function ConvertTo-LauncherVpnConnected {
-    param([string]$Connectivity)
-    if($Connectivity -match 'DUMP TIMEOUT'){throw 'Android VPN status is unavailable.'}
-    foreach($agent in [regex]::Matches($Connectivity,'(?m)^\s*NetworkAgentInfo[^\r\n]*')){
-        if(($agent.Value -match '\btype:\s*VPN\[' -and $agent.Value -match '\bstate:\s*CONNECTED/CONNECTED\b') -or $agent.Value -match '\bni\{VPN\s+CONNECTED\b'){return $true}
+function Invoke-LauncherVpnOnlyFlow {
+    if($script:PoolRole -eq 'Monitor'){
+        try{$instance=Get-NoRootInstance}
+        catch [System.Management.Automation.PipelineStoppedException]{throw}
+        catch [OperationCanceledException]{
+            if((Test-FlowStopRequested) -or $_.Exception.Data['PoolNeedsSetup'] -or $_.Exception.Data['PoolWorkerRetired']){throw}
+            Write-FlowStatus 'Emulator list unavailable. No closed instance was assumed.' -Key VpnOnlyInventory -Emulator;return 'Monitoring'
+        }
+        catch{Write-FlowStatus 'Emulator list unavailable. No closed instance was assumed.' -Key VpnOnlyInventory -Emulator;return 'Monitoring'}
+        if(-not $instance -or $instance.ProcessId -le 0){
+            $script:VpnVerifiedBoot=0;$script:PiaAssumedBoot=0;$script:NoRootReadyBoot=0;$script:PiaReaderBoot=0
+            Set-EmulatorLiveObservation -EmulatorState Offline -ResetApps
+            Assert-PoolSetupTurn
+        }
+        if(-not $instance.AndroidStarted -or $script:NoRootReadyBoot -ne $instance.ProcessId){Assert-PoolSetupTurn}
+        Set-EmulatorLiveObservation -EmulatorState VpnReady -ResetApps
+        return 'Monitoring'
+    }
+    Assert-PoolSetupTurn
+    Start-SelectedEmulator
+    $instance=Get-NoRootInstance;$script:NoRootReadyBoot=$instance.ProcessId;$script:CurrentEmulatorInstance=$instance
+    Ensure-SessionVpn
+    Set-EmulatorLiveObservation -EmulatorState VpnReady -ResetApps
+    if($script:BootRequestRecord -and $script:BootRequestRecord.Phase -ne 'Finished'){Set-BootRequestPhase Finished}
+    Write-FlowStatus 'VPN ready. Setup slot released; watching only for a closed emulator.' -Key VpnOnlyReady -Emulator
+    return 'Monitoring'
+}
+function New-LauncherLaunchModeControl {
+    param($Panel)
+    $control=[Windows.Forms.ComboBox]::new();$control.DropDownStyle='DropDownList';$control.Size=[Drawing.Size]::new(150,30)
+    $control.Margin=[Windows.Forms.Padding]::new(0,4,6,4);$control.AccessibleName='Launch mode'
+    $control.Items.AddRange([object[]]@('Games + VPN','VPN only (all)'));$control.SelectedIndex=0;$Panel.Controls.Add($control)
+    $control.Add_SelectedIndexChanged({
+        if(Test-LauncherUiVpnOnly){$Ui.ServerGroup.SelectedIndex=0}
+        if($Ui.ServerGroup){$Ui.ServerGroup.Enabled=(-not (Test-LauncherUiVpnOnly) -and -not (Test-LauncherRunning $Ui.Directory))}
+    })
+    return $control
+}
+function Get-LauncherPiaReader {return @{Base64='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';Sha256='4B6E0BC15CBA46258E20D3B9DB1070B7EEE2BFD5553408196ED09EA94EC6F48B'}}
+function Update-LauncherPiaGroupChoices {
+    param([switch]$Load)
+    if(-not $Ui.PiaGroup){return}
+    $Ui.LoadingPiaGroups=$true
+    try{
+        $settings=Read-FlowConfig $Ui.ConfigPath
+        $cache=Read-LauncherPiaGroups $settings
+        if($Load -and -not $cache){$cache=Initialize-LauncherPiaGroups $settings}
+        $Ui.PiaGroupsUnavailable=(-not $cache);$Ui.PiaCachedGroups=@();$Ui.PiaGroup.Items.Clear()
+        $placeholder=if($cache){'PIA server group...'}else{'PIA group - click to load'}
+        $null=$Ui.PiaGroup.Items.Add([pscustomobject]@{Country='';Label=$placeholder});$selected=0
+        if($cache){
+            $Ui.PiaCachedGroups=@($cache.Groups)
+            foreach($group in @($cache.Groups)){
+                $index=$Ui.PiaGroup.Items.Add([pscustomobject]@{Country=$group.Country;Label=($group.Name+' ('+@($group.Locations).Count+')')})
+                if($group.Country -ieq $settings.PiaServerGroup){$selected=$index}
+            }
+        }
+        $Ui.PiaGroup.SelectedIndex=$selected
+    }catch{
+        $Ui.PiaGroupsUnavailable=$true;$Ui.PiaCachedGroups=@();$Ui.PiaGroup.Items.Clear()
+        $null=$Ui.PiaGroup.Items.Add([pscustomobject]@{Country='';Label='PIA group - click to load'});$Ui.PiaGroup.SelectedIndex=0
+        if($Load){throw}
+    }finally{$Ui.PiaUiStamp=Get-LauncherPiaUiStamp;$Ui.LoadingPiaGroups=$false}
+}
+function Invoke-LauncherPiaNative {
+    param([string]$Command,[datetime]$Deadline=[datetime]::MaxValue)
+    Assert-PoolSetupTurn
+    if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped during PIA setup.')}
+    $seconds=[int]$Config.CommandTimeout
+    if($Deadline -lt [datetime]::MaxValue){$seconds=[math]::Min($seconds,[math]::Ceiling(($Deadline-(Get-LauncherVpnTime)).TotalSeconds))}
+    if($seconds -le 0){throw [TimeoutException]::new('PIA action timed out.')}
+    $result=Invoke-NoRootNative @('adb','--index',"$InstanceIndex",'--command',$Command) $seconds
+    if(-not $result.Success){throw [TimeoutException]::new('PIA control or Android response was unavailable.')}
+    return [string]$result.Output
+}
+function Test-LauncherPiaUiReady {
+    if(-not $Ui.PiaGroup -or $Ui.LoadingPiaGroups){return $false}
+    if($Ui.PiaUiStamp -cne (Get-LauncherPiaUiStamp)){Update-LauncherPiaGroupChoices}
+    if($Ui.PiaGroupsUnavailable -or -not $Ui.PiaGroup.SelectedItem){return $false}
+    $country=[string]$Ui.PiaGroup.SelectedItem.Country
+    return (@($Ui.PiaCachedGroups|Where-Object{$_.Country -ceq $country -and @($_.Locations|Where-Object{-not $_.Offline}).Count -gt 0}).Count -eq 1)
+}
+function Wait-LauncherPiaUi {
+    param([scriptblock]$Condition,[datetime]$Deadline,[string]$Stage)
+    while((Get-LauncherVpnTime) -lt $Deadline){
+        Assert-PoolSetupTurn
+        if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped while waiting for PIA.')}
+        try{$screen=Get-LauncherPiaUi $Deadline;if(& $Condition $screen){return $screen}}
+        catch [System.Management.Automation.PipelineStoppedException]{throw}
+        catch [OperationCanceledException]{throw}
+        catch [TimeoutException]{}
+        $remaining=[int][math]::Ceiling(($Deadline-(Get-LauncherVpnTime)).TotalSeconds)
+        if($remaining -gt 0){Wait-FlowPause ([math]::Min([int]$Config.VpnPollInterval,$remaining))}
+    }
+    throw [TimeoutException]::new("PIA timed out: $Stage.")
+}
+function Hide-LauncherPia {
+    $null=Invoke-LauncherPiaNative 'shell input keyevent 3'
+}
+function Arrange-LauncherCompactToolbar {
+    $toolbar=$Ui.Toolbar
+    if(-not $toolbar){return}
+    $resetGroup=$Ui.ResetCount.Parent
+    $toolbar.SuspendLayout();$toolbar.Controls.Clear();$toolbar.FlowDirection='TopDown';$toolbar.WrapContents=$false;$toolbar.Padding=[Windows.Forms.Padding]::new(0)
+    $rows=@()
+    foreach($name in @('Run','Tools','Recovery')){
+        $row=[Windows.Forms.FlowLayoutPanel]::new();$row.Name=$name;$row.AutoSize=$true;$row.WrapContents=$true;$row.Margin=[Windows.Forms.Padding]::new(0)
+        $toolbar.Controls.Add($row);$rows+=,$row
+    }
+    $plan=@(
+        @{Row=0;Name='Start';Width=78},@{Row=0;Name='Stop';Width=72},@{Row=0;Name='ServerGroup';Width=145},@{Row=0;Name='PiaGroup';Width=210},@{Row=0;Name='LaunchMode';Width=150},
+        @{Row=1;Name='Save';Width=110},@{Row=1;Name='Reload';Width=75},@{Row=1;Name='Arrange';Width=125},@{Row=1;Name='ExportData';Width=120},@{Row=1;Name='ImportData';Width=120},@{Row=1;Name='ReplaceSd';Width=150},
+        @{Row=2;Name='StopClose';Width=178},@{Row=2;Name='ForceClose';Width=158}
+    )
+    foreach($item in $plan){
+        $control=$Ui[$item.Name];if(-not $control){continue}
+        $control.Anchor='Top,Left';$control.Dock='None';$control.Margin=[Windows.Forms.Padding]::new(0,4,6,4)
+        $control.Size=[Drawing.Size]::new($item.Width,30);$rows[$item.Row].Controls.Add($control)
+    }
+    if($resetGroup){
+        $resetGroup.AutoSize=$true;$resetGroup.Margin=[Windows.Forms.Padding]::new(0);$resetGroup.Size=[Drawing.Size]::new(254,38)
+        $Ui.Reset.Size=[Drawing.Size]::new(134,30);$Ui.Reset.Margin=[Windows.Forms.Padding]::new(0,4,6,4)
+        $Ui.ResetCount.Margin=[Windows.Forms.Padding]::new(3,4,6,4)
+        foreach($control in $resetGroup.Controls){if($control -is [Windows.Forms.Label]){$control.Margin=[Windows.Forms.Padding]::new(0,8,3,0)}}
+        $rows[2].Controls.Add($resetGroup);$rows[2].Controls.SetChildIndex($resetGroup,0)
+    }
+    $Ui.ToolbarRows=$rows
+    if($Ui.ArrangeStatus){$Ui.ArrangeStatus.Top=4}
+    $toolbar.ResumeLayout($true);Update-LauncherUiToolbarHeight
+}
+function Get-LauncherPiaCachePath {
+    param($Settings=$Config)
+    return (Join-Path (Get-LauncherConfigRoot $Settings.ConfigFilePath) 'pia-server-groups.json')
+}
+function Get-LauncherPiaUiStamp {
+    $stamp=[Collections.Generic.List[string]]::new()
+    foreach($path in @($Ui.ConfigPath,(Join-Path $Ui.Directory 'pia-server-groups.json'))){
+        if([IO.File]::Exists($path)){$file=Get-Item -LiteralPath $path;$stamp.Add($file.Length.ToString()+':'+$file.LastWriteTimeUtc.Ticks.ToString())}else{$stamp.Add('missing')}
+    }
+    return ($stamp -join '|')
+}
+function Invoke-LauncherPiaRecovery {
+    Assert-PoolSetupTurn
+    $instance=Get-NoRootInstance
+    if($instance -and $script:PiaRecoveryBoot -gt 0 -and $instance.ProcessId -gt 0 -and $instance.ProcessId -ne $script:PiaRecoveryBoot){$script:PiaRecoveryPending=$false;return}
+    $probe=Invoke-NoRootNative @('adb','--index',"$InstanceIndex",'--command','shell echo LAUNCHER_PIA_ANDROID_READY') 3
+    if($probe.Success -and $probe.Output -ceq 'LAUNCHER_PIA_ANDROID_READY'){
+        Write-FlowStatus 'Android is responding. Restarting PIA and choosing another location.' -Key PiaRecovery -Emulator
+        $closed=Invoke-NoRootNative @('adb','--index',"$InstanceIndex",'--command','shell am force-stop com.privateinternetaccess.android') ([int]$Config.CommandTimeout)
+        if(-not $closed.Success){throw 'PIA close did not finish. Recovery will retry before opening it.'}
+        $script:PiaRecoveryPending=$false
+    }else{
+        Write-FlowStatus 'Android is not responding. Restarting this emulator before retrying PIA.' -Key PiaRecovery -Emulator
+        Close-NoRootManagedInstance
+        Invoke-SpacedEmulatorLaunch -Relaunch
+        $script:PiaRecoveryPending=$false;$script:PiaReaderBoot=0;$script:VpnVerifiedBoot=0;$script:NoRootReadyBoot=0;$script:NoRootAdbCheckedBoot=0;$script:RequiredAppsCheckedKey=$null
+        $signal=[OperationCanceledException]::new('PIA recovery restarted the emulator. Normal setup will continue on its next turn.');$signal.Data['PoolNeedsSetup']=$true;throw $signal
+    }
+}
+function Open-LauncherPia {
+    Assert-PoolSetupTurn
+    if(Get-NoRootRootMode){throw 'PIA cannot be opened while Android root is enabled.'}
+    $result=Invoke-NoRootNative @('runapp','--index',"$InstanceIndex",'--packagename','com.privateinternetaccess.android') ([int]$Config.CommandTimeout)
+    if(-not $result.Success){throw [TimeoutException]::new('PIA did not open.')}
+}
+function Read-LauncherPiaGroups {
+    param($Settings=$Config)
+    $path=Get-LauncherPiaCachePath $Settings
+    if(-not [IO.File]::Exists($path)){return $null}
+    try{
+        if((Get-Item -LiteralPath $path).Length -gt 4194304){throw 'Oversized cache.'}
+        $cache=ConvertFrom-Json ([IO.File]::ReadAllText($path));$seen=@{}
+        $source=[IO.Path]::GetFullPath((Join-Path $Settings.LdPlayerInstallPath 'vms\leidian0\data.vmdk'))
+        if($cache.Version -ne 1 -or $cache.SourcePath -ine $source -or -not @($cache.Groups).Count){throw 'Wrong cache source or version.'}
+        foreach($group in @($cache.Groups)){
+            if($group.Country -notmatch '^[A-Z]{2}$' -or $seen.ContainsKey([string]$group.Country) -or -not $group.Name -or @($group.Locations).Count -lt 5){throw 'Invalid country group.'}
+            $seen[[string]$group.Country]=$true;$ids=@{}
+            foreach($location in @($group.Locations)){
+                if($location.Country -cne $group.Country -or $location.Id -notmatch '^[A-Za-z0-9_.-]{1,120}$' -or $ids.ContainsKey([string]$location.Id) -or -not $location.Name -or $location.Name.Length -gt 160 -or $location.Name -match '[\x00-\x1f]'){throw 'Invalid location.'}
+                $ids[[string]$location.Id]=$true
+            }
+        }
+        return $cache
+    }catch{return $null}
+}
+function Get-LauncherPiaUi {
+    param([datetime]$Deadline=[datetime]::MaxValue)
+    $output=Invoke-LauncherPiaNative ('shell CLASSPATH='+$script:PiaReaderPath+':/system/framework/uiautomator.jar app_process /system/bin PiaUi') $Deadline
+    $start=$output.IndexOf('<?xml');if($start -lt 0){throw [TimeoutException]::new('PIA screen is unavailable.')}
+    try{[xml]$ui=$output.Substring($start)}catch{throw [TimeoutException]::new('PIA screen returned an incomplete hierarchy.')}
+    return $ui
+}
+function Test-LauncherPiaProtected {
+    param($Screen,[string]$Location)
+    if($Location -and -not (Test-LauncherPiaText $Screen $Location)){return $false}
+    foreach($node in @(Get-LauncherPiaNodes $Screen)){
+        if($node.GetAttribute('text') -match '^Protected(?:\s*\||$)' -or $node.GetAttribute('content-desc') -match '^VPN status Protected(?:\s*\||$)'){return $true}
     }
     return $false
 }
-function Test-LauncherVpnConnected {
-    param([int]$Seconds=6)
-    $text=Invoke-Android 'shell dumpsys -t 5 connectivity' -TimeoutSeconds ([math]::Max(1,[math]::Min(6,$Seconds)))
-    return (ConvertTo-LauncherVpnConnected $text)
-}
-function Invoke-LauncherVpnRestart {
-    Assert-PoolSetupTurn
-    $instance=Get-NoRootInstance
-    if(-not $instance -or $instance.ProcessId -le 0 -or $instance.ProcessId -eq $script:VpnFailureBoot){
-        Write-FlowStatus 'VPN did not connect. Restarting this emulator through normal recovery.' -Key VpnRecovery -Emulator
-        Invoke-SpacedEmulatorLaunch -Relaunch -RestartRunning
-    }
-    $script:VpnRestartPending=$false;$script:VpnVerifiedBoot=0;$script:NoRootReadyBoot=0;$script:NoRootAdbCheckedBoot=0;$script:RequiredAppsCheckedKey=$null
-    $script:HybridForceJoinAfterRecovery=$true
-    $signal=[OperationCanceledException]::new('VPN recovery restart requested. Continuing normal emulator setup on its next turn.')
-    $signal.Data['PoolNeedsSetup']=$true;throw $signal
-}
-function Add-LauncherVpnToggle {
+function New-LauncherPiaGroupControl {
     param($Panel)
-    $Panel.RowCount++
-    foreach($control in @($Panel.Controls|Sort-Object {$Panel.GetPositionFromControl($_).Row} -Descending)){
-        $position=$Panel.GetPositionFromControl($control);$Panel.SetCellPosition($control,[Windows.Forms.TableLayoutPanelCellPosition]::new($position.Column,$position.Row+1))
+    $combo=[Windows.Forms.ComboBox]::new();$combo.DropDownStyle='DropDownList';$combo.Size=[Drawing.Size]::new(210,30)
+    $combo.Margin=[Windows.Forms.Padding]::new(0,4,6,4);$combo.DisplayMember='Label';$combo.AccessibleName='PIA server group'
+    $null=$combo.Items.Add([pscustomobject]@{Country='';Label='PIA group - click to load'});$combo.SelectedIndex=0
+    $Panel.Controls.Add($combo)
+    $combo.Add_DropDown({
+        if($Ui.LoadingPiaGroups -or (Test-LauncherRunning $Ui.Directory)){return}
+        try{Update-LauncherPiaGroupChoices -Load}
+        catch{
+            Add-LauncherUiLog ($_.Exception.Message+"`r`n")
+            if($Ui.Form){[Windows.Forms.MessageBox]::Show($Ui.Form,$_.Exception.Message,'PIA server groups',[Windows.Forms.MessageBoxButtons]::OK,[Windows.Forms.MessageBoxIcon]::Warning)|Out-Null}
+        }
+    })
+    $combo.Add_SelectedIndexChanged({
+        if($Ui.LoadingPiaGroups -or -not $Ui.PiaGroup.SelectedItem -or (Test-LauncherRunning $Ui.Directory)){return}
+        try{Write-LauncherConfigValues $Ui.ConfigPath @{PiaServerGroup=[string]$Ui.PiaGroup.SelectedItem.Country}}catch{Add-LauncherUiLog ('PIA group: '+$_.Exception.Message+"`r`n")}
+    })
+    return $combo
+}
+function Get-LauncherPiaReaderFile {
+    param($Reader)
+    $directory=Join-Path (Get-LauncherConfigRoot $Config.ConfigFilePath) 'restore\pia-ui'
+    $path=Join-Path $directory ($Reader.Sha256.ToLowerInvariant()+'.dex')
+    $gate=[string]::Intern('Launcher.PiaReader.'+$path.ToLowerInvariant());[Threading.Monitor]::Enter($gate)
+    try{
+        if([IO.File]::Exists($path) -and (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ceq $Reader.Sha256){return $path}
+        $null=[IO.Directory]::CreateDirectory($directory)
+        $compressedStream=[IO.MemoryStream]::new([Convert]::FromBase64String($Reader.Base64))
+        $gzip=[IO.Compression.GZipStream]::new($compressedStream,[IO.Compression.CompressionMode]::Decompress);$decodedStream=[IO.MemoryStream]::new()
+        try{$gzip.CopyTo($decodedStream);$bytes=$decodedStream.ToArray()}finally{$gzip.Dispose();$compressedStream.Dispose();$decodedStream.Dispose()}
+        $temporary=$path+'.'+[guid]::NewGuid().ToString('N')+'.tmp'
+        try{
+            [IO.File]::WriteAllBytes($temporary,$bytes)
+            if((Get-FileHash -LiteralPath $temporary -Algorithm SHA256).Hash -cne $Reader.Sha256){throw 'The embedded PIA UI reader did not verify.'}
+            if([IO.File]::Exists($path)){[IO.File]::Replace($temporary,$path,[NullString]::Value)}else{[IO.File]::Move($temporary,$path)}
+        }finally{if([IO.File]::Exists($temporary)){[IO.File]::Delete($temporary)}}
+        return $path
+    }finally{[Threading.Monitor]::Exit($gate)}
+}
+function Assert-LauncherPiaEmulatorsClosed {
+    param($Settings=$Config)
+    $inventory=Get-BootInventory $Settings
+    if(@($inventory.Values|Where-Object{$_.ProcessId -gt 0 -or $_.AndroidStarted -or $_.UiProcessId -gt 0 -or $_.VmProcessId -gt 0}).Count){throw 'Close every LDPlayer instance before creating the PIA server-group cache.'}
+    foreach($process in @(Get-Process -Name dnplayer,ld9boxheadless -ErrorAction SilentlyContinue)){
+        try{if(-not $process.HasExited){throw 'An emulator process is still closing. Wait for it to exit, then reload the PIA groups.'}}finally{$process.Dispose()}
     }
-    $toggle=New-LauncherVpnToggle;$Panel.Controls.Add($toggle,0,0);return $toggle
 }
-function New-LauncherVpnToggle {
-    $toggle=New-Object Windows.Forms.CheckBox;$toggle.Text='Enable VPN check';$toggle.AutoSize=$true;$toggle.Checked=$true
-    $toggle.Margin=[Windows.Forms.Padding]::new(3,3,3,8);return $toggle
+function Get-LauncherPiaCandidate {
+    $available=@($Config.PiaLocations|Where-Object{-not $_.Offline -and -not $script:PiaRejected.ContainsKey([string]$_.Id)})
+    if(-not $available.Count){throw [TimeoutException]::new('No cached locations from the chosen group appeared in PIA search.')}
+    return ($available|Get-Random)
 }
+function Test-LauncherPiaText {
+    param($Screen,[string]$Text)
+    foreach($node in @(Get-LauncherPiaNodes $Screen)){if($node.GetAttribute('text') -ceq $Text){return $true}}
+    return $false
+}
+function Read-LauncherPiaPreferences {
+    param([string]$Source)
+    Initialize-OfflineDiskNative
+    $disk=[LauncherOfflineDisk]::new($Source)
+    try{
+        $bytes=$disk.TryRead('data/com.privateinternetaccess.android/shared_prefs/com.privateinternetaccess.android_preferences.xml')
+        if(-not $bytes -or $bytes.Length -gt 4194304){throw 'PIA server-location preferences are missing or invalid in LDPlayer 0.'}
+        return [Text.Encoding]::UTF8.GetString($bytes)
+    }finally{$disk.Dispose()}
+}
+function Test-LauncherRunningGameApp {
+    $packages=@($Config.GamePackages|Where-Object{$_ -match '^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$'}|Select-Object -Unique)
+    if(-not $packages.Count){return $false}
+    $command='shell sh -c ''for p in '+($packages -join ' ')+'; do if pidof "$p" >/dev/null 2>&1; then echo PIA_GAME_RUNNING:$p; fi; done; echo PIA_GAME_CHECK_DONE'''
+    $reply=Invoke-LauncherPiaNative $command
+    if($reply -notmatch '(?m)^PIA_GAME_CHECK_DONE\s*$'){throw [TimeoutException]::new('Could not confirm whether a game app is running before PIA setup.')}
+    return ($reply -match '(?m)^PIA_GAME_RUNNING:')
+}
+function Get-LauncherPiaNodes {
+    param($Screen)
+    return @($Screen.SelectNodes('//node')|Where-Object{$_.GetAttribute('package') -ceq 'com.privateinternetaccess.android'})
+}
+function Set-LauncherPiaAssumedReady {
+    $script:PiaAssumedBoot=$script:AppDataBootIdentity;$script:VpnVerifiedBoot=$script:AppDataBootIdentity;$script:PiaVerifiedGroup=$Config.PiaServerGroup
+    $script:VpnConnectionFailureCount=0;$script:PiaRecoveryPending=$false;$script:PiaRejected=@{}
+    Write-FlowStatus 'A game app is running. PIA setup is treated as already checked.' -Key PiaAssumed -Emulator
+}
+function Initialize-LauncherPiaGroups {
+    param($Settings=$Config,[switch]$RequireSelection,[switch]$CachedOnly)
+    $cache=Read-LauncherPiaGroups $Settings
+    if(-not $CachedOnly){
+        $inventory=Get-BootInventory $Settings
+        $running=@($inventory.Values|Where-Object{$_.ProcessId -gt 0 -or $_.AndroidStarted -or $_.UiProcessId -gt 0 -or $_.VmProcessId -gt 0}).Count -gt 0
+    }else{$running=$true}
+    if(-not $CachedOnly -and -not $running){
+        Assert-LauncherPiaEmulatorsClosed $Settings
+        $source=Join-Path $Settings.LdPlayerInstallPath 'vms\leidian0\data.vmdk'
+        if(-not [IO.File]::Exists($source)){throw 'LDPlayer 0 data.vmdk is missing. PIA server groups cannot be cached.'}
+        $stamp=Get-Item -LiteralPath $source
+        if(-not $cache -or [long]$cache.SourceLength -ne $stamp.Length -or [long]$cache.SourceTicks -ne $stamp.LastWriteTimeUtc.Ticks){
+            $groups=@(ConvertTo-LauncherPiaGroups (Read-LauncherPiaPreferences $source))
+                Assert-LauncherPiaEmulatorsClosed $Settings
+                $after=Get-Item -LiteralPath $source
+                if($stamp.Length -ne $after.Length -or $stamp.LastWriteTimeUtc.Ticks -ne $after.LastWriteTimeUtc.Ticks){throw 'LDPlayer 0 changed while reading PIA locations. The server cache was kept unchanged.'}
+                $cache=[pscustomobject]@{Version=1;SourcePath=[IO.Path]::GetFullPath($source);SourceLength=$stamp.Length;SourceTicks=$stamp.LastWriteTimeUtc.Ticks;SavedUtc=[datetime]::UtcNow.ToString('o');Groups=$groups}
+                $path=Get-LauncherPiaCachePath $Settings
+                Write-ReplacementTextFile $path ($cache|ConvertTo-Json -Depth 8) ([IO.Path]::GetDirectoryName($path))
+            $cache=Read-LauncherPiaGroups $Settings
+        }
+    }
+    if(-not $cache){throw 'No valid PIA server-group cache. Close every instance, then click the PIA group dropdown to read LDPlayer 0.'}
+    if($RequireSelection){
+        $selected=@($cache.Groups|Where-Object{$_.Country -ceq ([string]$Settings.PiaServerGroup).ToUpperInvariant()})
+        if($selected.Count -ne 1){throw 'Choose a cached PIA group beside the emulator group before starting.'}
+        $locations=@($selected[0].Locations|Where-Object{-not $_.Offline})
+        if(-not $locations.Count){throw 'The selected PIA group has no available locations.'}
+        $Settings.PiaLocations=$locations;$Settings.PiaServerGroup=[string]$selected[0].Country
+    }
+    return $cache
+}
+function Initialize-LauncherPiaReader {
+    if($script:PiaReaderBoot -eq $script:AppDataBootIdentity -and $script:PiaReaderPath){return}
+    $reader=Get-LauncherPiaReader
+    $path='/data/local/tmp/launcher-pia-'+$reader.Sha256.Substring(0,16).ToLowerInvariant()+'.dex'
+    $local=Get-LauncherPiaReaderFile $reader
+    $null=Invoke-NoRootNative @('adb','--index',"$InstanceIndex",'--command',('push '+(ConvertTo-NativeArgument $local)+' '+$path)) ([int]$Config.CommandTimeout)
+    $output=Invoke-LauncherPiaNative ('shell sha256sum '+$path)
+    if($output -notmatch ('(?i)\b'+[regex]::Escape($reader.Sha256)+'\b')){throw [TimeoutException]::new('PIA UI reader transfer did not verify.')}
+    $script:PiaReaderBoot=$script:AppDataBootIdentity;$script:PiaReaderPath=$path
+}
+function Get-LauncherRequiredApps {
+    if(Test-LauncherRunningGameApp){
+        Set-LauncherPiaAssumedReady
+        if($Config.LauncherVpnOnly){return @()}
+        return @($Config.GamePackages)
+    }
+    if($Config.LauncherVpnOnly){return @('com.privateinternetaccess.android')}
+    return @($Config.GamePackages)+@('com.privateinternetaccess.android')
+}
+function Invoke-LauncherPiaAction {
+    param([ValidateSet('locations','back','cancel','confirm','connect','search','select')][string]$Action,[string]$Value,[datetime]$Deadline=[datetime]::MaxValue)
+    $argument=if($Value){' '+[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($Value))}else{''}
+    $command='shell CLASSPATH='+$script:PiaReaderPath+':/system/framework/uiautomator.jar app_process /system/bin PiaUi '+$Action+$argument
+    if($Action -eq 'search'){$command+=' && input keyevent 66'}
+    $output=Invoke-LauncherPiaNative $command $Deadline
+    if($output -notmatch '(?m)^PIA_ACTION_OK\s*$'){throw [TimeoutException]::new("PIA control unavailable: $Action.")}
+}
+function ConvertTo-LauncherPiaGroups {
+    param([string]$Preferences)
+    [xml]$xml=$Preferences
+    $entry=$xml.map.ChildNodes|Where-Object{$_.NodeType -eq 'Element' -and $_.GetAttribute('name') -eq 'persist_region_entry'}|Select-Object -First 1
+    if(-not $entry){throw 'PIA has no cached server locations in LDPlayer 0. Open PIA there once, load its locations, then close every instance.'}
+    $payload=ConvertFrom-Json $entry.InnerText
+    $response=$payload.regionsResponse;if($response -is [string]){$response=ConvertFrom-Json $response}
+    $locations=[Collections.Generic.List[object]]::new();$ids=@{}
+    foreach($region in @($response.regions)){
+        $country=([string]$region.country).ToUpperInvariant();$id=[string]$region.id;$name=[string]$region.name
+        if($country -notmatch '^[A-Z]{2}$' -or $id -notmatch '^[A-Za-z0-9_.-]{1,120}$' -or -not $name -or $name.Length -gt 160 -or $name -match '[\x00-\x1f]' -or $ids.ContainsKey($id)){throw 'PIA cached server locations are incomplete or contain duplicate IDs.'}
+        $ids[$id]=$true;$locations.Add([pscustomobject]@{Id=$id;Name=$name;Country=$country;Offline=($region.offline -eq $true)})
+    }
+    $groups=@(foreach($group in @($locations|Group-Object Country|Where-Object{$_.Count -ge 5}|Sort-Object Name)){
+        $label=switch($group.Name){'US'{'US'};'GB'{'UK'};'AU'{'Australia'};'CA'{'Canada'};default{try{([Globalization.RegionInfo]::new($group.Name)).EnglishName}catch{$group.Name}}}
+        [pscustomobject]@{Country=$group.Name;Name=$label;Locations=@($group.Group|Sort-Object Name)}
+    })
+    if(-not $groups.Count){throw 'PIA has no cached countries with at least five locations.'}
+    return $groups
+}
+function Invoke-LauncherPiaConnection {
+    Initialize-LauncherPiaReader
+    Open-LauncherPia
+    $deadline=(Get-LauncherVpnTime).AddSeconds([int]$Config.CommandTimeout)
+    $null=Wait-LauncherPiaUi {
+        param($screen)
+        if(Test-LauncherPiaText $screen 'CURRENT VPN LOCATION'){return $true}
+        if(Test-LauncherPiaText $screen 'Changing Location?'){Invoke-LauncherPiaAction cancel -Deadline $deadline}
+        elseif(Test-LauncherPiaId $screen ':AppBar:back'){Invoke-LauncherPiaAction back -Deadline $deadline}
+        return $false
+    } $deadline 'waiting for the location selector'
+    while($true){
+        $location=Get-LauncherPiaCandidate
+        $script:PiaSelectedLocation=[string]$location.Name
+        Write-FlowStatus ('PIA location: '+$location.Name+'.') -Key PiaLocation -Emulator
+        $deadline=(Get-LauncherVpnTime).AddSeconds([int]$Config.CommandTimeout)
+        Invoke-LauncherPiaAction locations -Deadline $deadline
+        $null=Wait-LauncherPiaUi {param($screen)Test-LauncherPiaId $screen ':VpnRegionSelectionScreen:searchBar'} $deadline 'opening the location search'
+        $deadline=(Get-LauncherVpnTime).AddSeconds([int]$Config.CommandTimeout)
+        Invoke-LauncherPiaAction search $location.Name $deadline
+        $searchSeen=$false;$found=$false;$unmatched=0;$lastResults=$null
+        while((Get-LauncherVpnTime) -lt $deadline){
+            Assert-PoolSetupTurn
+            try{
+                $screen=Get-LauncherPiaUi $deadline
+                $searchSeen=Test-LauncherPiaId $screen ':VpnRegionSelectionScreen:searchBar'
+                $nodes=@(Get-LauncherPiaNodes $screen)
+                foreach($node in $nodes){
+                    if($node.GetAttribute('resource-id') -like '*:regionName' -and $node.GetAttribute('text') -ceq $location.Name){$found=$true;break}
+                }
+                if($found){break}
+                $query=@($nodes|Where-Object{$_.GetAttribute('resource-id') -ceq ':VpnRegionSelectionScreen:searchBar'})|Select-Object -First 1
+                if($searchSeen -and $query -and $query.GetAttribute('text') -ceq $location.Name){
+                    $signature=(@($nodes|Where-Object{$_.GetAttribute('resource-id') -like '*:regionName'}|ForEach-Object{$_.GetAttribute('text')}|Sort-Object) -join "`n")
+                    if($null -ne $lastResults -and $lastResults -ceq $signature){$unmatched++}else{$unmatched=1}
+                    $lastResults=$signature
+                    if($unmatched -ge 2){break}
+                }else{$unmatched=0;$lastResults=$null}
+            }catch [System.Management.Automation.PipelineStoppedException]{throw}catch [OperationCanceledException]{throw}catch [TimeoutException]{$searchSeen=$false;$unmatched=0;$lastResults=$null}
+            $remaining=[int][math]::Ceiling(($deadline-(Get-LauncherVpnTime)).TotalSeconds)
+            if($remaining -gt 0){Wait-FlowPause ([math]::Min([int]$Config.VpnPollInterval,$remaining))}
+        }
+        if(-not $found){
+            if(-not $searchSeen){throw [TimeoutException]::new('PIA closed, crashed or stopped responding during search.')}
+            $script:PiaRejected[[string]$location.Id]=$true
+            Write-FlowStatus ('PIA search did not show '+$location.Name+'. Choosing another location.') -Key PiaMissing -Emulator
+            $deadline=(Get-LauncherVpnTime).AddSeconds([int]$Config.CommandTimeout)
+            Invoke-LauncherPiaAction back -Deadline $deadline
+            $null=Wait-LauncherPiaUi {param($screen)Test-LauncherPiaText $screen 'CURRENT VPN LOCATION'} $deadline 'returning to the location selector'
+            continue
+        }
+        $deadline=(Get-LauncherVpnTime).AddSeconds([int]$Config.CommandTimeout)
+        Invoke-LauncherPiaAction select $location.Name $deadline
+        $screen=Wait-LauncherPiaUi {
+            param($screen)
+            return ((Test-LauncherPiaText $screen 'Changing Location?') -or ((Test-LauncherPiaText $screen 'CURRENT VPN LOCATION') -and (Test-LauncherPiaText $screen $location.Name)))
+        } $deadline 'selecting the requested location'
+        if(Test-LauncherPiaText $screen 'Changing Location?'){Invoke-LauncherPiaAction confirm -Deadline $deadline}
+        elseif(-not (Test-LauncherPiaProtected $screen $location.Name)){
+            foreach($node in @(Get-LauncherPiaNodes $screen)){
+                if($node.GetAttribute('resource-id') -ceq ':ConnectionScreen:connection_button' -and $node.GetAttribute('content-desc') -match ':Connect to VPN'){
+                    Invoke-LauncherPiaAction connect -Deadline $deadline;break
+                }
+            }
+        }
+        $deadline=(Get-LauncherVpnTime).AddSeconds([int]$Config.PiaProtectedTimeout)
+        $null=Wait-LauncherPiaUi {param($screen)Test-LauncherPiaProtected $screen $location.Name} $deadline 'waiting for Protected'
+        return $location.Name
+    }
+}
+function Test-LauncherPiaId {
+    param($Screen,[string]$Id)
+    foreach($node in @(Get-LauncherPiaNodes $Screen)){if($node.GetAttribute('resource-id') -ceq $Id){return $true}}
+    return $false
+}
+
+
+
+
+
+
 function Get-LauncherVpnTime {return [datetime]::UtcNow}
 function Assert-LauncherSdBackupsReady {
     param($Settings=$Config)
@@ -457,6 +862,7 @@ function Assert-LauncherGroupServerLink {
 }
 function Initialize-LauncherServerGroup {
     param($Settings,[string]$Selection=$env:LAUNCHER_SERVER_LINK_GROUP)
+    if($env:LAUNCHER_VPN_ONLY -eq '1'){$Settings.LauncherVpnOnly=$true;$Settings.LauncherServerGroup=0;return}
     if([string]::IsNullOrWhiteSpace($Selection) -or $Selection -eq '0'){return}
     $number=0
     if(-not [int]::TryParse($Selection,[ref]$number) -or $number -lt 1){throw 'Choose a valid emulator group or All emulators.'}
@@ -633,7 +1039,7 @@ function Assert-LauncherInstanceConfigClosed {
 
 function Apply-LauncherLaunchConfig {
     param($Settings=$Config,[int]$Id=$InstanceIndex)
-    $set=if($Settings.LauncherServerGroup){2}else{1}
+    $set=if($Settings.LauncherVpnOnly){1}elseif($Settings.LauncherServerGroup){2}else{1}
     Apply-LauncherInstanceConfig $Settings $Id "leidian0-template-$set.config"
 }
 
@@ -707,7 +1113,7 @@ function Apply-LauncherGlobalLdConfig {
     $inventory=Get-BootInventory $Settings
     if(@($inventory.Values|Where-Object{$_.ProcessId -gt 0 -or $_.AndroidStarted -or $_.UiProcessId -gt 0 -or $_.VmProcessId -gt 0}).Count){Write-Host 'Global LDPlayer settings unchanged: an emulator is running.';return}
     Assert-AllBackupEmulatorsClosed $Settings
-    $set=if($Settings.LauncherServerGroup){2}else{1}
+    $set=if($Settings.LauncherServerGroup -or $Settings.LauncherVpnOnly){2}else{1}
     $name="leidians-template-$set.config"
     $template=Read-LauncherLdConfigTemplate $Settings $name
     $directories=@(Get-LauncherManagerDirectories $Settings|Sort-Object -Unique)
@@ -1171,10 +1577,10 @@ function Get-LauncherDefaultConfigValues {
         'ResetInstanceCount'='20'
         'SkipRepairNextStart'='0'
         'GroupServerLink'=''
-        'EnableVpnCheck'='1'
-        'VpnConnectTimeout'='30'
         'VpnPollInterval'='2'
         'VpnFailuresBeforeDataReplacement'='2'
+        'PiaProtectedTimeout'='15'
+        'PiaServerGroup'=''
     }
 }
 
@@ -2537,6 +2943,7 @@ function Reset-DataReplacementRuntime {
     $script:PoolAppState=$null;$script:GameLinkSentAt=@{}
     Reset-AppCrashTracking;Reset-PackageCheckRecovery;Clear-ProcessCheckCache
     $script:VpnConnectionFailureCount=0;$script:VpnFailureBoot=0;$script:VpnRestartPending=$false
+    $script:PiaReaderBoot=0;$script:PiaReaderPath=$null;$script:PiaVerifiedGroup=$null;$script:PiaRejected=@{};$script:PiaRecoveryPending=$false;$script:PiaRecoveryBoot=0;$script:PiaSelectedLocation=$null
     $script:HybridForceJoinAfterRecovery=$true
 }
 function Write-ReplacementCleanupMetadata {
@@ -3057,6 +3464,7 @@ function Register-AppAttemptFailure {
 }
 function Get-LauncherEndpointUiModel {
     param($Endpoint,[bool]$Running,[switch]$Resetting,[switch]$Unavailable,[datetime]$Now=[datetime]::UtcNow)
+    if($Running -and $Ui.VpnOnlyRun){return @{Text='Roblox endpoint: off (VPN only)';Color='Neutral';Detail='VPN-only mode does not query game accounts.'}}
     $last=''
     if($Endpoint -and [long]$Endpoint.LastSuccessTicks -gt 0){
         try{$last=[datetime]::new([long]$Endpoint.LastSuccessTicks,[DateTimeKind]::Utc).ToLocalTime().ToString('HH:mm:ss')}catch{}
@@ -4000,7 +4408,7 @@ function Close-NoRootManagedInstance {
     if($instance.ProcessId -gt 0 -or $instance.AndroidStarted){
         $probe=Invoke-NoRootNative @('adb','--index',"$InstanceIndex",'--command','shell echo LAUNCHER_ADB_READY') 2 -IgnoreStop
         if($probe.Success -and $probe.Output -ceq 'LAUNCHER_ADB_READY'){
-            $packages=@(@($Config.GamePackages)|Where-Object{$_ -match '^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$'}|Select-Object -Unique)
+            $packages=@(@($Config.GamePackages)+@('com.privateinternetaccess.android')|Where-Object{$_ -match '^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$'}|Select-Object -Unique)
             $command='shell for p in '+($packages -join ' ')+'; do am force-stop $p; done; sync'
             $null=Invoke-NoRootNative @('adb','--index',"$InstanceIndex",'--command',$command) 5 -IgnoreStop
         }
@@ -4272,8 +4680,11 @@ function Read-FlowConfig {
     if(-not [int]::TryParse([string]$values.InstancesPerRow,[ref]$columns) -or $columns -lt 1 -or $columns -gt 50){throw 'InstancesPerRow must be a whole number from 1 to 50.'}
     $values.InstancesPerRow=$columns
     Assert-LauncherEndpointProxy ([string]$values.RobloxEndpointProxy)
-    $values.EnableVpnCheck=[int](Test-LauncherVpnEnabled $values)
-    foreach($key in @('VpnConnectTimeout','VpnPollInterval','VpnFailuresBeforeDataReplacement')){$number=0;if(-not [int]::TryParse([string]$values[$key],[ref]$number) -or $number -lt 1 -or $number -gt 86400){throw "$key must be a whole number from 1 to 86400."};$values[$key]=$number}
+
+    foreach($key in @('VpnPollInterval','VpnFailuresBeforeDataReplacement')){$number=0;if(-not [int]::TryParse([string]$values[$key],[ref]$number) -or $number -lt 1 -or $number -gt 86400){throw "$key must be a whole number from 1 to 86400."};$values[$key]=$number}
+    foreach($key in @('PiaProtectedTimeout')){$number=0;if(-not [int]::TryParse([string]$values[$key],[ref]$number) -or $number -lt 1 -or $number -gt 86400){throw "$key must be a whole number from 1 to 86400."};$values[$key]=$number}
+    $values.PiaServerGroup=([string]$values.PiaServerGroup).ToUpperInvariant();if($values.PiaServerGroup -and $values.PiaServerGroup -notmatch '^[A-Z]{2}$'){throw 'PiaServerGroup must be a cached two-letter country code.'}
+    $values.LauncherVpnOnly=($env:LAUNCHER_VPN_ONLY -eq '1')
     $values.ConfigFilePath=[IO.Path]::GetFullPath($Path)
     
     if ($seen.ContainsKey('LdConsolePath') -and -not $seen.ContainsKey('LdPlayerInstallPath')) {
@@ -4398,6 +4809,7 @@ function Get-SelectedLdPlayerIds {
 
 function Get-EmulatorServerAssignments {
     param($Settings)
+    if($Settings.LauncherVpnOnly){foreach($id in @($Settings.LdPlayerIds|Sort-Object -Unique)){[pscustomobject]@{InstanceId=[int]$id;ServerLink='';LinkNumber=0}};return}
     if(-not $Settings.LauncherServerGroup){return @(Get-AllLauncherServerAssignments $Settings)}
     Assert-LauncherGroupServerLink ([string]$Settings.GroupServerLink) -Required
     foreach($id in @($Settings.LdPlayerIds|Sort-Object -Unique)){
@@ -4979,39 +5391,32 @@ function Wait-FlowPause {
 
 function Ensure-SessionVpn {
     param([switch]$Force)
-    if(-not (Test-LauncherVpnEnabled)){return}
     Assert-PoolSetupTurn
-    $limit=2;if($Config.VpnFailuresBeforeDataReplacement){$limit=[int]$Config.VpnFailuresBeforeDataReplacement}
-    if([int]$script:VpnConnectionFailureCount -ge $limit){Request-NoRootReplacement "VPN failed to connect for $limit consecutive checks."}
-    if($script:VpnRestartPending){Invoke-LauncherVpnRestart}
-    if(-not $Force -and $script:AppDataBootIdentity -gt 0 -and $script:VpnVerifiedBoot -eq $script:AppDataBootIdentity){return}
-    $seconds=30;if($Config.VpnConnectTimeout){$seconds=[int]$Config.VpnConnectTimeout}
-    $interval=2;if($Config.VpnPollInterval){$interval=[int]$Config.VpnPollInterval}
-    $deadline=(Get-LauncherVpnTime).AddSeconds($seconds);$script:RecoveryScope='VPN'
-    Write-FlowStatus "Waiting up to ${seconds}s for any connected VPN..." -Key VpnConnection
-    while((Get-LauncherVpnTime) -lt $deadline){
-        Assert-PoolSetupTurn
-        if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped during VPN connection checks.')}
-        $remaining=[int][math]::Ceiling(($deadline-(Get-LauncherVpnTime)).TotalSeconds)
-        $connected=$false
-        try{$connected=Test-LauncherVpnConnected -Seconds ([math]::Min(6,$remaining))}
-        catch [System.Management.Automation.PipelineStoppedException]{throw}
+    if(-not @($Config.PiaLocations).Count){throw 'The selected PIA server group has no cached locations.'}
+    if(-not $Force -and $script:VpnVerifiedBoot -eq $script:AppDataBootIdentity -and $script:AppDataBootIdentity -gt 0 -and $script:PiaVerifiedGroup -ceq $Config.PiaServerGroup){return}
+    if(-not $script:PiaRejected){$script:PiaRejected=@{}}
+    $script:RecoveryScope='VPN'
+    while($true){
+        try{
+            if(Test-LauncherRunningGameApp){Set-LauncherPiaAssumedReady;$script:RecoveryScope='Game';return}
+            if([int]$script:VpnConnectionFailureCount -ge [int]$Config.VpnFailuresBeforeDataReplacement){Request-NoRootReplacement 'PIA reached the consecutive timeout limit.'}
+            if($script:PiaRecoveryPending){Invoke-LauncherPiaRecovery}
+            $name=Invoke-LauncherPiaConnection
+            Hide-LauncherPia
+            $script:VpnConnectionFailureCount=0;$script:VpnVerifiedBoot=$script:AppDataBootIdentity;$script:PiaVerifiedGroup=$Config.PiaServerGroup;$script:PiaRejected=@{};$script:PiaRecoveryPending=$false
+            Write-FlowStatus ('PIA Protected: '+$name+'.') -Key PiaConnected -Emulator
+            $script:RecoveryScope='Game';return
+        }catch [System.Management.Automation.PipelineStoppedException]{throw}
         catch [OperationCanceledException]{throw}
-        catch { }
-        if($connected){
-            $script:VpnConnectionFailureCount=0;$script:VpnFailureBoot=0;$script:VpnRestartPending=$false
-            $script:VpnVerifiedBoot=$script:AppDataBootIdentity;$script:RecoveryScope='Game'
-            Write-FlowStatus 'VPN connected. Consecutive VPN failures reset.' -Key VpnConnection;return
+        catch [TimeoutException]{
+            if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped before PIA recovery.')}
+            $script:VpnConnectionFailureCount=1+[int]$script:VpnConnectionFailureCount
+            $script:PiaRecoveryPending=$true;$script:PiaRecoveryBoot=$script:AppDataBootIdentity
+            foreach($location in @($Config.PiaLocations)){if($location.Name -ceq $script:PiaSelectedLocation){$script:PiaRejected[[string]$location.Id]=$true}}
+            if(@($Config.PiaLocations|Where-Object{-not $script:PiaRejected.ContainsKey([string]$_.Id)}).Count -eq 0){$script:PiaRejected=@{}}
+            Write-FlowStatus ("PIA timeout $($script:VpnConnectionFailureCount)/$($Config.VpnFailuresBeforeDataReplacement): "+$_.Exception.Message) -Key PiaTimeout -Emulator
         }
-        $remaining=[int][math]::Ceiling(($deadline-(Get-LauncherVpnTime)).TotalSeconds)
-        if($remaining -gt 0){Wait-FlowPause ([math]::Min($interval,$remaining))}
     }
-    if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped before VPN recovery.')}
-    $boot=[long]$script:AppDataBootIdentity
-    if($script:VpnFailureBoot -ne $boot -or [int]$script:VpnConnectionFailureCount -eq 0){$script:VpnConnectionFailureCount=1+[int]$script:VpnConnectionFailureCount;$script:VpnFailureBoot=$boot}
-    Write-FlowStatus "No VPN connected for ${seconds}s. Consecutive failures: $($script:VpnConnectionFailureCount)/$limit." -Key VpnFailure -Emulator
-    if([int]$script:VpnConnectionFailureCount -ge $limit){Request-NoRootReplacement "VPN did not connect within ${seconds}s on $limit consecutive emulator boots."}
-    $script:VpnRestartPending=$true;Invoke-LauncherVpnRestart
 }
 
 
@@ -5022,7 +5427,7 @@ function Start-SelectedEmulator {
     Enter-EmulatorLoadingSlot
     if($script:PendingEmulatorRestore){Invoke-PendingEmulatorRestore}
     if($script:PendingInstanceReplacement){Request-NoRootReplacement 'An instance replacement is pending.'}
-    if(-not (Get-DiskBackupEntry $Config $InstanceIndex)){throw 'This emulator has no complete disk backup. Restart the tool to run offline preflight.'}
+    if(-not $Config.LauncherVpnOnly -and -not (Get-DiskBackupEntry $Config $InstanceIndex)){throw 'This emulator has no complete disk backup. Restart the tool to run offline preflight.'}
     $instance=Get-NoRootInstance
     if(Get-NoRootRootMode){Close-NoRootManagedInstance;Set-NoRootRootMode -Enabled $false;$instance=Get-NoRootInstance}
     $script:NoRootMaintenance=$false
@@ -5910,6 +6315,8 @@ function Get-GameAppDataRoot {param($Settings=$Config)return (Get-DiskBackupRoot
 
 
 function Initialize-GameAppDataStore {
+    $null=Initialize-LauncherPiaGroups $Config -RequireSelection -CachedOnly
+    if($Config.LauncherVpnOnly){Apply-LauncherGlobalLdConfig;Write-Host 'VPN-only launch: game backup/account checks are skipped.';return}
     Assert-LauncherSdBackupsReady $Config
     Apply-LauncherGlobalLdConfig
     $recoveryPaths=Get-InstanceReplacementPaths $Config
@@ -7447,7 +7854,7 @@ function Confirm-RequiredEmulatorApps {
     param([int]$BootIdentity)
     Confirm-NoRootAdb -BootIdentity $BootIdentity
     if($script:PendingInstanceReplacement){Request-NoRootReplacement 'An instance replacement is already pending.'}
-    $required=@($Config.GamePackages)
+    $required=@(Get-LauncherRequiredApps);if(-not $required.Count){return}
 
     $key="$BootIdentity|$($required -join ',')"
     if($script:RequiredAppsCheckedKey -ceq $key){return}
@@ -7839,6 +8246,7 @@ function Request-MonitorQuickRecovery {
 
 
 function Invoke-ResilientEmulatorFlow {
+    if($Config.LauncherVpnOnly){return (Invoke-LauncherVpnOnlyFlow)}
     $base=$Config;$instance=Get-NoRootInstance
     if($script:PoolRole -eq 'Monitor'){
         if(-not $instance -or $instance.ProcessId -le 0 -or -not $instance.AndroidStarted -or $script:NoRootReadyBoot -ne $instance.ProcessId){Assert-PoolSetupTurn}
@@ -8536,7 +8944,7 @@ function Get-EmulatorLiveStatusModel {
     if($snapshot.InstanceId -ne $Record.Id){$snapshot=$null}
     $boot=[string]$snapshot.EmulatorState;$apps=@($snapshot.Apps)
     $summary=switch($boot){
-        'Offline'{'Offline'};'Unresponsive'{'Unresponsive'};'Starting'{'Starting'};'Restarting'{'Restarting'};'Replacing'{'Replacing instance'};'DataReplacing'{'Replacing data'};'CloseRequested'{'Emulator close requested'};'Unknown'{'Status unavailable'};'DataMaintenance'{'App-data maintenance (root on)'};'RootOffReady'{'App data ready; root off'}
+        'VpnReady'{'VPN ready'};'Offline'{'Offline'};'Unresponsive'{'Unresponsive'};'Starting'{'Starting'};'Restarting'{'Restarting'};'Replacing'{'Replacing instance'};'DataReplacing'{'Replacing data'};'CloseRequested'{'Emulator close requested'};'Unknown'{'Status unavailable'};'DataMaintenance'{'App-data maintenance (root on)'};'RootOffReady'{'App data ready; root off'}
         default{
             $observed=@($apps|Where-Object{$null -ne $_ -and $_.Package})
             if($observed.Count -gt 0 -and @($observed|Where-Object{$_.State -ne 'InGame'}).Count -eq 0){'InGame'}
@@ -9183,6 +9591,7 @@ function Clear-LauncherRunState {
 
 function Read-LauncherUiSettings {
     $values=Read-LauncherUiConfig $Ui.ConfigPath
+    Update-LauncherPiaGroupChoices
     if(-not $values.Contains('UniversalAdbInterval')){$values['UniversalAdbInterval']='2'}
     if(-not $values.Contains('RobloxEndpointProxy')){$values['RobloxEndpointProxy']=''}
     if(-not $values.Contains('AppAttemptFailureLimit')){$values['AppAttemptFailureLimit']='2'}
@@ -9197,7 +9606,7 @@ function Read-LauncherUiSettings {
 
     if(-not $values.Contains('RecoveryMode')){$values['RecoveryMode']='Backup'}
     if(-not $values.Contains('RecoveryTemplateId')){$values['RecoveryTemplateId']='0'}
-    $labels=@{VpnConnectTimeout='VPN connection timeout (seconds)';VpnPollInterval='VPN check interval (seconds)';VpnFailuresBeforeDataReplacement='Consecutive VPN failures before data replacement';UniversalAdbInterval='Universal ADB interval (seconds)';RobloxEndpointProxy='Roblox endpoint proxy (login:password@host:port)';AppStateRecoveryTimeout='Unknown/hidden/closed app timeout (seconds)';AppAttemptFailureLimit='Failed app/game attempts before data replacement';GamePackages='Game app packages';MaxLoadingInstances='Emulators loading at once';MaxReplacingInstances='Concurrent recoveries (data/instance)';InstanceOpenTimeoutLimit='Startup timeouts before data replacement';GameOpenTimeoutLimit='Game timeouts before data replacement';RestoreBackupFile='Restore backup (.ldbk)';AutoRestartHours='Restart after (hours)';PostSyncDelay='Pause after disk sync (seconds)';ExcludedLdPlayerIds='Excluded emulator IDs';LdPlayerInstallPath='LDPlayer installation folder';GameCheckInterval='Game check interval (seconds)';GameHomeTimeout='Home timeout after link (seconds)';GameJoinTimeout='Join timeout (seconds)';LauncherOpenTimeout='Game app opening timeout (seconds)'}
+    $labels=@{PiaProtectedTimeout='PIA Protected timeout (seconds)';VpnPollInterval='VPN check interval (seconds)';VpnFailuresBeforeDataReplacement='Consecutive VPN failures before data replacement';UniversalAdbInterval='Universal ADB interval (seconds)';RobloxEndpointProxy='Roblox endpoint proxy (login:password@host:port)';AppStateRecoveryTimeout='Unknown/hidden/closed app timeout (seconds)';AppAttemptFailureLimit='Failed app/game attempts before data replacement';GamePackages='Game app packages';MaxLoadingInstances='Emulators loading at once';MaxReplacingInstances='Concurrent recoveries (data/instance)';InstanceOpenTimeoutLimit='Startup timeouts before data replacement';GameOpenTimeoutLimit='Game timeouts before data replacement';RestoreBackupFile='Restore backup (.ldbk)';AutoRestartHours='Restart after (hours)';PostSyncDelay='Pause after disk sync (seconds)';ExcludedLdPlayerIds='Excluded emulator IDs';LdPlayerInstallPath='LDPlayer installation folder';GameCheckInterval='Game check interval (seconds)';GameHomeTimeout='Home timeout after link (seconds)';GameJoinTimeout='Join timeout (seconds)';LauncherOpenTimeout='Game app opening timeout (seconds)'}
     $Ui.Settings.Rows.Clear()
     $labels['InstancesPerRow']='Instances per row'
     $labels['ResetInstanceCount']='Game emulators after reset (plus template 0)'
@@ -9214,12 +9623,12 @@ function Read-LauncherUiSettings {
     $groups=[ordered]@{
         'Instances and workload'=@('LdPlayerInstallPath','LdConsolePath','GamePackages','MaxLoadingInstances','LoadingInstanceThreshold','MaxLoadingInstancesAboveThreshold','MaxReplacingInstances','EmulatorsPerServerLink','InstancesPerRow')
         'Timeout and failure counts'=@('VpnFailuresBeforeDataReplacement','InstanceOpenTimeoutLimit','PackageCheckFailuresBeforeRestart','AppCrashLimit','AppAttemptFailureLimit','MaxServerLinkAttempts')
-        'Timeouts (seconds)'=@('VpnConnectTimeout','LdPlayerOpenTimeout','LauncherOpenTimeout','GameJoinTimeout','GameHomeTimeout','AppStateRecoveryTimeout','CommandTimeout')
+        'Timeouts (seconds)'=@('PiaProtectedTimeout','LdPlayerOpenTimeout','LauncherOpenTimeout','GameJoinTimeout','GameHomeTimeout','AppStateRecoveryTimeout','CommandTimeout')
         'Check intervals and retry delays (seconds)'=@('VpnPollInterval','UniversalAdbInterval','GameCheckInterval','PollInterval','MinCheckDelay','RetryDelay','PackageCheckRetryDelay','InstanceLaunchDelay','InstanceRelaunchDelay','LauncherRelaunchDelay')
         'Scheduled restart and shutdown'=@('AutoRestartHours','PostSyncDelay')
         'Game monitoring'=@('RobloxEndpointProxy','MonitorGame','GameReadyLogMarker','LogSnapshotLdPlayerId')
     }
-    $hidden=@('EnableVpnCheck','GroupServerLink','PollInterval','MinCheckDelay','RobloxEndpointProxy','LogSnapshotLdPlayerId','GameReadyLogMarker','PackageCheckFailuresBeforeRestart','PackageCheckRetryDelay','ResetInstanceCount','RestoreBackupFile','RecoveryMode','RecoveryTemplateId','SkipRepairNextStart','ServerLink','GameOpenTimeoutLimit','PackageCheckRecoveryCyclesBeforeRestore','MaxInstanceLaunchAttempts')
+    $hidden=@('PiaServerGroup','EnableVpnCheck','GroupServerLink','PollInterval','MinCheckDelay','RobloxEndpointProxy','LogSnapshotLdPlayerId','GameReadyLogMarker','PackageCheckFailuresBeforeRestart','PackageCheckRetryDelay','ResetInstanceCount','RestoreBackupFile','RecoveryMode','RecoveryTemplateId','SkipRepairNextStart','ServerLink','GameOpenTimeoutLimit','PackageCheckRecoveryCyclesBeforeRestore','MaxInstanceLaunchAttempts')
     $visible=@($values.Keys|Where-Object{$_ -notin $hidden -and $_ -notmatch '^ServerLink\.[1-9][0-9]*$'})
     $settingNames=New-Object 'System.Collections.Generic.List[string]';$assigned=@{}
     if($visible -contains 'ExcludedLdPlayerIds'){$settingNames.Add('ExcludedLdPlayerIds');$assigned['ExcludedLdPlayerIds']=$true}
@@ -9258,7 +9667,7 @@ function Read-LauncherUiSettings {
     $linkKeys=@($values.Keys|Where-Object{$_ -match '^ServerLink\.[1-9][0-9]*$'}|Sort-Object{[int]($_.Split('.')[1])})
     $links=if($linkKeys.Count){@($linkKeys|ForEach-Object{[string]$values[$_]})}else{@([string]$values.ServerLink)}
     $Ui.ServerLinks.Text=(@($links|Where-Object{$_ -and $_.Trim()}|ForEach-Object{$_.Trim()}) -join "`r`n")
-    if($Ui.EnableVpnCheck){$Ui.EnableVpnCheck.Checked=Test-LauncherVpnEnabled $values}
+
     if($Ui.GroupServerLink){$Ui.GroupServerLink.Text=[string]$values.GroupServerLink}
     $Ui.NextBatchInventory=[datetime]::MinValue
     if($Ui.EndpointProxy){$Ui.EndpointProxy.Text=[string]$values.RobloxEndpointProxy}
@@ -9314,7 +9723,8 @@ function Save-LauncherUiSettings {
     if($Ui.EndpointProxy){$values.RobloxEndpointProxy=$Ui.EndpointProxy.Text.Trim()}
     Assert-LauncherEndpointProxy ([string]$values.RobloxEndpointProxy)
     if($Ui.GroupServerLink){$values.GroupServerLink=$Ui.GroupServerLink.Text.Trim();Assert-LauncherGroupServerLink ([string]$values.GroupServerLink)}
-    if($Ui.EnableVpnCheck){$values.EnableVpnCheck=if($Ui.EnableVpnCheck.Checked){'1'}else{'0'}}
+
+    if($Ui.PiaGroup -and $Ui.PiaGroup.SelectedItem -and -not $Ui.PiaGroupsUnavailable){$values.PiaServerGroup=[string]$Ui.PiaGroup.SelectedItem.Country}
     $links=@(Get-LauncherUiServerLinks)
     
     for($i=0;$i -lt $links.Count;$i++){$values['ServerLink.'+($i+1)]=$links[$i]}
@@ -9641,6 +10051,7 @@ function Publish-LauncherResetFiles {
 }
 
 function Clear-LauncherResetState {
+    $piaCache=Get-LauncherPiaCachePath $Config;if([IO.File]::Exists($piaCache)){[IO.File]::Delete($piaCache)}
     Clear-LegacyDiskBackupState
     $directory=(Get-LauncherConfigRoot $Config.ConfigFilePath)
     $appData=[IO.Path]::GetFullPath((Get-GameAppDataRoot $Config))
@@ -9918,14 +10329,18 @@ function Start-LauncherUiRun {
         Assert-LauncherResetNotPending $Ui.Directory
         Save-LauncherUiSettings
         $settings=Read-FlowConfig -Path $Ui.ConfigPath
-        $null=Resolve-LauncherRecoverySource -Settings $settings -Directory $Ui.Directory -CheckClosed
+        $settings.LauncherVpnOnly=[bool](Test-LauncherUiVpnOnly)
+        $null=Initialize-LauncherPiaGroups $settings -RequireSelection -CachedOnly
+        if(-not $settings.LauncherVpnOnly){$null=Resolve-LauncherRecoverySource -Settings $settings -Directory $Ui.Directory -CheckClosed}
     }
     $directory=Join-Path ([IO.Path]::GetTempPath()) ('launcher-'+[guid]::NewGuid().ToString('N'))
     $null=New-Item -ItemType Directory -Path $directory
     $mode=if($Operation -eq 'Reset'){'reset'}else{'worker'}
     $info=New-LauncherWorkerStartInfo -LauncherPath $Ui.LauncherPath -Directory $Ui.Directory -RunDirectory $directory -Mode $mode
-    if($Operation -eq 'Run' -and $Ui.ServerGroup -and $Ui.ServerGroup.SelectedIndex -gt 0){Assert-LauncherGroupServerLink ([string]$settings.GroupServerLink) -Required}
-    $info.EnvironmentVariables['LAUNCHER_SERVER_LINK_GROUP']=if($Operation -eq 'Run' -and $Ui.ServerGroup){[string][math]::Max(0,$Ui.ServerGroup.SelectedIndex)}else{'0'}
+    if($Operation -eq 'Run' -and -not (Test-LauncherUiVpnOnly) -and $Ui.ServerGroup -and $Ui.ServerGroup.SelectedIndex -gt 0){Assert-LauncherGroupServerLink ([string]$settings.GroupServerLink) -Required}
+    $info.EnvironmentVariables['LAUNCHER_SERVER_LINK_GROUP']=if($Operation -eq 'Run' -and -not (Test-LauncherUiVpnOnly) -and $Ui.ServerGroup){[string][math]::Max(0,$Ui.ServerGroup.SelectedIndex)}else{'0'}
+    $info.EnvironmentVariables['LAUNCHER_VPN_ONLY']=if($Operation -eq 'Run' -and (Test-LauncherUiVpnOnly)){'1'}else{'0'}
+    $Ui.VpnOnlyRun=($Operation -eq 'Run' -and (Test-LauncherUiVpnOnly))
     $process=New-Object Diagnostics.Process;$process.StartInfo=$info
     Initialize-LauncherOutputReader
     $sink=[LauncherOutputReader]::new($process,(Join-Path $directory 'worker.log'))
@@ -10043,10 +10458,13 @@ function Update-LauncherUi {
     Set-LauncherUiProperty $Ui.Arrange Enabled (-not $resetBusy -and -not $Ui.ArrangeTask -and -not $forceBusy)
     if($Ui.ArrangeTask){Set-LauncherUiProperty $Ui.Reset Enabled $false;$canStart=$false}
     if($Ui.SdTask){$canStart=$false}
+    $canChooseGroup=$canStart
+    if($canStart){$canStart=Test-LauncherPiaUiReady}
     Set-LauncherUiProperty $Ui.Start Enabled ([bool]$canStart)
-    if($Ui.EnableVpnCheck){Set-LauncherUiProperty $Ui.EnableVpnCheck Enabled ([bool]$canStart)}
+    if($Ui.PiaGroup){Set-LauncherUiProperty $Ui.PiaGroup Enabled ([bool]$canChooseGroup)}
+    if($Ui.LaunchMode){Set-LauncherUiProperty $Ui.LaunchMode Enabled ([bool]$canChooseGroup)}
     if($Ui.GroupServerLink){Set-LauncherUiProperty $Ui.GroupServerLink ReadOnly ([bool]($busy -or $forceBusy -or $Ui.ExportTask -or $Ui.ImportTask))}
-    if($Ui.ServerGroup){Set-LauncherUiProperty $Ui.ServerGroup Enabled ([bool]$canStart);if($canStart){Update-LauncherServerGroupChoices}}
+    if($Ui.ServerGroup){Set-LauncherUiProperty $Ui.ServerGroup Enabled ([bool]($canChooseGroup -and -not (Test-LauncherUiVpnOnly)));if($canChooseGroup){Update-LauncherServerGroupChoices}}
     $status=if($forceBusy){$(if($Ui.CloseCancelRequested){'Cancelling instance shutdown - waiting for the current safe step...'}elseif($Ui.ForceCloseTask){if($Ui.CloseInstances){'Closing apps and running LDPlayer instances...'}else{'Force closing LDPlayer processes...'}}else{'Waiting for current operations to stop before closing LDPlayer...'})}elseif($Ui.StopPending -and $busy){'Stopping - waiting for the current operation to finish...'}elseif($resetBusy){'Resetting emulators - settings are locked'}elseif($busy){'Running - settings are locked'}else{'Stopped - settings can be changed'}
     Set-LauncherUiProperty $Ui.Status Text $status
     Set-LauncherUiProperty $Ui.Status ForeColor $(if($busy){[Drawing.Color]::FromArgb(135,211,159)}else{[Drawing.Color]::FromArgb(153,169,190)})
@@ -10054,7 +10472,7 @@ function Update-LauncherUi {
     Update-LauncherUiWorkerStatus -Running $busy -Record $record
     if($resetBusy){Set-LauncherUiProperty $Ui.Progress Text 'Reset in progress. Stop waits for the current disk operation to finish.'}
     elseif($busy -and $record){
-        Set-LauncherUiProperty $Ui.Progress Text 'Offline backups; Roblox endpoint and local readiness marker; root OFF.' 
+        Set-LauncherUiProperty $Ui.Progress Text $(if($Ui.VpnOnlyRun){'VPN only: connect PIA, then reopen closed emulators; root OFF.'}else{'Offline backups; Roblox endpoint and local readiness marker; root OFF.'}) 
     }elseif(-not $busy){Set-LauncherUiProperty $Ui.Progress Text ''}
     if($Ui.LastWasBusy -and -not $busy){
         if($Ui.Tabs){$Ui.Tabs.SelectedTab=$Ui.SettingsTab}
@@ -10112,9 +10530,12 @@ public sealed class LauncherDarkButton : Button {
 
 function Update-LauncherUiToolbarHeight {
     if(-not $Ui.Toolbar -or -not $Ui.MainLayout){return}
-    $Ui.Toolbar.PerformLayout()
-    $bottom=0;foreach($control in $Ui.Toolbar.Controls){if($control.Visible){$bottom=[math]::Max($bottom,$control.Bottom)}}
-    $height=[math]::Max(74,$bottom+12)
+    $width=[math]::Max(1,$Ui.Toolbar.ClientSize.Width-4);$height=8
+    foreach($row in @($Ui.ToolbarRows)){
+        $row.MinimumSize=[Drawing.Size]::new($width,0);$row.MaximumSize=[Drawing.Size]::new($width,0);$row.Width=$width;$row.PerformLayout()
+        $preferred=$row.GetPreferredSize([Drawing.Size]::new($width,0));$row.Height=$preferred.Height;$height+=$preferred.Height
+    }
+    $height=[math]::Max(74,$height)
     if($Ui.MainLayout.RowStyles[0].Height -ne $height){$Ui.MainLayout.RowStyles[0].Height=$height}
 }
 
@@ -10174,16 +10595,16 @@ function Show-LauncherUi {
     $null=$layout.RowStyles.Add([Windows.Forms.RowStyle]::new([Windows.Forms.SizeType]::Absolute,28))
     $layout.Padding=[Windows.Forms.Padding]::new(14);$form.Controls.Add($layout)
     $top=New-Object Windows.Forms.TableLayoutPanel;$top.Dock='Fill';$top.ColumnCount=2;$top.RowCount=1
-    $null=$top.ColumnStyles.Add([Windows.Forms.ColumnStyle]::new([Windows.Forms.SizeType]::Absolute,180));$null=$top.ColumnStyles.Add([Windows.Forms.ColumnStyle]::new([Windows.Forms.SizeType]::Percent,100))
+    $null=$top.ColumnStyles.Add([Windows.Forms.ColumnStyle]::new([Windows.Forms.SizeType]::Absolute,130));$null=$top.ColumnStyles.Add([Windows.Forms.ColumnStyle]::new([Windows.Forms.SizeType]::Percent,100))
     $brand=New-Object Windows.Forms.Panel;$brand.Dock='Fill';$top.Controls.Add($brand,0,0)
     $title=New-Object Windows.Forms.Label;$Ui.Title=$title;$title.Text='launcher';$title.Font=[Drawing.Font]::new('Segoe UI',14,[Drawing.FontStyle]::Bold);$title.AutoSize=$true;$title.Location=[Drawing.Point]::new(0,7);$brand.Controls.Add($title)
-    $subtitle=New-Object Windows.Forms.Label;$subtitle.Text='Multi-instance control';$subtitle.AutoSize=$true;$subtitle.Location=[Drawing.Point]::new(3,43);$brand.Controls.Add($subtitle)
+    $subtitle=New-Object Windows.Forms.Label;$subtitle.Text='Emulator control';$subtitle.AutoSize=$true;$subtitle.Location=[Drawing.Point]::new(3,43);$brand.Controls.Add($subtitle)
     $actions=New-Object Windows.Forms.FlowLayoutPanel;$Ui.Toolbar=$actions;$actions.Dock='Fill';$actions.WrapContents=$true;$top.Controls.Add($actions,1,0)
     foreach($entry in @(@('Start','Start'),@('Stop','Stop'),@('Save','Save settings'),@('Reload','Reload'),@('Reset','Reset emulators'))){
         if($entry[0] -eq 'Reset'){continue}
         $width=switch($entry[0]){'Start'{108};'Stop'{100};'Save'{124};default{88}}
         $button=New-Object LauncherDarkButton;$button.Text=$entry[1];$button.Size=[Drawing.Size]::new($width,36);$button.Margin=[Windows.Forms.Padding]::new(0,4,8,4);$Ui[$entry[0]]=$button;$actions.Controls.Add($button)
-        if($entry[0] -eq 'Start'){$Ui.ServerGroup=New-LauncherServerGroupControl;$actions.Controls.Add($Ui.ServerGroup)}
+        if($entry[0] -eq 'Start'){$Ui.ServerGroup=New-LauncherServerGroupControl;$actions.Controls.Add($Ui.ServerGroup);$Ui.PiaGroup=New-LauncherPiaGroupControl $actions;$Ui.LaunchMode=New-LauncherLaunchModeControl $actions}
         if($entry[0] -eq 'Stop'){$stopClose=New-Object LauncherDarkButton;$Ui.StopClose=$stopClose;$stopClose.Text='Stop and close instances';$stopClose.Size=[Drawing.Size]::new(190,36);$stopClose.Margin=[Windows.Forms.Padding]::new(0,4,8,4);$actions.Controls.Add($stopClose)}
     }
     $resetGroup=New-Object Windows.Forms.FlowLayoutPanel;$resetGroup.WrapContents=$false;$resetGroup.Size=[Drawing.Size]::new(274,44);$resetGroup.Margin=[Windows.Forms.Padding]::new(0);$actions.Controls.Add($resetGroup)
@@ -10243,7 +10664,7 @@ function Show-LauncherUi {
     $proxyLabel=New-Object Windows.Forms.Label;$proxyLabel.Text='Roblox endpoint proxy (optional): login:password@hostname:port';$proxyLabel.AutoSize=$true;$proxyLabel.Margin=[Windows.Forms.Padding]::new(3,3,3,5);$linkPanel.Controls.Add($proxyLabel,0,3)
     $groupLinkLabel=New-Object Windows.Forms.Label;$groupLinkLabel.Text='Server link for selected group';$groupLinkLabel.AutoSize=$true;$groupLinkLabel.Margin=[Windows.Forms.Padding]::new(3,8,3,3);$linkPanel.Controls.Add($groupLinkLabel,0,4)
     $groupLinkInput=New-Object Windows.Forms.TextBox;$Ui.GroupServerLink=$groupLinkInput;$groupLinkInput.Dock='Top';$groupLinkInput.MaxLength=8192;$groupLinkInput.Margin=[Windows.Forms.Padding]::new(3,3,3,8);$linkPanel.Controls.Add($groupLinkInput,0,5)
-    $Ui.EnableVpnCheck=Add-LauncherVpnToggle $linkPanel
+
     $settingsLayout.Controls.Add($linkPanel,0,0);$settingsLayout.Controls.Add($grid,0,1)
     $linksInput.Add_TextChanged({Update-LauncherUiInputSizes -Part Links});$linksInput.Add_SizeChanged({Update-LauncherUiInputSizes -Part Links})
     $grid.Add_CellDoubleClick({param($sender,$event) if($event.RowIndex -ge 0 -and $event.ColumnIndex -eq 1 -and -not $Ui.Settings.ReadOnly){$null=$Ui.Settings.BeginEdit($true)}})
@@ -10297,6 +10718,7 @@ function Show-LauncherUi {
     $importData.Add_Click({try{Start-LauncherUiAppDataImport}catch{Add-LauncherUiLog ($_.Exception.Message+"`r`n");Show-LauncherAppDataNotice $_.Exception.Message 'App-data import' -Failure}})
     $replaceSd=New-Object LauncherDarkButton;$Ui.ReplaceSd=$replaceSd;$replaceSd.Text='Replace all SD cards';$replaceSd.Size=[Drawing.Size]::new(175,36);$replaceSd.Margin=[Windows.Forms.Padding]::new(0,4,8,4);$actions.Controls.Add($replaceSd)
     $replaceSd.Add_Click({try{Start-LauncherUiSdReplacement}catch{Add-LauncherUiLog ($_.Exception.Message+"`r`n");Show-LauncherAppDataNotice $_.Exception.Message 'SD replacement' -Failure}})
+    Arrange-LauncherCompactToolbar
     $actions.Add_SizeChanged({if($Ui.Form.IsHandleCreated -and -not $Ui.Form.IsDisposed){$null=$Ui.Form.BeginInvoke([Action]{Update-LauncherUiToolbarHeight})}})
     $form.Add_Shown({Update-LauncherUiInputSizes;Update-LauncherUiToolbarHeight});$form.Add_Resize({Update-LauncherUiInputSizes;Update-LauncherUiToolbarHeight})
     $form.Add_FormClosing({
@@ -10368,7 +10790,7 @@ try {
     Assert-LauncherResetNotPending ((Get-LauncherConfigRoot $configPath))
     $Config = Read-FlowConfig -Path $configPath
     $Config.StopFilePath=Join-Path $runDirectory 'stop.request'
-    $Config.RestoreBackupPath=Resolve-LauncherRecoverySource -Settings $Config -Directory ((Get-LauncherConfigRoot $configPath)) -CheckClosed
+    if(-not $Config.LauncherVpnOnly){$Config.RestoreBackupPath=Resolve-LauncherRecoverySource -Settings $Config -Directory ((Get-LauncherConfigRoot $configPath)) -CheckClosed}
     $launcher = [IO.File]::ReadAllText($env:LAUNCHER_FLOW_FILE)
     $marker = ':LAUNCHER_' + 'POWERSHELL'
     $source = $launcher.Substring($launcher.LastIndexOf($marker) + $marker.Length)
