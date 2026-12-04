@@ -21,7 +21,48 @@ powershell.exe -NoProfile -STA -NonInteractive %flowWindow% -Command "$content =
 set "flowExit=%ERRORLEVEL%"
 if not "%flowExit%"=="0" pause
 exit /b %flowExit%
-:LAUNCHER_POWERSHELLfunction Get-LauncherCloseTaskFunctionNames {param([switch]$Graceful) if($Graceful){return @('Assert-InstanceReplacementDirectory','Assert-PoolSetupTurn','Clear-ProcessCheckCache','Close-AppsBeforeManualShutdown','Confirm-AdbTransportFailure','ConvertTo-LauncherConfigKey','ConvertTo-NativeArgument','Enter-EmulatorLoadingSlot','Enter-LauncherAdbInterval','Flush-ReplacementFile','Format-LauncherLogReason','Get-AdbTransportFailure','Get-AppAttemptFailureKey','Get-BootInventory','Get-InstanceInfo','Get-LauncherCloseProcessSnapshot','Get-LauncherConfigPath','Get-LauncherConfigRoot','Get-LauncherDefaultConfigValues','Get-LauncherRunPaths','Get-LauncherRuntimeSettings','Get-LauncherShutdownWorkerFunctionNames','Get-LauncherSupportedConfigValues','Get-LauncherUiRuntimeSettings','Get-LoadingLimitPolicy','Get-NoRootConfigPath','Get-NoRootRootMode','Get-UniversalAdbInterval','Initialize-LauncherAdbInterval','Invoke-Android','Invoke-LauncherBatchCloseRunningInstances','Invoke-LauncherCloseInstance','Invoke-LauncherCloseRunningInstances','Invoke-LauncherForceCloseProcesses','Invoke-Ld','Invoke-NoRootNative','New-LdCommandTimeoutError','Prepare-GameAppDataForOpening','Read-LauncherUiConfig','Register-AppAttemptFailure','Register-FlowStageTimeout','Register-GameAttemptFailure','Request-EmulatorLoadingSlot','Request-NoRootReplacement','Reset-AppCrashTracking','Set-BootRequestPhase','Set-EmulatorLiveObservation','Set-EmulatorRestoreRequired','Start-LauncherProcess','Sync-AppCrashBoot','Test-EmulatorResponsive','Test-FlowStopRequested','Test-LoadingActionPermission','Test-StatusCheckCommand','Update-LauncherConfigFormat','Wait-FlowPause','Wait-LoadingActionPermission','Wait-StatusCheckSlot','Write-FlowStatus','Write-ReplacementTextFile')};return @('Get-LauncherRunPaths','Invoke-LauncherForceCloseProcesses')}
+:LAUNCHER_POWERSHELLfunction Request-HybridMonitorSetup {
+    param([string]$Reason)
+    $script:PoolSetupReason=$Reason
+    Write-FlowStatus ('Setup needed: '+$Reason) -Key SetupReason -Emulator
+    Assert-PoolSetupTurn
+}
+function Complete-HybridHealthySetup {
+    param($Record)
+    if($Config.LauncherVpnOnly -or (Test-EmulatorPoolReplacementQueued $Record) -or $script:PendingInstanceReplacement -or $script:PendingEmulatorRestore -or $script:AppCrashRestartPending -or $script:AppAttemptReplacementPending -or $script:BothAppsVpnRecovery -or $script:HybridForceJoinAfterRecovery){return $false}
+    if($script:PoolPendingRecovery -and $script:PoolPendingRecovery.EmulatorOnly){return $false}
+    $base=$Config
+    try{
+        $instance=Get-NoRootInstance
+        if(-not $instance -or $instance.ProcessId -le 0 -or -not $instance.AndroidStarted -or $script:NoRootReadyBoot -ne $instance.ProcessId -or $script:HybridBoot -ne $instance.ProcessId -or -not $script:HybridApps){return $false}
+        if((Get-NoRootRootMode) -or (Test-PoolScheduledRestartDue $instance)){return $false}
+        if(Read-PendingDataReplacement){return $false}
+        foreach($package in $base.GamePackages){
+            $app=$script:HybridApps[$package]
+            if(-not $app -or ($app.NeedsFreshJoin -and -not $app.LinkSentUtc)){return $false}
+        }
+        $script:CurrentEmulatorInstance=$instance;$script:AppWindowSnapshotTicks=0
+        foreach($package in $base.GamePackages){
+            $Config=$base.Clone();$Config.GamePackage=$package;$Config.LauncherPackage=$package;$script:PoolActivePackage=$package
+            $app=$script:HybridApps[$package]
+            if((Get-LauncherSessionState -RequireReady:([bool]$app.LinkSentUtc)) -cne 'InGame'){return $false}
+        }
+        foreach($package in $base.GamePackages){
+            $Config=$base.Clone();$Config.GamePackage=$package;$Config.LauncherPackage=$package
+            $app=$script:HybridApps[$package]
+            $app.Ready=$true;$app.NeedsFreshJoin=$false;$app.LinkSentUtc=$null;$app.JoiningUtc=$null;$app.OpenRequestUtc=$null;$app.RecoveryCheckUtc=$null;$app.RecoveryPending=$false;$app.RecoveryCloseCompleted=$false;$app.RecoveryReason='';$app.LastState='InGame';$app.NegativeCount=0
+            Reset-JoinedAppCrashCount -Package $package;Reset-FlowStageTimeout -Stage Game
+        }
+        $script:PoolPendingRecovery=$null;$script:PoolSetupReason=$null
+        if($script:BootRequestRecord.Phase -in @('Waiting','SettingUp')){Set-BootRequestPhase Finished}
+        Write-FlowStatus 'Both apps are already in game. Setup not needed; worker released.' -Key SetupHealthy -Emulator
+        return $true
+    }catch [System.Management.Automation.PipelineStoppedException]{throw}
+    catch [OperationCanceledException]{throw}
+    catch{return $false}
+    finally{$Config=$base}
+}
+function Get-LauncherCloseTaskFunctionNames {param([switch]$Graceful) if($Graceful){return @('Assert-InstanceReplacementDirectory','Assert-PoolSetupTurn','Clear-ProcessCheckCache','Close-AppsBeforeManualShutdown','Confirm-AdbTransportFailure','ConvertTo-LauncherConfigKey','ConvertTo-NativeArgument','Enter-EmulatorLoadingSlot','Enter-LauncherAdbInterval','Flush-ReplacementFile','Format-LauncherLogReason','Get-AdbTransportFailure','Get-AppAttemptFailureKey','Get-BootInventory','Get-InstanceInfo','Get-LauncherCloseProcessSnapshot','Get-LauncherConfigPath','Get-LauncherConfigRoot','Get-LauncherDefaultConfigValues','Get-LauncherRunPaths','Get-LauncherRuntimeSettings','Get-LauncherShutdownWorkerFunctionNames','Get-LauncherSupportedConfigValues','Get-LauncherUiRuntimeSettings','Get-LoadingLimitPolicy','Get-NoRootConfigPath','Get-NoRootRootMode','Get-UniversalAdbInterval','Initialize-LauncherAdbInterval','Invoke-Android','Invoke-LauncherBatchCloseRunningInstances','Invoke-LauncherCloseInstance','Invoke-LauncherCloseRunningInstances','Invoke-LauncherForceCloseProcesses','Invoke-Ld','Invoke-NoRootNative','New-LdCommandTimeoutError','Prepare-GameAppDataForOpening','Read-LauncherUiConfig','Register-AppAttemptFailure','Register-FlowStageTimeout','Register-GameAttemptFailure','Request-EmulatorLoadingSlot','Request-NoRootReplacement','Reset-AppCrashTracking','Set-BootRequestPhase','Set-EmulatorLiveObservation','Set-EmulatorRestoreRequired','Start-LauncherProcess','Sync-AppCrashBoot','Test-EmulatorResponsive','Test-FlowStopRequested','Test-LoadingActionPermission','Test-StatusCheckCommand','Update-LauncherConfigFormat','Wait-FlowPause','Wait-LoadingActionPermission','Wait-StatusCheckSlot','Write-FlowStatus','Write-ReplacementTextFile')};return @('Get-LauncherRunPaths','Invoke-LauncherForceCloseProcesses')}
 function Invoke-LauncherBatchCloseRunningInstances {
     param([string]$Directory,[string]$StopFile='')
     $paths=Get-LauncherRunPaths $Directory;$mutex=[Threading.Mutex]::new($false,$paths.MutexName);$held=$false
@@ -5995,12 +6036,20 @@ function Request-EmulatorLoadingSlot {
     $policy=Get-LoadingLimitPolicy $Config
     $limitText=if($policy.Dynamic){"$($policy.LowLimit) slots at/below $($policy.Threshold) running, $($policy.HighLimit) above"}else{"maximum $($policy.LowLimit)"}
     Write-FlowStatus 'Waiting for a setup slot.' -Key SetupQueue -Emulator
+    $healthyCheckAt=[datetime]::UtcNow.AddSeconds([math]::Max(3,[int]$Config.GameCheckInterval))
     while ($true) {
         Assert-PoolSetupTurn
         try {
             $grant=[IO.File]::ReadAllText($grantPath)|ConvertFrom-Json
             if ($grant.Token -eq $script:BootRequestRecord.Token -and [long]$grant.ExpiresTicks -gt [datetime]::UtcNow.Ticks) { return $grant }
         } catch { }
+        if($script:PoolRole -eq 'Setup' -and $PoolWorkerControl -and [datetime]::UtcNow -ge $healthyCheckAt){
+            $healthyCheckAt=[datetime]::UtcNow.AddSeconds([math]::Max(3,[int]$Config.GameCheckInterval))
+            if(Complete-HybridHealthySetup $PoolWorkerControl){
+                $done=[OperationCanceledException]::new('Both game apps are already in game; no setup action is needed.')
+                $done.Data['PoolSetupCompleted']=$true;throw $done
+            }
+        }
         Start-Sleep -Seconds ([math]::Max(1,$Config.PollInterval))
     }
 }
@@ -9103,8 +9152,10 @@ function Invoke-ResilientEmulatorFlow {
     if($Config.LauncherVpnOnly){return (Invoke-LauncherVpnOnlyFlow)}
     $base=$Config;$instance=Get-NoRootInstance
     if($script:PoolRole -eq 'Monitor'){
-        if(-not $instance -or $instance.ProcessId -le 0 -or -not $instance.AndroidStarted -or $script:NoRootReadyBoot -ne $instance.ProcessId){Assert-PoolSetupTurn}
-        if((Get-NoRootRootMode) -or (Test-PoolScheduledRestartDue $instance)){Assert-PoolSetupTurn}
+        if(-not $instance -or $instance.ProcessId -le 0 -or -not $instance.AndroidStarted){Request-HybridMonitorSetup 'Emulator is closed or Android startup is incomplete.'}
+        if($script:NoRootReadyBoot -ne $instance.ProcessId){Request-HybridMonitorSetup 'Startup/ADB validation is needed for the current emulator process.'}
+        if(Get-NoRootRootMode){Request-HybridMonitorSetup 'Root must be turned off before normal game operation.'}
+        if(Test-PoolScheduledRestartDue $instance){Request-HybridMonitorSetup 'Scheduled emulator restart is due.'}
     }else{
         if($instance -and (Test-PoolScheduledRestartDue $instance)){Close-NoRootManagedInstance}
         Start-SelectedEmulator
@@ -9570,6 +9621,7 @@ function Invoke-PoolInstanceTurn {
     $LaunchStateFile=$Settings.PoolLaunchStateFile;$LaunchMutexName=$Settings.PoolLaunchMutexName
     try{
         if($Role -eq 'Setup'){
+            if(Complete-HybridHealthySetup $Record){return 'Monitoring'}
             Enter-EmulatorLoadingSlot
             Reset-HybridAppRecoveryTimers
         }
@@ -9586,6 +9638,7 @@ function Invoke-PoolInstanceTurn {
             if($script:BootRequestRecord.Phase -in @('Waiting','SettingUp')){Set-BootRequestPhase Failed}
             Write-FlowStatus $_.Exception.Message
         }
+        if($_.Exception.Data['PoolSetupCompleted']){return 'Monitoring'}
         if($_.Exception.Data['PoolNeedsSetup']){return 'NeedsSetup'}
         throw
     }finally{
