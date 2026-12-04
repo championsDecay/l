@@ -230,7 +230,8 @@ function Initialize-LauncherArrangeControl {
     $number=[Windows.Forms.NumericUpDown]::new();$number.Minimum=1;$number.Maximum=50;$number.Value=10;$number.Dock='Right';$number.Width=58;$number.AccessibleName='Instances per row';$number.Margin=[Windows.Forms.Padding]::new(0)
     $Ui.Arrange.Dock='Fill';$Ui.Arrange.Margin=[Windows.Forms.Padding]::new(0)
     $box.Controls.Add($Ui.Arrange);$box.Controls.Add($number);$Ui.ArrangeBox=$box;$Ui.InstancesPerRow=$number
-    $tip=[Windows.Forms.ToolTip]::new();$tip.SetToolTip($number,'Instances per row. Used by Arrange windows; Save settings remembers this value.');$Ui.ArrangeTip=$tip
+    $tip=[Windows.Forms.ToolTip]::new();$tip.AutoPopDelay=15000;$tip.SetToolTip($number,'Instances per row. Used by Arrange windows; Save settings remembers this value.');$Ui.ArrangeTip=$tip
+    if($Ui.ArrangeStatus){$Ui.ArrangeStatus.Add_MouseEnter({if($Ui.ArrangeTip){$Ui.ArrangeTip.SetToolTip($Ui.ArrangeStatus,[string]$Ui.ArrangeStatus.Text)}})}
 }
 function Get-LauncherWindowListing {
     param($Settings)
@@ -5781,11 +5782,14 @@ public static class LauncherEmulatorWindowLayout {
  [StructLayout(LayoutKind.Sequential)] struct Placement { public int Length,Flags,Show; public int MinX,MinY,MaxX,MaxY; public Rect Normal; }
  [StructLayout(LayoutKind.Sequential)] struct Point {public int X,Y;}
  [StructLayout(LayoutKind.Sequential)] struct MinMax {public Point Reserved,MaxSize,MaxPosition,MinTrack,MaxTrack;}
+ [StructLayout(LayoutKind.Sequential,CharSet=CharSet.Unicode)] struct MonitorInfo {public int Size;public Rect Monitor,Work;public uint Flags;[MarshalAs(UnmanagedType.ByValTStr,SizeConst=32)]public string Device;}
+ [StructLayout(LayoutKind.Explicit,Size=220)] struct DisplayMode {[FieldOffset(68)]public ushort Size;[FieldOffset(172)]public uint Width;[FieldOffset(176)]public uint Height;}
  public sealed class Geometry { public int Width,Height,ChromeWidth,ChromeHeight,MinWidth,MinHeight,ScalePercent; }
  public sealed class DpiScope : IDisposable {
   IntPtr previous;public bool Physical {get;private set;}
-  internal DpiScope(){
-   try{previous=SetThreadDpiAwarenessContext(new IntPtr(-4));if(previous==IntPtr.Zero)previous=SetThreadDpiAwarenessContext(new IntPtr(-3));Physical=previous!=IntPtr.Zero;}
+  internal bool Applied {get{return previous!=IntPtr.Zero;}}
+  internal DpiScope(bool physical){
+   try{previous=SetThreadDpiAwarenessContext(new IntPtr(physical?-4:-1));if(physical&&previous==IntPtr.Zero)previous=SetThreadDpiAwarenessContext(new IntPtr(-3));Physical=physical&&previous!=IntPtr.Zero;}
    catch(EntryPointNotFoundException){}catch(DllNotFoundException){}
   }
   public void Dispose(){if(previous!=IntPtr.Zero){SetThreadDpiAwarenessContext(previous);previous=IntPtr.Zero;}}
@@ -5803,12 +5807,34 @@ public static class LauncherEmulatorWindowLayout {
  [DllImport("user32.dll")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
  [DllImport("user32.dll")] static extern IntPtr MonitorFromWindow(IntPtr window,uint flags);
  [DllImport("user32.dll")] static extern IntPtr MonitorFromPoint(Point point,uint flags);
+ [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern bool GetMonitorInfo(IntPtr monitor,ref MonitorInfo info);
+ [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern bool EnumDisplaySettings(string device,int mode,ref DisplayMode info);
+ [DllImport("shcore.dll")] static extern int GetDpiForMonitor(IntPtr monitor,int type,out uint x,out uint y);
  [DllImport("shcore.dll")] static extern int GetScaleFactorForMonitor(IntPtr monitor,out int scale);
  [DllImport("shcore.dll")] static extern int GetProcessDpiAwareness(IntPtr process,out int awareness);
  [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint access,bool inherit,int pid);
  [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
- public static DpiScope EnterPhysicalPixels(){return new DpiScope();}
- static int MonitorScale(IntPtr monitor){int scale;try{if(GetScaleFactorForMonitor(monitor,out scale)==0&&scale>=50&&scale<=1000)return scale;}catch(EntryPointNotFoundException){}catch(DllNotFoundException){}return 100;}
+ public static DpiScope EnterPhysicalPixels(){return new DpiScope(true);}
+ public static int ScaleFromMonitorDimensions(int physicalWidth,int physicalHeight,int logicalWidth,int logicalHeight){
+  if(physicalWidth<=0||physicalHeight<=0||logicalWidth<=0||logicalHeight<=0)return 0;
+  double x=physicalWidth/(double)logicalWidth,y=physicalHeight/(double)logicalHeight;
+  if(Math.Abs(x-y)>0.02||x<0.5||x>10)return 0;
+  return (int)Math.Round(x*100,MidpointRounding.AwayFromZero);
+ }
+ static int MonitorScale(IntPtr monitor){
+  using(var scope=new DpiScope(false)){
+   if(scope.Applied||Awareness(0)==0){
+    var info=new MonitorInfo();info.Size=Marshal.SizeOf(typeof(MonitorInfo));
+    var mode=new DisplayMode();mode.Size=(ushort)Marshal.SizeOf(typeof(DisplayMode));
+    if(GetMonitorInfo(monitor,ref info)&&EnumDisplaySettings(info.Device,-1,ref mode)){
+     int actual=ScaleFromMonitorDimensions((int)mode.Width,(int)mode.Height,info.Monitor.Right-info.Monitor.Left,info.Monitor.Bottom-info.Monitor.Top);
+     if(actual!=0)return actual;
+    }
+   }
+  }
+  uint x,y;try{if(GetDpiForMonitor(monitor,0,out x,out y)==0&&x>=96&&x<=960)return (int)Math.Round(x*100.0/96,MidpointRounding.AwayFromZero);}catch(EntryPointNotFoundException){}catch(DllNotFoundException){}
+  int scale;try{if(GetScaleFactorForMonitor(monitor,out scale)==0&&scale>=50&&scale<=1000)return scale;}catch(EntryPointNotFoundException){}catch(DllNotFoundException){}return 100;
+ }
  static int Awareness(int pid){IntPtr process=pid==0?new IntPtr(-1):OpenProcess(0x1000,false,pid);if(process==IntPtr.Zero)return -1;try{int result;if(GetProcessDpiAwareness(process,out result)==0)return result;}catch(EntryPointNotFoundException){}catch(DllNotFoundException){}finally{if(pid!=0)CloseHandle(process);}return -1;}
  public static int PrimaryScalePercent(){return MonitorScale(MonitorFromPoint(new Point(),1));}
  public static int ConvertPixelUnits(int value,int sourceScale,int destinationScale){if(sourceScale<=0||destinationScale<=0)throw new ArgumentOutOfRangeException("scale");return Math.Max(0,(int)Math.Ceiling(value*(double)sourceScale/destinationScale));}
