@@ -386,13 +386,16 @@ function Update-LauncherPiaGroupChoices {
         if($Load){throw}
     }finally{$Ui.PiaUiStamp=Get-LauncherPiaUiStamp;$Ui.LoadingPiaGroups=$false}
 }
-function ConvertTo-LauncherStartupVpnConnected {
-    param([string]$Connectivity)
-    if($Connectivity -match 'DUMP TIMEOUT'){throw 'Android VPN status is unavailable.'}
-    foreach($agent in [regex]::Matches($Connectivity,'(?m)^\s*NetworkAgentInfo[^\r\n]*')){
-        if(($agent.Value -match '\btype:\s*VPN\[' -and $agent.Value -match '\bstate:\s*CONNECTED/CONNECTED\b') -or $agent.Value -match '\bni\{VPN\s+CONNECTED\b'){return $true}
-    }
-    return $false
+function Invoke-LauncherPiaNative {
+    param([string]$Command,[datetime]$Deadline=[datetime]::MaxValue)
+    Assert-PoolSetupTurn
+    if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped during PIA setup.')}
+    $seconds=[int]$Config.CommandTimeout
+    if($Deadline -lt [datetime]::MaxValue){$seconds=[math]::Min($seconds,[math]::Ceiling(($Deadline-(Get-LauncherVpnTime)).TotalSeconds))}
+    if($seconds -le 0){throw [TimeoutException]::new('PIA action timed out.')}
+    $result=Invoke-NoRootNative @('adb','--index',"$InstanceIndex",'--command',$Command) $seconds
+    if(-not $result.Success){throw [TimeoutException]::new('PIA control or Android response was unavailable.')}
+    return [string]$result.Output
 }
 function Test-LauncherPiaUiReady {
     if(-not $Ui.PiaGroup -or $Ui.LoadingPiaGroups){return $false}
@@ -610,19 +613,6 @@ function Assert-LauncherPiaEmulatorsClosed {
         try{if(-not $process.HasExited){throw 'An emulator process is still closing. Wait for it to exit, then reload the PIA groups.'}}finally{$process.Dispose()}
     }
 }
-function Test-LauncherStartupVpnConnected {
-    $boot=[int]$script:AppDataBootIdentity
-    if($boot -le 0){return $false}
-    if($script:VpnStartupCheckBoot -eq $boot){return [bool]$script:VpnStartupAlreadyConnected}
-    $script:VpnStartupCheckBoot=$boot;$script:VpnStartupAlreadyConnected=$false
-    try{
-        $reply=Invoke-LauncherPiaNative 'shell dumpsys -t 5 connectivity'
-        $script:VpnStartupAlreadyConnected=[bool](ConvertTo-LauncherStartupVpnConnected $reply)
-    }catch [System.Management.Automation.PipelineStoppedException]{throw}
-    catch [OperationCanceledException]{throw}
-    catch{Write-FlowStatus 'Startup VPN status unavailable. Continuing PIA setup.' -Key StartupVpnCheck -Emulator}
-    return [bool]$script:VpnStartupAlreadyConnected
-}
 function Get-LauncherPiaCandidate {
     $available=@($Config.PiaLocations|Where-Object{-not $_.Offline -and -not $script:PiaRejected.ContainsKey([string]$_.Id)})
     if(-not $available.Count){throw [TimeoutException]::new('No cached locations from the chosen group appeared in PIA search.')}
@@ -650,17 +640,6 @@ function Test-LauncherRunningGameApp {
     $reply=Invoke-LauncherPiaNative $command
     if($reply -notmatch '(?m)^PIA_GAME_CHECK_DONE\s*$'){throw [TimeoutException]::new('Could not confirm whether a game app is running before PIA setup.')}
     return ($reply -match '(?m)^PIA_GAME_RUNNING:')
-}
-function Invoke-LauncherPiaNative {
-    param([string]$Command,[datetime]$Deadline=[datetime]::MaxValue)
-    Assert-PoolSetupTurn
-    if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped during PIA setup.')}
-    $seconds=[int]$Config.CommandTimeout
-    if($Deadline -lt [datetime]::MaxValue){$seconds=[math]::Min($seconds,[math]::Ceiling(($Deadline-(Get-LauncherVpnTime)).TotalSeconds))}
-    if($seconds -le 0){throw [TimeoutException]::new('PIA action timed out.')}
-    $result=Invoke-NoRootNative @('adb','--index',"$InstanceIndex",'--command',$Command) $seconds
-    if(-not $result.Success){throw [TimeoutException]::new('PIA control or Android response was unavailable.')}
-    return [string]$result.Output
 }
 function Get-LauncherPiaNodes {
     param($Screen)
@@ -5729,11 +5708,6 @@ function Ensure-SessionVpn {
     while($true){
         try{
             if(Test-LauncherRunningGameApp){Set-LauncherPiaAssumedReady;$script:RecoveryScope='Game';return}
-            if(Test-LauncherStartupVpnConnected){
-                $script:VpnConnectionFailureCount=0;$script:VpnVerifiedBoot=$script:AppDataBootIdentity;$script:PiaVerifiedGroup=$Config.PiaServerGroup;$script:PiaRecoveryPending=$false;$script:PiaRejected=@{}
-                Write-FlowStatus 'VPN already connected. PIA setup skipped.' -Key StartupVpnCheck -Emulator
-                $script:RecoveryScope='Game';return
-            }
             if(-not $Config.LauncherVpnOnly -and [int]$script:VpnConnectionFailureCount -ge [int]$Config.VpnFailuresBeforeDataReplacement){Request-NoRootReplacement 'PIA reached the consecutive timeout limit.'}
             if($script:PiaRecoveryPending){Invoke-LauncherPiaRecovery}
             $name=Invoke-LauncherPiaConnection
