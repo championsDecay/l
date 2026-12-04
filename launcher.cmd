@@ -220,7 +220,7 @@ function Invoke-LauncherWindowArrangement {
         try{
             $count=Update-EmulatorWindowLayout $Settings @{} -Force
             if($count -gt 0 -or $attempt -eq 3){return [int]$count}
-        }catch{if($attempt -eq 3){throw}}
+        }catch{if($_.Exception.Data['LayoutCannotFit'] -or $attempt -eq 3){throw}}
         Start-Sleep -Milliseconds 500
     }
 }
@@ -385,16 +385,13 @@ function Update-LauncherPiaGroupChoices {
         if($Load){throw}
     }finally{$Ui.PiaUiStamp=Get-LauncherPiaUiStamp;$Ui.LoadingPiaGroups=$false}
 }
-function Invoke-LauncherPiaNative {
-    param([string]$Command,[datetime]$Deadline=[datetime]::MaxValue)
-    Assert-PoolSetupTurn
-    if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped during PIA setup.')}
-    $seconds=[int]$Config.CommandTimeout
-    if($Deadline -lt [datetime]::MaxValue){$seconds=[math]::Min($seconds,[math]::Ceiling(($Deadline-(Get-LauncherVpnTime)).TotalSeconds))}
-    if($seconds -le 0){throw [TimeoutException]::new('PIA action timed out.')}
-    $result=Invoke-NoRootNative @('adb','--index',"$InstanceIndex",'--command',$Command) $seconds
-    if(-not $result.Success){throw [TimeoutException]::new('PIA control or Android response was unavailable.')}
-    return [string]$result.Output
+function ConvertTo-LauncherStartupVpnConnected {
+    param([string]$Connectivity)
+    if($Connectivity -match 'DUMP TIMEOUT'){throw 'Android VPN status is unavailable.'}
+    foreach($agent in [regex]::Matches($Connectivity,'(?m)^\s*NetworkAgentInfo[^\r\n]*')){
+        if(($agent.Value -match '\btype:\s*VPN\[' -and $agent.Value -match '\bstate:\s*CONNECTED/CONNECTED\b') -or $agent.Value -match '\bni\{VPN\s+CONNECTED\b'){return $true}
+    }
+    return $false
 }
 function Test-LauncherPiaUiReady {
     if(-not $Ui.PiaGroup -or $Ui.LoadingPiaGroups){return $false}
@@ -612,6 +609,19 @@ function Assert-LauncherPiaEmulatorsClosed {
         try{if(-not $process.HasExited){throw 'An emulator process is still closing. Wait for it to exit, then reload the PIA groups.'}}finally{$process.Dispose()}
     }
 }
+function Test-LauncherStartupVpnConnected {
+    $boot=[int]$script:AppDataBootIdentity
+    if($boot -le 0){return $false}
+    if($script:VpnStartupCheckBoot -eq $boot){return [bool]$script:VpnStartupAlreadyConnected}
+    $script:VpnStartupCheckBoot=$boot;$script:VpnStartupAlreadyConnected=$false
+    try{
+        $reply=Invoke-LauncherPiaNative 'shell dumpsys -t 5 connectivity'
+        $script:VpnStartupAlreadyConnected=[bool](ConvertTo-LauncherStartupVpnConnected $reply)
+    }catch [System.Management.Automation.PipelineStoppedException]{throw}
+    catch [OperationCanceledException]{throw}
+    catch{Write-FlowStatus 'Startup VPN status unavailable. Continuing PIA setup.' -Key StartupVpnCheck -Emulator}
+    return [bool]$script:VpnStartupAlreadyConnected
+}
 function Get-LauncherPiaCandidate {
     $available=@($Config.PiaLocations|Where-Object{-not $_.Offline -and -not $script:PiaRejected.ContainsKey([string]$_.Id)})
     if(-not $available.Count){throw [TimeoutException]::new('No cached locations from the chosen group appeared in PIA search.')}
@@ -639,6 +649,17 @@ function Test-LauncherRunningGameApp {
     $reply=Invoke-LauncherPiaNative $command
     if($reply -notmatch '(?m)^PIA_GAME_CHECK_DONE\s*$'){throw [TimeoutException]::new('Could not confirm whether a game app is running before PIA setup.')}
     return ($reply -match '(?m)^PIA_GAME_RUNNING:')
+}
+function Invoke-LauncherPiaNative {
+    param([string]$Command,[datetime]$Deadline=[datetime]::MaxValue)
+    Assert-PoolSetupTurn
+    if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped during PIA setup.')}
+    $seconds=[int]$Config.CommandTimeout
+    if($Deadline -lt [datetime]::MaxValue){$seconds=[math]::Min($seconds,[math]::Ceiling(($Deadline-(Get-LauncherVpnTime)).TotalSeconds))}
+    if($seconds -le 0){throw [TimeoutException]::new('PIA action timed out.')}
+    $result=Invoke-NoRootNative @('adb','--index',"$InstanceIndex",'--command',$Command) $seconds
+    if(-not $result.Success){throw [TimeoutException]::new('PIA control or Android response was unavailable.')}
+    return [string]$result.Output
 }
 function Get-LauncherPiaNodes {
     param($Screen)
@@ -5377,7 +5398,7 @@ function Reserve-DynamicEmulatorLaunch {
         
         
         if($gate -and $gate.Owner -ceq $control.LaunchOwner){[IO.File]::Delete((Join-Path $directory 'boot-launch-gate.json'))}
-        $signal=[OperationCanceledException]::new('Waiting for the current loading group to finish before starting an emulator that would reduce the loading limit.')
+        $signal=[OperationCanceledException]::new('Waiting for a slot under the above-threshold loading limit before starting another emulator.')
         $signal.Data['PoolNeedsSetup']=$true;$signal.Data['DynamicLaunchDeferred']=$true;throw $signal
     }
     if(-not $published.Available -or -not $allowed.Count -or ($gate -and $gate.Owner -cne $control.LaunchOwner)){
@@ -5393,9 +5414,8 @@ function Reserve-DynamicEmulatorLaunch {
 function Test-ThresholdLaunchWait {
     param($Settings,$Inventory,[int]$Id,[int]$OtherLoads)
     $policy=Get-LoadingLimitPolicy $Settings $Inventory
-    if(-not $policy.Dynamic -or $policy.HighLimit -ge $policy.LowLimit -or $policy.RunningCount -ne $policy.Threshold -or $OtherLoads -le 0){return $false}
+    if(-not $policy.Dynamic -or $policy.HighLimit -ge $policy.LowLimit -or $policy.RunningCount -ne $policy.Threshold -or $OtherLoads -lt $policy.HighLimit){return $false}
     $row=$Inventory[$Id]
-    
     return (-not $row -or ($row.ProcessId -le 0 -and -not $row.AndroidStarted))
 }
 
@@ -5708,6 +5728,11 @@ function Ensure-SessionVpn {
     while($true){
         try{
             if(Test-LauncherRunningGameApp){Set-LauncherPiaAssumedReady;$script:RecoveryScope='Game';return}
+            if(Test-LauncherStartupVpnConnected){
+                $script:VpnConnectionFailureCount=0;$script:VpnVerifiedBoot=$script:AppDataBootIdentity;$script:PiaVerifiedGroup=$Config.PiaServerGroup;$script:PiaRecoveryPending=$false;$script:PiaRejected=@{}
+                Write-FlowStatus 'VPN already connected. PIA setup skipped.' -Key StartupVpnCheck -Emulator
+                $script:RecoveryScope='Game';return
+            }
             if(-not $Config.LauncherVpnOnly -and [int]$script:VpnConnectionFailureCount -ge [int]$Config.VpnFailuresBeforeDataReplacement){Request-NoRootReplacement 'PIA reached the consecutive timeout limit.'}
             if($script:PiaRecoveryPending){Invoke-LauncherPiaRecovery}
             $name=Invoke-LauncherPiaConnection
@@ -5853,7 +5878,7 @@ function Get-EmulatorWindowLayoutPlan {
     foreach($window in $ordered){$minWidth=[math]::Max($minWidth,[int]$window.MinWidth);$minHeight=[math]::Max($minHeight,[int]$window.MinHeight)}
     $fit=[int][math]::Floor(($WorkArea.Width+$gap)/[double]($minWidth+$gap))
     if($fit -lt 1){throw 'LDPlayer minimum window width is larger than the usable screen.'}
-    $Columns=[math]::Min($Columns,$fit)
+    if($Columns -gt $fit){$failure=[InvalidOperationException]::new("Cannot fit $Columns windows per row: available width is $($WorkArea.Width)px; LDPlayer requires at least ${minWidth}px per window. Maximum is $fit per row. Windows were not rearranged.");$failure.Data['LayoutCannotFit']=$true;throw $failure}
     $width=[int][math]::Floor(($WorkArea.Width-($Columns-1)*$gap)/[double]$Columns)
     $minimum=$minWidth
     foreach($window in $ordered){$minimum=[math]::Max($minimum,[int]$window.ChromeWidth+1)}
@@ -9188,24 +9213,27 @@ function Sync-EmulatorPoolReplacementRecords {
 
 function Sync-EmulatorPoolCapacity {
     param($Workers,[int]$Capacity,[string]$Definitions)
-    foreach($worker in @($Workers|Where-Object{$_.Role -eq 'Setup'})){
-        if($worker.Number -le $Capacity){
-            $worker.Retiring=$false
-            if($worker.Record){$worker.Record.RetireRequested=$false}
-            continue
+    $setup=@($Workers|Where-Object{$_.Role -eq 'Setup'})
+    $keep=@($setup|Sort-Object @{Expression={if($_.Task){0}else{1}}},@{Expression={[int]$_.Number}}|Select-Object -First $Capacity)
+    foreach($worker in $setup){
+        if($keep -contains $worker){
+            $worker.Retiring=$false;if($worker.Record){$worker.Record.RetireRequested=$false};continue
         }
         if($worker.Task){
-            if(-not $worker.Retiring){Write-Host "Setup worker $($worker.Number) is stopping at its next safe step. Its emulator will remain queued if more work is needed."}
+            if(-not $worker.Retiring){Write-Host "Setup worker $($worker.Number) is stopping at its next safe step. Its emulator remains queued."}
             $worker.Retiring=$true;$worker.Record.RetireRequested=$true
         }else{
             $worker.Runspace.Close();$worker.Runspace.Dispose();$null=$Workers.Remove($worker)
-            Write-Host "Setup worker $($worker.Number) stopped for the current loading limit."
+            Write-Host "Idle setup worker $($worker.Number) stopped for the current loading limit."
         }
     }
-    for($number=1;$number -le $Capacity;$number++){
-        if(@($Workers|Where-Object{$_.Role -eq 'Setup' -and $_.Number -eq $number}).Count){continue}
-        $Workers.Add((New-EmulatorPoolRunspace $Definitions 'Setup' $number))
-        Write-Host "Setup worker $number started."
+    $needed=[math]::Max(0,$Capacity-@($Workers|Where-Object{$_.Role -eq 'Setup' -and -not $_.Retiring}).Count)
+    $number=1
+    while($needed -gt 0){
+        if(-not @($Workers|Where-Object{$_.Role -eq 'Setup' -and $_.Number -eq $number}).Count){
+            $Workers.Add((New-EmulatorPoolRunspace $Definitions 'Setup' $number));Write-Host "Setup worker $number started.";$needed--
+        }
+        $number++
     }
 }
 
@@ -9427,7 +9455,7 @@ function Invoke-FixedEmulatorWorkerPool {
                     $otherLoads=$loadingIds.Count
                     if($loadingIds -contains [int]$next.Id){$otherLoads--}
                     if($dynamic -and -not (Test-EmulatorPoolReplacementQueued $next) -and (Test-ThresholdLaunchWait $Settings $scheduler.Inventory ([int]$next.Id) $otherLoads)){
-                        if($thresholdWaitId -lt 0){Write-Host "LDPlayer $($next.Id) waiting: current loads must finish before the running threshold is crossed.";$thresholdWaitId=[int]$next.Id}
+                        if($thresholdWaitId -lt 0){Write-Host "LDPlayer $($next.Id) waiting: all $((Get-LoadingLimitPolicy $Settings $scheduler.Inventory).HighLimit) slots for crossing the running threshold are busy.";$thresholdWaitId=[int]$next.Id}
                         continue
                     }
                     $candidate=$next;break
@@ -9915,16 +9943,16 @@ function Complete-LauncherUiWindowArrangement {
     if(-not $task -or -not $task.Handle.IsCompleted){return}
     try{
         $result=@($task.Worker.EndInvoke($task.Handle))
-        if($task.Worker.HadErrors){throw [string]$task.Worker.Streams.Error[0]}
+        if($task.Worker.Streams.Error.Count){throw $task.Worker.Streams.Error[0].Exception}
         $count=if($result.Count){[int]$result[-1]}else{0}
         $message=if($count -and $task.Group){"Arranged $count group windows across the screen."}elseif($count){"Arranged $count windows, $($task.Columns) per row."}else{'No included emulator windows are ready. Try again after they open.'}
         Set-LauncherUiProperty $Ui.ArrangeStatus Text $message
         Set-LauncherUiProperty $Ui.ArrangeStatus ForeColor ([Drawing.Color]::FromArgb(135,211,159))
         Add-LauncherUiLog ($message+"`r`n")
     }catch{
-        Set-LauncherUiProperty $Ui.ArrangeStatus Text 'Could not arrange windows.'
+        Set-LauncherUiProperty $Ui.ArrangeStatus Text $_.Exception.GetBaseException().Message
         Set-LauncherUiProperty $Ui.ArrangeStatus ForeColor ([Drawing.Color]::FromArgb(255,135,140))
-        Add-LauncherUiLog ('Arrange windows: '+$_.Exception.Message+"`r`n")
+        Add-LauncherUiLog ('Arrange windows: '+$_.Exception.GetBaseException().Message+"`r`n")
     }finally{$task.Worker.Dispose();$Ui.ArrangeTask=$null;Set-LauncherUiProperty $Ui.Arrange Enabled $true}
 }
 
