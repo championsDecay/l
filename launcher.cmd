@@ -592,7 +592,8 @@ public static class LauncherPiaColorPixels {
  [DllImport("user32.dll")]static extern bool IsIconic(IntPtr h);
  [DllImport("user32.dll")]static extern bool IsWindow(IntPtr h);
  [DllImport("user32.dll")]static extern bool GetClientRect(IntPtr h,out WindowRect r);
- [DllImport("user32.dll")]static extern bool PrintWindow(IntPtr h,IntPtr dc,uint flags);
+ [DllImport("user32.dll",SetLastError=true)]static extern bool PrintWindow(IntPtr h,IntPtr dc,uint flags);
+ [DllImport("user32.dll")]static extern int MapWindowPoints(IntPtr from,IntPtr to,ref Point point,uint count);
  [DllImport("user32.dll")]static extern bool ShowWindowAsync(IntPtr h,int command);
  [StructLayout(LayoutKind.Sequential)]struct WindowRect{public int Left,Top,Right,Bottom;}
  static readonly object captureSync=new object();
@@ -613,9 +614,37 @@ public static class LauncherPiaColorPixels {
  [DllImport("gdi32.dll")]static extern IntPtr CreateDIBSection(IntPtr dc,ref BitmapInfo info,uint usage,out IntPtr bits,IntPtr section,uint offset);
  public sealed class Result{public string Color="Unknown",Detail="";public bool Visible;public int Width,Height,PowerX=-1,PowerY=-1;}
  static bool OwnsWindow(IntPtr handle,int pid){uint owner;return pid>0&&IsWindow(handle)&&GetWindowThreadProcessId(handle,out owner)!=0&&owner==(uint)pid;}
+ static bool OwnsRenderer(IntPtr main,IntPtr renderer,int pid){return OwnsWindow(main,pid)&&IsWindow(renderer)&&(GetAncestor(renderer,2)==main||GetAncestor(renderer,3)==main);}
+ static System.Drawing.Bitmap PrintClient(IntPtr window){
+  WindowRect r;if(!GetClientRect(window,out r))throw new System.IO.IOException("Window client dimensions are unavailable.");
+  int width=r.Right-r.Left,height=r.Bottom-r.Top;
+  if(width<32||height<32||(long)width*height>16777216)throw new System.IO.IOException("Window client dimensions are invalid ("+width+"x"+height+").");
+  var bitmap=new System.Drawing.Bitmap(width,height,System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+  try{
+   using(var graphics=System.Drawing.Graphics.FromImage(bitmap)){
+    graphics.Clear(System.Drawing.Color.Magenta);var dc=graphics.GetHdc();bool printed;int error;
+    try{printed=PrintWindow(window,dc,3);error=Marshal.GetLastWin32Error();}finally{graphics.ReleaseHdc(dc);}
+    if(!printed)throw new System.IO.IOException("PrintWindow failed (Windows error "+error+")."+(error==5?" Run launcher and LDPlayer with matching administrator permissions.":""));
+   }
+   return bitmap;
+  }catch{bitmap.Dispose();throw;}
+ }
+ static Result InspectWindowBitmap(System.Drawing.Bitmap bitmap,int left,int top,int width,int height,int androidWidth,int androidHeight,string detail){
+  if(width<32||height<32||left<0||top<0||left+width>bitmap.Width||top+height>bitmap.Height)throw new System.IO.IOException("Renderer bounds are outside the captured window client.");
+  double scale=Math.Min(width/(double)androidWidth,height/(double)androidHeight);
+  int contentWidth=(int)Math.Round(androidWidth*scale),contentHeight=(int)Math.Round(androidHeight*scale);
+  left+=(width-contentWidth)/2;top+=(height-contentHeight)/2;int columns=21,rows=32;int[] samples=new int[columns*rows];
+  for(int y=0;y<rows;y++)for(int x=0;x<columns;x++){
+   int px=left+(int)((contentWidth-1)*(0.10+x*0.80/(columns-1))),py=top+Math.Min(contentHeight-1,y*Math.Max(8,contentHeight/5)/(rows-1));
+   samples[y*columns+x]=bitmap.GetPixel(px,py).ToArgb()&0xffffff;
+  }
+  bool blank=true;foreach(int pixel in samples)if(pixel!=0&&pixel!=0xff00ff){blank=false;break;}
+  if(blank)throw new System.IO.IOException("Window capture returned blank or unpainted top-bar pixels.");
+  return new Result{Visible=true,Color=Detect(samples,columns),Width=androidWidth,Height=androidHeight,Detail=detail};
+ }
  static Result CaptureWindow(long mainHandle,long renderHandle,int pid,int androidWidth,int androidHeight){
   var main=new IntPtr(mainHandle);var renderer=new IntPtr(renderHandle);
-  if(!OwnsWindow(main,pid)||!OwnsWindow(renderer,pid)||GetAncestor(renderer,2)!=main)throw new System.IO.IOException("PIA emulator window identity changed.");
+  if(!OwnsRenderer(main,renderer,pid))throw new System.IO.IOException("PIA renderer is not attached to the current emulator window (main="+mainHandle+", renderer="+renderHandle+", process="+pid+").");
   bool minimized=IsIconic(main);
   try{
    if(minimized){
@@ -624,25 +653,20 @@ public static class LauncherPiaColorPixels {
     if(IsIconic(main))throw new System.IO.IOException("The minimized emulator renderer is unavailable.");
     System.Threading.Thread.Sleep(80);
    }
-   if(!OwnsWindow(main,pid)||!OwnsWindow(renderer,pid))throw new System.IO.IOException("PIA emulator closed during capture.");
+   if(!OwnsRenderer(main,renderer,pid))throw new System.IO.IOException("PIA emulator closed during capture.");
    WindowRect r;if(!GetClientRect(renderer,out r))throw new System.IO.IOException("PIA renderer size is unavailable.");
    int width=r.Right-r.Left,height=r.Bottom-r.Top;
    if(width<32||height<32||(long)width*height>16777216||androidWidth<32||androidHeight<32)throw new System.IO.IOException("PIA renderer dimensions are invalid.");
-   using(var bitmap=new System.Drawing.Bitmap(width,height,System.Drawing.Imaging.PixelFormat.Format32bppArgb))using(var graphics=System.Drawing.Graphics.FromImage(bitmap)){
-    graphics.Clear(System.Drawing.Color.Magenta);var dc=graphics.GetHdc();bool printed;
-    try{printed=PrintWindow(renderer,dc,3);}finally{graphics.ReleaseHdc(dc);}
-    if(!printed)throw new System.IO.IOException("Windows could not capture the PIA renderer.");
-    double scale=Math.Min(width/(double)androidWidth,height/(double)androidHeight);
-    int contentWidth=(int)Math.Round(androidWidth*scale),contentHeight=(int)Math.Round(androidHeight*scale);
-    int left=(width-contentWidth)/2,top=(height-contentHeight)/2,columns=21,rows=32;
-    int[] samples=new int[columns*rows];
-    for(int y=0;y<rows;y++)for(int x=0;x<columns;x++){
-     int px=left+(int)((contentWidth-1)*(0.10+x*0.80/(columns-1))),py=top+Math.Min(contentHeight-1,y*Math.Max(8,contentHeight/5)/(rows-1));
-     samples[y*columns+x]=bitmap.GetPixel(px,py).ToArgb()&0xffffff;
-    }
-    if(!OwnsWindow(main,pid)||!OwnsWindow(renderer,pid))throw new System.IO.IOException("PIA emulator changed during capture.");
-    return new Result{Visible=true,Color=Detect(samples,columns),Width=androidWidth,Height=androidHeight,Detail=minimized?"Emulator window capture; minimized state preserved":"Emulator window capture"};
+   string detail=minimized?"Emulator window capture; minimized state preserved":"Emulator window capture",rendererFailure="";Result result=null;
+   try{using(var bitmap=PrintClient(renderer)){result=InspectWindowBitmap(bitmap,0,0,width,height,androidWidth,androidHeight,detail);}}catch(System.IO.IOException failure){rendererFailure=failure.Message;}
+   if(result==null||result.Color=="Unknown"){
+    if(!OwnsRenderer(main,renderer,pid))throw new System.IO.IOException("PIA emulator changed during capture.");
+    var origin=new Point();MapWindowPoints(renderer,main,ref origin,1);
+    try{using(var bitmap=PrintClient(main)){var fallback=InspectWindowBitmap(bitmap,origin.X,origin.Y,width,height,androidWidth,androidHeight,detail+"; main-window renderer crop");if(fallback.Color!="Unknown"||result==null)result=fallback;}}
+    catch(System.IO.IOException failure){if(result==null)throw new System.IO.IOException("Renderer capture: "+rendererFailure+" Main-window capture: "+failure.Message);}
    }
+   if(!OwnsRenderer(main,renderer,pid))throw new System.IO.IOException("PIA emulator changed during capture.");
+   return result;
   }finally{if(minimized&&OwnsWindow(main,pid))ShowWindowAsync(main,7);}
  }
  public static Result ReadWindow(long main,long renderer,int pid,int width,int height,int milliseconds,string stop){
@@ -758,6 +782,7 @@ function Get-LauncherPiaScreenshotColor {
     param([datetime]$Deadline=[datetime]::MaxValue)
     Assert-PoolSetupTurn
     Initialize-LauncherPiaColorsNative
+    $captureStage='Android foreground check'
     try{
         if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped before the PIA window capture.')}
         $windows=Invoke-LauncherPiaNative 'shell dumpsys -t 3 window windows' $Deadline
@@ -766,20 +791,22 @@ function Get-LauncherPiaScreenshotColor {
         $seconds=[int]$Config.CommandTimeout
         if($Deadline -lt [datetime]::MaxValue){$seconds=[math]::Min($seconds,[math]::Ceiling(($Deadline-(Get-LauncherVpnTime)).TotalSeconds))}
         if($seconds -le 0){throw [TimeoutException]::new('PIA window capture reached its deadline.')}
+        $captureStage='emulator window lookup'
         $listing=Invoke-NoRootNative @('list2') $seconds
         if(-not $listing.Success){throw [IO.IOException]::new('Emulator window information is unavailable.')}
         $entry=@(Get-EmulatorWindowInventory $listing.Output @([int]$InstanceIndex))|Select-Object -First 1
         if(-not $entry -or $entry.Renderer -le 0 -or ($script:AppDataBootIdentity -gt 0 -and $entry.ProcessId -ne $script:AppDataBootIdentity)){throw [IO.IOException]::new('PIA emulator window identity changed.')}
         if($Deadline -lt [datetime]::MaxValue){$seconds=[math]::Min($seconds,[math]::Ceiling(($Deadline-(Get-LauncherVpnTime)).TotalSeconds))}
         if($seconds -le 0){throw [TimeoutException]::new('PIA window capture reached its deadline.')}
-        $color=[LauncherPiaColorPixels]::ReadWindow($entry.Handle,$entry.Renderer,$entry.ProcessId,$entry.ResolutionWidth,$entry.ResolutionHeight,([math]::Min(3000,$seconds*1000)),[string]$Config.StopFilePath)
+        $captureStage='Windows renderer capture'
+        $color=[LauncherPiaColorPixels]::ReadWindow($entry.Handle,$entry.Renderer,$entry.ProcessId,$entry.ResolutionWidth,$entry.ResolutionHeight,([math]::Min(5000,$seconds*1000)),[string]$Config.StopFilePath)
         if($color.Visible){$script:PiaScreenshotSize=@{Boot=$script:AppDataBootIdentity;Width=$color.Width;Height=$color.Height}}
         return $color
     }catch [OperationCanceledException]{throw}
     catch{
         if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped during the PIA window capture.')}
-        $failure=[TimeoutException]::new('PIA window capture is unavailable. '+$_.Exception.GetBaseException().Message)
-        $failure.Data['PiaScreenshotUnavailable']=$true;throw $failure
+        $failure=[TimeoutException]::new(('PIA '+$captureStage+': '+$_.Exception.GetBaseException().Message))
+        $failure.Data['PiaScreenshotUnavailable']=$true;$failure.Data['PiaCaptureStage']=$captureStage;throw $failure
     }
 }
 function Test-LauncherPiaReady {
@@ -6205,9 +6232,15 @@ function Ensure-SessionVpn {
         catch [TimeoutException]{
             if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped before PIA recovery.')}
             if($_.Exception.Data['PiaScreenshotUnavailable']){
+                $captureFailure=$_.Exception
+                Write-FlowStatus ($captureFailure.Message+' Retrying; this does not count as a VPN failure.') -Key PiaCapture -Emulator
+                if($captureFailure.Data['PiaCaptureStage'] -ceq 'Windows renderer capture' -or $captureFailure.Data['PiaCaptureStage'] -ceq 'emulator window lookup'){
+                    $waiting=[OperationCanceledException]::new($captureFailure.Message)
+                    $waiting.Data['PoolNeedsSetup']=$true;throw $waiting
+                }
                 $script:PiaRecoveryBoot=$script:AppDataBootIdentity
                 Invoke-LauncherPiaRecovery -ScreenshotCheck
-                $waiting=[OperationCanceledException]::new('Waiting for a PIA window capture. '+$_.Exception.Message)
+                $waiting=[OperationCanceledException]::new('Waiting for a PIA window capture. '+$captureFailure.Message)
                 $waiting.Data['PoolNeedsSetup']=$true;throw $waiting
             }
             if($_.Exception.Data['PiaGameCheckUnavailable']){
