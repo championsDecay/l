@@ -57,14 +57,25 @@ function Start-LauncherUiRandomText {
         $null=$worker.AddScript('param($Definitions,$Settings) $ErrorActionPreference="Stop";. ([scriptblock]::Create($Definitions));Invoke-LauncherTypeRandomText $Settings').AddArgument(($definitions -join "`n")).AddArgument($settings)
         $handle=$worker.BeginInvoke();$Ui.RandomTextTask=@{Worker=$worker;Handle=$handle;StopPath=$stop}
         Set-LauncherUiProperty $Ui.RandomText Text 'Cancel typing'
-        Add-LauncherUiLog "Typing random text into running, non-excluded emulators...`r`n"
+        Add-LauncherUiLog "Typing random text in parallel into running, non-excluded emulators...`r`n"
     }catch{$worker.Dispose();throw}
 }
 function Initialize-LauncherRandomTextControl {
     if($Ui.RandomText){return}
     $button=New-Object LauncherDarkButton;$button.Text='Type random text';$button.Size=[Drawing.Size]::new(148,30);$button.AccessibleName='Type random text into running non-excluded emulators';$Ui.RandomText=$button
     $button.Add_Click({try{Start-LauncherUiRandomText}catch{Add-LauncherUiLog ('Random text: '+$_.Exception.GetBaseException().Message+"`r`n")}})
-    $tip=[Windows.Forms.ToolTip]::new();$tip.SetToolTip($button,'Type a different 15-character mix of letters and numbers into every running, non-excluded emulator. Uses the current input field. Does not press Enter.');$Ui.RandomTextTip=$tip
+    $tip=[Windows.Forms.ToolTip]::new();$tip.SetToolTip($button,'Type a different 15-character mix of letters and numbers in parallel into every running, non-excluded emulator. Uses the current input field. Does not press Enter.');$Ui.RandomTextTip=$tip
+}
+function Invoke-LauncherRandomTextOne {
+    param($Settings,[int]$Id,[string]$Value,$Gate)
+    $Config=$Settings;$InstanceIndex=$Id
+    try{
+        while(-not $Gate.Wait(50)){if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Random typing cancelled.')}}
+        if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Random typing cancelled.')}
+        $result=Invoke-NoRootNative @('adb','--index',"$Id",'--command',('shell input text '+$Value+' && echo LAUNCHER_RANDOM_TEXT_TYPED')) ([int]$Config.CommandTimeout)
+        return @{Id=$Id;Sent=($result.Output -match '(?m)^LAUNCHER_RANDOM_TEXT_TYPED\s*$');Cancelled=$false}
+    }catch [OperationCanceledException]{return @{Id=$Id;Sent=$false;Cancelled=$true}}
+    catch{return @{Id=$Id;Sent=$false;Cancelled=$false}}
 }
 function Invoke-LauncherTypeRandomText {
     param($Settings)
@@ -88,23 +99,49 @@ function Invoke-LauncherTypeRandomText {
         if(-not $excluded.Contains($id) -and ($uiPid -gt 0 -or $vmPid -gt 0 -or $fields[4] -eq '1')){$null=$ids.Add($id)}
     }
     if(-not $validRows){throw 'LDPlayer returned no usable emulator records.'}
-    foreach($id in @($ids|Sort-Object)){
-        if(Test-FlowStopRequested){$cancelled=$true;break}
-        do{$value=New-LauncherRandomText}while(-not $used.Add($value))
-        try{
-            $result=Invoke-NoRootNative @('adb','--index',"$id",'--command',('shell input text '+$value+' && echo LAUNCHER_RANDOM_TEXT_TYPED')) ([int]$Config.CommandTimeout)
-            if($result.Output -match '(?m)^LAUNCHER_RANDOM_TEXT_TYPED\s*$'){$sent.Add($id)}else{$failed.Add($id)}
-        }catch [OperationCanceledException]{$cancelled=$true;break}
-        catch{$failed.Add($id)}
+    if(-not $ids.Count){return @{Sent=@();Failed=@();Cancelled=$false;Total=0}}
+    if(Test-FlowStopRequested){return @{Sent=@();Failed=@();Cancelled=$true;Total=$ids.Count}}
+    $state=[Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
+    foreach($name in (Get-LauncherRandomTextFunctionNames)){$state.Commands.Add([Management.Automation.Runspaces.SessionStateFunctionEntry]::new($name,(Get-Command $name -CommandType Function).Definition))}
+    $pool=[Management.Automation.Runspaces.RunspaceFactory]::CreateRunspacePool(1,$ids.Count,$state,$Host)
+    $gate=[Threading.ManualResetEventSlim]::new($false);$tasks=[Collections.Generic.List[object]]::new()
+    try{
+        $pool.Open()
+        foreach($id in @($ids|Sort-Object)){
+            if(Test-FlowStopRequested){$cancelled=$true;break}
+            do{$value=New-LauncherRandomText}while(-not $used.Add($value))
+            $worker=[Management.Automation.PowerShell]::Create();$worker.RunspacePool=$pool
+            try{
+                $null=$worker.AddScript('param($Settings,$Id,$Value,$Gate) $ErrorActionPreference="Stop";Invoke-LauncherRandomTextOne $Settings $Id $Value $Gate').AddArgument($Settings).AddArgument($id).AddArgument($value).AddArgument($gate)
+                $handle=$worker.BeginInvoke();$tasks.Add(@{Worker=$worker;Handle=$handle;Id=$id;Done=$false})
+            }catch{$worker.Dispose();$failed.Add($id)}
+        }
+        $gate.Set()
+        while(@($tasks|Where-Object{-not $_.Done}).Count){
+            if(Test-FlowStopRequested){$cancelled=$true}
+            foreach($task in $tasks){
+                if($task.Done -or -not $task.Handle.IsCompleted){continue}
+                try{
+                    $output=@($task.Worker.EndInvoke($task.Handle));$result=$output[-1]
+                    if($result.Cancelled){$cancelled=$true}elseif($result.Sent){$sent.Add($task.Id)}else{$failed.Add($task.Id)}
+                }catch{$failed.Add($task.Id)}
+                finally{$task.Done=$true;$task.Worker.Dispose()}
+            }
+            if(@($tasks|Where-Object{-not $_.Done}).Count){Start-Sleep -Milliseconds 50}
+        }
+    }finally{
+        $gate.Set()
+        foreach($task in $tasks){if(-not $task.Done){try{$task.Worker.Stop()}finally{$task.Worker.Dispose()}}}
+        $pool.Close();$pool.Dispose();$gate.Dispose()
     }
-    return @{Sent=$sent.ToArray();Failed=$failed.ToArray();Cancelled=$cancelled;Total=$ids.Count}
+    return @{Sent=@($sent|Sort-Object);Failed=@($failed|Sort-Object);Cancelled=$cancelled;Total=$ids.Count}
 }
 function Close-LauncherUiRandomText {
     $task=$Ui.RandomTextTask
     if($task){Stop-LauncherUiRandomText;try{$task.Worker.Stop()}finally{$task.Worker.Dispose();if([IO.File]::Exists($task.StopPath)){[IO.File]::Delete($task.StopPath)};$Ui.RandomTextTask=$null}}
     if($Ui.RandomTextTip){$Ui.RandomTextTip.Dispose()}
 }
-function Get-LauncherRandomTextFunctionNames {return @('ConvertTo-NativeArgument','Enter-LauncherAdbInterval','Get-UniversalAdbInterval','Initialize-LauncherAdbInterval','Invoke-LauncherTypeRandomText','Invoke-NoRootNative','New-LauncherRandomText','Test-FlowStopRequested')}
+function Get-LauncherRandomTextFunctionNames {return @('ConvertTo-NativeArgument','Enter-LauncherAdbInterval','Get-LauncherRandomTextFunctionNames','Get-UniversalAdbInterval','Initialize-LauncherAdbInterval','Invoke-LauncherRandomTextOne','Invoke-LauncherTypeRandomText','Invoke-NoRootNative','New-LauncherRandomText','Test-FlowStopRequested')}
 function Request-HybridMonitorSetup {
     param([string]$Reason)
     $script:PoolSetupReason=$Reason
@@ -11871,6 +11908,7 @@ function Show-LauncherUi {
         Read-LauncherUiSettings;Read-LauncherUiAccounts;Update-LauncherUi;$timer.Start()
         $null=$form.ShowDialog()
     }finally{
+        Close-LauncherUiRandomText
         if($Ui.ResetCount){$Ui.ResetCount.Dispose()};if($Ui.BatchInventoryTask){$Ui.BatchInventoryTask.Worker.Stop();$Ui.BatchInventoryTask.Worker.Dispose();$Ui.BatchInventoryTask=$null};$timer.Stop();$timer.Dispose();if($Ui.CloseEmulatorsTip){$Ui.CloseEmulatorsTip.Dispose()};if($Ui.ArrangeTip){$Ui.ArrangeTip.Dispose()};if($Ui.EndpointTip){$Ui.EndpointTip.Dispose()};$form.Dispose()
         if($Ui.ArrangeTask){$Ui.ArrangeTask.Worker.Stop();$Ui.ArrangeTask.Worker.Dispose()}
         if($Ui.ForceCloseTask){$Ui.ForceCloseTask.Worker.Stop();$Ui.ForceCloseTask.Worker.Dispose()}
