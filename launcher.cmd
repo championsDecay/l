@@ -5781,7 +5781,15 @@ public static class LauncherEmulatorWindowLayout {
  [StructLayout(LayoutKind.Sequential)] struct Placement { public int Length,Flags,Show; public int MinX,MinY,MaxX,MaxY; public Rect Normal; }
  [StructLayout(LayoutKind.Sequential)] struct Point {public int X,Y;}
  [StructLayout(LayoutKind.Sequential)] struct MinMax {public Point Reserved,MaxSize,MaxPosition,MinTrack,MaxTrack;}
- public sealed class Geometry { public int Width,Height,ChromeWidth,ChromeHeight,MinWidth,MinHeight; }
+ public sealed class Geometry { public int Width,Height,ChromeWidth,ChromeHeight,MinWidth,MinHeight,ScalePercent; }
+ public sealed class DpiScope : IDisposable {
+  IntPtr previous;public bool Physical {get;private set;}
+  internal DpiScope(){
+   try{previous=SetThreadDpiAwarenessContext(new IntPtr(-4));if(previous==IntPtr.Zero)previous=SetThreadDpiAwarenessContext(new IntPtr(-3));Physical=previous!=IntPtr.Zero;}
+   catch(EntryPointNotFoundException){}catch(DllNotFoundException){}
+  }
+  public void Dispose(){if(previous!=IntPtr.Zero){SetThreadDpiAwarenessContext(previous);previous=IntPtr.Zero;}}
+ }
  [DllImport("user32.dll")] static extern bool IsWindow(IntPtr h);
  [DllImport("user32.dll")] static extern bool IsIconic(IntPtr h);
  [DllImport("user32.dll")] static extern bool IsZoomed(IntPtr h);
@@ -5792,25 +5800,45 @@ public static class LauncherEmulatorWindowLayout {
  [DllImport("user32.dll",SetLastError=true)] static extern bool SystemParametersInfo(uint a,uint p,out Rect r,uint f);
  [DllImport("user32.dll",SetLastError=true)] static extern bool SetWindowPos(IntPtr h,IntPtr after,int x,int y,int w,int height,uint flags);
  [DllImport("user32.dll",SetLastError=true)] static extern IntPtr SendMessageTimeout(IntPtr h,uint message,IntPtr w,ref MinMax info,uint flags,uint timeout,out IntPtr result);
+ [DllImport("user32.dll")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+ [DllImport("user32.dll")] static extern IntPtr MonitorFromWindow(IntPtr window,uint flags);
+ [DllImport("user32.dll")] static extern IntPtr MonitorFromPoint(Point point,uint flags);
+ [DllImport("shcore.dll")] static extern int GetScaleFactorForMonitor(IntPtr monitor,out int scale);
+ [DllImport("shcore.dll")] static extern int GetProcessDpiAwareness(IntPtr process,out int awareness);
+ [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint access,bool inherit,int pid);
+ [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
+ public static DpiScope EnterPhysicalPixels(){return new DpiScope();}
+ static int MonitorScale(IntPtr monitor){int scale;try{if(GetScaleFactorForMonitor(monitor,out scale)==0&&scale>=50&&scale<=1000)return scale;}catch(EntryPointNotFoundException){}catch(DllNotFoundException){}return 100;}
+ static int Awareness(int pid){IntPtr process=pid==0?new IntPtr(-1):OpenProcess(0x1000,false,pid);if(process==IntPtr.Zero)return -1;try{int result;if(GetProcessDpiAwareness(process,out result)==0)return result;}catch(EntryPointNotFoundException){}catch(DllNotFoundException){}finally{if(pid!=0)CloseHandle(process);}return -1;}
+ public static int PrimaryScalePercent(){return MonitorScale(MonitorFromPoint(new Point(),1));}
+ public static int ConvertPixelUnits(int value,int sourceScale,int destinationScale){if(sourceScale<=0||destinationScale<=0)throw new ArgumentOutOfRangeException("scale");return Math.Max(0,(int)Math.Ceiling(value*(double)sourceScale/destinationScale));}
+ public static bool PhysicalCoordinates(){using(var scope=EnterPhysicalPixels()){return scope.Physical;}}
  static bool Owned(IntPtr h,int pid) { uint owner; return pid>0 && IsWindow(h) && GetWindowThreadProcessId(h,out owner)!=0 && owner==(uint)pid; }
  public static Rect WorkArea() {
+  using(var scope=EnterPhysicalPixels()){
   Rect r;if(!SystemParametersInfo(0x30,0,out r,0)||r.Right<=r.Left||r.Bottom<=r.Top)throw new InvalidOperationException("The usable screen area is unavailable.");return r;
+  }
  }
  public static Geometry Measure(long handle,long renderer,int pid) {
+  using(var scope=EnterPhysicalPixels()){
   var h=new IntPtr(handle);Rect outer;if(!Owned(h,pid))return null;
   if(IsIconic(h)) { var p=new Placement();p.Length=Marshal.SizeOf(typeof(Placement));if(!GetWindowPlacement(h,ref p))return null;outer=p.Normal; }
   else if(!GetWindowRect(h,out outer))return null;
   int width=outer.Right-outer.Left,height=outer.Bottom-outer.Top;if(width<=0||height<=0)return null;
-  var g=new Geometry {Width=width,Height=height,ChromeWidth=32,ChromeHeight=36};Rect inner;
+  int displayScale=MonitorScale(MonitorFromWindow(h,2)),callerScale=scope.Physical||Awareness(0)!=0?100:displayScale;
+  int targetScale=Awareness(pid)==0?displayScale:100;
+  var g=new Geometry {Width=width,Height=height,ChromeWidth=ConvertPixelUnits(32,displayScale,callerScale),ChromeHeight=ConvertPixelUnits(36,displayScale,callerScale),ScalePercent=displayScale};Rect inner;
   var limits=new MinMax();IntPtr ignored;
-  if(SendMessageTimeout(h,0x24,IntPtr.Zero,ref limits,2,200,out ignored)!=IntPtr.Zero){g.MinWidth=Math.Max(0,limits.MinTrack.X);g.MinHeight=Math.Max(0,limits.MinTrack.Y);}
+  if(SendMessageTimeout(h,0x24,IntPtr.Zero,ref limits,2,200,out ignored)!=IntPtr.Zero){g.MinWidth=ConvertPixelUnits(limits.MinTrack.X,targetScale,callerScale);g.MinHeight=ConvertPixelUnits(limits.MinTrack.Y,targetScale,callerScale);}
   if(!IsIconic(h)&&renderer!=0&&renderer!=handle&&IsWindow(new IntPtr(renderer))&&GetWindowRect(new IntPtr(renderer),out inner)) {
    int w=inner.Right-inner.Left,hgt=inner.Bottom-inner.Top;
-   if(w>0&&hgt>0&&w<=width&&hgt<=height){g.ChromeWidth=Math.Min(96,width-w);g.ChromeHeight=Math.Min(96,height-hgt);}
+   if(w>0&&hgt>0&&w<=width&&hgt<=height){int cap=ConvertPixelUnits(96,displayScale,callerScale);g.ChromeWidth=Math.Min(cap,width-w);g.ChromeHeight=Math.Min(cap,height-hgt);}
   }
   return g;
+  }
  }
  public static bool Move(long handle,int pid,int x,int y,int width,int height) {
+  using(var scope=EnterPhysicalPixels()){
   var h=new IntPtr(handle);if(!Owned(h,pid)||width<=0||height<=0)return false;
   for(int attempt=0;attempt<3;attempt++) {
    if(!Owned(h,pid))return false;
@@ -5828,6 +5856,7 @@ public static class LauncherEmulatorWindowLayout {
   }
   Rect last;if(GetWindowRect(h,out last))throw new InvalidOperationException("Requested "+width+"x"+height+" at "+x+","+y+"; LDPlayer kept "+(last.Right-last.Left)+"x"+(last.Bottom-last.Top)+" at "+last.Left+","+last.Top+".");
   return false;
+  }
  }
 }
 
@@ -5866,7 +5895,7 @@ function Get-EmulatorHostWindowGeometry {
 
 function Get-EmulatorWindowWorkArea {
     $rect=[LauncherEmulatorWindowLayout]::WorkArea()
-    return @{Left=$rect.Left;Top=$rect.Top;Width=($rect.Right-$rect.Left);Height=($rect.Bottom-$rect.Top)}
+    return @{Left=$rect.Left;Top=$rect.Top;Width=($rect.Right-$rect.Left);Height=($rect.Bottom-$rect.Top);ScalePercent=[LauncherEmulatorWindowLayout]::PrimaryScalePercent();PhysicalPixels=[LauncherEmulatorWindowLayout]::PhysicalCoordinates()}
 }
 
 function Get-EmulatorWindowLayoutPlan {
@@ -5878,7 +5907,7 @@ function Get-EmulatorWindowLayoutPlan {
     foreach($window in $ordered){$minWidth=[math]::Max($minWidth,[int]$window.MinWidth);$minHeight=[math]::Max($minHeight,[int]$window.MinHeight)}
     $fit=[int][math]::Floor(($WorkArea.Width+$gap)/[double]($minWidth+$gap))
     if($fit -lt 1){throw 'LDPlayer minimum window width is larger than the usable screen.'}
-    if($Columns -gt $fit){$failure=[InvalidOperationException]::new("Cannot fit $Columns windows per row: available width is $($WorkArea.Width)px; LDPlayer requires at least ${minWidth}px per window. Maximum is $fit per row. Windows were not rearranged.");$failure.Data['LayoutCannotFit']=$true;throw $failure}
+    if($Columns -gt $fit){$scaleNote=if($WorkArea.ScalePercent){" at $($WorkArea.ScalePercent)% Windows scaling"}else{''};$units=if($WorkArea.PhysicalPixels){'physical px'}else{'px'};$failure=[InvalidOperationException]::new("Cannot fit $Columns windows per row: available width is $($WorkArea.Width)$units$scaleNote; LDPlayer requires at least ${minWidth}$units per window. Maximum is $fit per row. Windows were not rearranged.");$failure.Data['LayoutCannotFit']=$true;throw $failure}
     $width=[int][math]::Floor(($WorkArea.Width-($Columns-1)*$gap)/[double]$Columns)
     $minimum=$minWidth
     foreach($window in $ordered){$minimum=[math]::Max($minimum,[int]$window.ChromeWidth+1)}
