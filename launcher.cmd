@@ -1020,25 +1020,25 @@ function Wait-LauncherPiaOpen {
         $now=Get-LauncherVpnTime
         $state=$script:PiaOpeningState
         if($state -and $state.Boot -ne $script:AppDataBootIdentity){$state=$null;$script:PiaOpeningState=$null}
-        $expired=$state -and ($now-$state.Since).TotalSeconds -ge 15
+        $expired=$state -and ($now-$state.Since).TotalSeconds -ge 30
         $tryOpen=-not $expired -and (-not $state -or ($now-$state.LastAttempt).TotalSeconds -ge 3)
         $command='shell if pidof com.privateinternetaccess.android >/dev/null; then echo PIA_PROCESS_OPEN; else echo PIA_PROCESS_CLOSED; '+$(if($tryOpen){'am start -n com.privateinternetaccess.android/com.kape.vpn.MainActivity; '})+'fi'
         $budget=[int]$Config.CommandTimeout
-        if($state -and -not $expired){$budget=[math]::Min($budget,[math]::Max(1,[math]::Ceiling(15-($now-$state.Since).TotalSeconds)))}else{$budget=[math]::Min($budget,15)}
+        if($state -and -not $expired){$budget=[math]::Min($budget,[math]::Max(1,[math]::Ceiling(30-($now-$state.Since).TotalSeconds)))}else{$budget=[math]::Min($budget,30)}
         $output=Invoke-LauncherPiaNative $command ($now.AddSeconds($budget)) -AllowUnacknowledged
         if($output -match '(?m)^PIA_PROCESS_OPEN\s*$'){$script:PiaOpeningState=$null;return}
         if($output -notmatch '(?m)^PIA_PROCESS_CLOSED\s*$'){throw [IO.IOException]::new('Android did not return PIA process status.')}
         if(-not $state){$state=@{Boot=$script:AppDataBootIdentity;Since=$now;LastAttempt=[datetime]::MinValue};$script:PiaOpeningState=$state}
         if($tryOpen){$state.LastAttempt=$now;Write-FlowStatus 'PIA is not open. Retrying every 3s.' -Key PiaOpening -Emulator}
-        if(((Get-LauncherVpnTime)-$state.Since).TotalSeconds -ge 15){
-            Write-FlowStatus 'PIA did not open for 15s. Closing and reopening PIA.' -Key PiaOpening -Emulator
+        if(((Get-LauncherVpnTime)-$state.Since).TotalSeconds -ge 30){
+            Write-FlowStatus 'PIA did not open for 30s. Closing and reopening PIA.' -Key PiaOpening -Emulator
             $closed=Invoke-NoRootNative @('adb','--index',"$InstanceIndex",'--command','shell am force-stop com.privateinternetaccess.android') ([int]$Config.CommandTimeout)
             if(-not $closed.Success){throw [IO.IOException]::new('PIA did not close before reopening.')}
             $null=Invoke-NoRootNative @('runapp','--index',"$InstanceIndex",'--packagename','com.privateinternetaccess.android') ([int]$Config.CommandTimeout)
             $script:PiaOpeningState=$null;$script:PiaCaptureRetryBoot=$script:AppDataBootIdentity
-            $retry=[OperationCanceledException]::new('PIA reopened after 15s of opening attempts.');$retry.Data['PoolNeedsSetup']=$true;throw $retry
+            $retry=[OperationCanceledException]::new('PIA reopened after 30s of opening attempts.');$retry.Data['PoolNeedsSetup']=$true;throw $retry
         }
-        $remaining=[math]::Max(0,15-((Get-LauncherVpnTime)-$state.Since).TotalSeconds)
+        $remaining=[math]::Max(0,30-((Get-LauncherVpnTime)-$state.Since).TotalSeconds)
         $delay=[math]::Max(0,3-((Get-LauncherVpnTime)-$state.LastAttempt).TotalSeconds)
         if($delay -gt 0 -and $remaining -gt 0){Wait-FlowPause ([math]::Min($delay,$remaining))}
     }
