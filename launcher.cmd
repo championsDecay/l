@@ -21,7 +21,91 @@ powershell.exe -NoProfile -STA -NonInteractive %flowWindow% -Command "$content =
 set "flowExit=%ERRORLEVEL%"
 if not "%flowExit%"=="0" pause
 exit /b %flowExit%
-:LAUNCHER_POWERSHELLfunction Request-HybridMonitorSetup {
+:LAUNCHER_POWERSHELLfunction Stop-LauncherUiRandomText {
+    if($Ui.RandomTextTask){[IO.File]::WriteAllText($Ui.RandomTextTask.StopPath,'stop');Set-LauncherUiProperty $Ui.RandomText Text 'Cancelling typing...'}
+}
+function New-LauncherRandomText {
+    $alphabet='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'
+    do{$value=-join (1..15|ForEach-Object{$alphabet[(Get-Random -Minimum 0 -Maximum $alphabet.Length)]})}while($value -cnotmatch '[A-Za-z]' -or $value -notmatch '[0-9]')
+    return $value
+}
+function Complete-LauncherUiRandomText {
+    $task=$Ui.RandomTextTask
+    if(-not $task -or -not $task.Handle.IsCompleted){return}
+    try{
+        $output=@($task.Worker.EndInvoke($task.Handle))
+        if($task.Worker.Streams.Error.Count){throw $task.Worker.Streams.Error[0].Exception}
+        $result=$output[-1]
+        $message=if($result.Cancelled){'Random typing cancelled. Typed in '+@($result.Sent).Count+' emulator(s).'}elseif(-not $result.Total){'No running, non-excluded emulators.'}else{'Random text typed in '+@($result.Sent).Count+' of '+$result.Total+' running, non-excluded emulator(s).'}
+        if(@($result.Failed).Count){$message+=' Could not confirm typing in IDs: '+($result.Failed -join ', ')+'.'}
+        Add-LauncherUiLog ($message+"`r`n")
+    }catch{Add-LauncherUiLog ('Random text: '+$_.Exception.GetBaseException().Message+"`r`n")}
+    finally{$task.Worker.Dispose();if([IO.File]::Exists($task.StopPath)){[IO.File]::Delete($task.StopPath)};$Ui.RandomTextTask=$null;Set-LauncherUiProperty $Ui.RandomText Text 'Type random text'}
+}
+function Start-LauncherUiRandomText {
+    if($Ui.RandomTextTask){Stop-LauncherUiRandomText;return}
+    $resetActive=$Ui.Operation -eq 'Reset' -and (($Ui.Process -and -not $Ui.Process.HasExited) -or (Test-LauncherRunning $Ui.Directory))
+    if($Ui.ForceClosePending -or $Ui.ForceCloseTask -or $Ui.ExportTask -or $Ui.ImportTask -or $Ui.SdTask -or $resetActive){throw 'Wait for the current emulator operation to finish.'}
+    $settings=Get-LauncherRuntimeSettings $Ui.ConfigPath
+    $values=Read-LauncherUiConfig $Ui.ConfigPath;$settings.ExcludedLdPlayerIds=$values.ExcludedLdPlayerIds
+    if($Ui.Settings){$null=$Ui.Settings.EndEdit();foreach($row in $Ui.Settings.Rows){if($row.Tag -eq 'ExcludedLdPlayerIds'){$settings.ExcludedLdPlayerIds=[string]$row.Cells[1].Value}}}
+    $directory=Join-Path $Ui.Directory 'restore';$null=[IO.Directory]::CreateDirectory($directory)
+    $stop=Join-Path $directory ('type-random-'+[guid]::NewGuid().ToString('N')+'.stop');$settings.StopFilePath=$stop
+    $definitions=foreach($name in (Get-LauncherRandomTextFunctionNames)){'function '+$name+" {`n"+(Get-Command $name -CommandType Function).Definition+"`n}"}
+    $worker=[Management.Automation.PowerShell]::Create()
+    try{
+        $null=$worker.AddScript('param($Definitions,$Settings) $ErrorActionPreference="Stop";. ([scriptblock]::Create($Definitions));Invoke-LauncherTypeRandomText $Settings').AddArgument(($definitions -join "`n")).AddArgument($settings)
+        $handle=$worker.BeginInvoke();$Ui.RandomTextTask=@{Worker=$worker;Handle=$handle;StopPath=$stop}
+        Set-LauncherUiProperty $Ui.RandomText Text 'Cancel typing'
+        Add-LauncherUiLog "Typing random text into running, non-excluded emulators...`r`n"
+    }catch{$worker.Dispose();throw}
+}
+function Initialize-LauncherRandomTextControl {
+    if($Ui.RandomText){return}
+    $button=New-Object LauncherDarkButton;$button.Text='Type random text';$button.Size=[Drawing.Size]::new(148,30);$button.AccessibleName='Type random text into running non-excluded emulators';$Ui.RandomText=$button
+    $button.Add_Click({try{Start-LauncherUiRandomText}catch{Add-LauncherUiLog ('Random text: '+$_.Exception.GetBaseException().Message+"`r`n")}})
+    $tip=[Windows.Forms.ToolTip]::new();$tip.SetToolTip($button,'Type a different 15-character mix of letters and numbers into every running, non-excluded emulator. Uses the current input field. Does not press Enter.');$Ui.RandomTextTip=$tip
+}
+function Invoke-LauncherTypeRandomText {
+    param($Settings)
+    $Config=$Settings;$InstanceIndex=-1
+    $excluded=[Collections.Generic.HashSet[int]]::new()
+    foreach($entry in @($Settings.ExcludedLdPlayerIds)){
+        foreach($value in ([string]$entry -split ',')){
+            if(-not $value.Trim()){continue};$excludedId=0
+            if(-not [int]::TryParse($value.Trim(),[ref]$excludedId) -or $excludedId -lt 0){throw 'Check ExcludedLdPlayerIds before typing random text.'}
+            $null=$excluded.Add($excludedId)
+        }
+    }
+    $sent=[Collections.Generic.List[int]]::new();$failed=[Collections.Generic.List[int]]::new();$used=[Collections.Generic.HashSet[string]]::new();$cancelled=$false
+    $listing=Invoke-NoRootNative @('list2') ([int]$Config.CommandTimeout)
+    if(-not $listing.Success){throw 'Could not read the running emulator list.'}
+    $ids=[Collections.Generic.HashSet[int]]::new();$validRows=0
+    foreach($line in ([string]$listing.Output -split '\r?\n')){
+        $fields=$line.Split(',');$id=0;$uiPid=0;$vmPid=0
+        if($fields.Count -lt 7 -or -not [int]::TryParse($fields[0],[ref]$id) -or $id -lt 0 -or -not [int]::TryParse($fields[5],[ref]$uiPid) -or -not [int]::TryParse($fields[6],[ref]$vmPid)){continue}
+        $validRows++
+        if(-not $excluded.Contains($id) -and ($uiPid -gt 0 -or $vmPid -gt 0 -or $fields[4] -eq '1')){$null=$ids.Add($id)}
+    }
+    if(-not $validRows){throw 'LDPlayer returned no usable emulator records.'}
+    foreach($id in @($ids|Sort-Object)){
+        if(Test-FlowStopRequested){$cancelled=$true;break}
+        do{$value=New-LauncherRandomText}while(-not $used.Add($value))
+        try{
+            $result=Invoke-NoRootNative @('adb','--index',"$id",'--command',('shell input text '+$value+' && echo LAUNCHER_RANDOM_TEXT_TYPED')) ([int]$Config.CommandTimeout)
+            if($result.Output -match '(?m)^LAUNCHER_RANDOM_TEXT_TYPED\s*$'){$sent.Add($id)}else{$failed.Add($id)}
+        }catch [OperationCanceledException]{$cancelled=$true;break}
+        catch{$failed.Add($id)}
+    }
+    return @{Sent=$sent.ToArray();Failed=$failed.ToArray();Cancelled=$cancelled;Total=$ids.Count}
+}
+function Close-LauncherUiRandomText {
+    $task=$Ui.RandomTextTask
+    if($task){Stop-LauncherUiRandomText;try{$task.Worker.Stop()}finally{$task.Worker.Dispose();if([IO.File]::Exists($task.StopPath)){[IO.File]::Delete($task.StopPath)};$Ui.RandomTextTask=$null}}
+    if($Ui.RandomTextTip){$Ui.RandomTextTip.Dispose()}
+}
+function Get-LauncherRandomTextFunctionNames {return @('ConvertTo-NativeArgument','Enter-LauncherAdbInterval','Get-UniversalAdbInterval','Initialize-LauncherAdbInterval','Invoke-LauncherTypeRandomText','Invoke-NoRootNative','New-LauncherRandomText','Test-FlowStopRequested')}
+function Request-HybridMonitorSetup {
     param([string]$Reason)
     $script:PoolSetupReason=$Reason
     Write-FlowStatus ('Setup needed: '+$Reason) -Key SetupReason -Emulator
@@ -1189,6 +1273,7 @@ function Invoke-LauncherPiaAction {
 function Arrange-LauncherCompactToolbar {
     Initialize-LauncherArrangeControl
     Initialize-LauncherCloseEmulatorsControl
+    Initialize-LauncherRandomTextControl
     $toolbar=$Ui.Toolbar
     if(-not $toolbar){return}
 
@@ -1200,7 +1285,7 @@ function Arrange-LauncherCompactToolbar {
     }
     $plan=@(
         @{Row=0;Name='Start';Width=72},@{Row=0;Name='Stop';Width=64},@{Row=0;Name='ServerGroup';Width=135},@{Row=0;Name='PiaGroupBox';Width=258},@{Row=0;Name='LaunchMode';Width=136},
-        @{Row=1;Name='Save';Width=110},@{Row=1;Name='Reload';Width=75},@{Row=1;Name='ArrangeBox';Width=196},@{Row=1;Name='ExportData';Width=120},@{Row=1;Name='ImportData';Width=120},
+        @{Row=1;Name='Save';Width=110},@{Row=1;Name='Reload';Width=75},@{Row=1;Name='ArrangeBox';Width=196},@{Row=1;Name='RandomText';Width=148},@{Row=1;Name='ExportData';Width=120},@{Row=1;Name='ImportData';Width=120},
         @{Row=2;Name='Reset';Width=134},@{Row=2;Name='ReplaceSd';Width=150},@{Row=2;Name='StopClose';Width=178},@{Row=2;Name='CloseEmulators';Width=126},@{Row=2;Name='ForceClose';Width=158}
     )
     foreach($item in $plan){
@@ -1294,6 +1379,8 @@ function Assert-LauncherSdClosed {
     try{Assert-AllBackupEmulatorsClosed $Settings}catch{throw 'Close all LDPlayer instances and their background processes before replacing SD disks, including LDPlayer 0.'}
 }
 function Start-LauncherUiSdReplacement {
+    if($Ui.RandomTextTask){throw 'Wait for random typing to finish or cancel it first.'}
+
     if($Ui.SdTask){[IO.File]::WriteAllText($Ui.SdTask.StopPath,'stop');Set-LauncherUiProperty $Ui.ReplaceSd Text 'Cancelling SD copy...';return}
     if(($Ui.Process -and -not $Ui.Process.HasExited) -or (Test-LauncherRunning $Ui.Directory) -or $Ui.ExportTask -or $Ui.ImportTask -or $Ui.ArrangeTask -or $Ui.ForceClosePending -or $Ui.ForceCloseTask){throw 'Stop the tool and wait for other operations before replacing SD disks.'}
     $settings=Read-FlowConfig $Ui.ConfigPath
@@ -2365,6 +2452,8 @@ function Get-UniversalAdbInterval {
     return $seconds
 }
 function Start-LauncherUiAppDataExport {
+    if($Ui.RandomTextTask){throw 'Wait for random typing to finish or cancel it first.'}
+
     if($Ui.SdTask){throw 'Wait for SD replacement to finish or cancel it first.'}
 
     if($Ui.ImportTask){throw 'Wait for app-data import to finish or cancel it first.'}
@@ -2790,6 +2879,8 @@ function Assert-LauncherImportEmulatorsClosed {
     Assert-LauncherAppDataInstancesClosed $Settings 'importing app data'
 }
 function Start-LauncherUiAppDataImport {
+    if($Ui.RandomTextTask){throw 'Wait for random typing to finish or cancel it first.'}
+
     if($Ui.SdTask){throw 'Wait for SD replacement to finish or cancel it first.'}
 
     if($Ui.ImportTask){[IO.File]::WriteAllText($Ui.ImportTask.StopPath,'stop');Set-LauncherUiProperty $Ui.ImportData Text 'Cancelling import...';return}
@@ -10419,6 +10510,8 @@ function Invoke-LauncherCloseRunningInstances {
 
 function Start-LauncherUiStopAndClose {
     param([switch]$WithoutApps)
+
+    Stop-LauncherUiRandomText
     if($Ui.SdTask){throw 'Wait for SD replacement to finish or cancel it first.'}
 
     if($Ui.ExportTask -or $Ui.ImportTask){throw 'Wait for app-data export/import to finish or cancel it first.'}
@@ -10441,6 +10534,8 @@ function Confirm-LauncherUiForceClose {
     $message="Force close ALL running dnplayer.exe, ld9boxheadless.exe, ld9BoxSVC.exe and adb.exe processes?`r`n`r`nThis affects every LDPlayer instance, including excluded instances. Unsaved app progress may be lost.`r`n`r`nThe tool will stop its workers and finish any active disk operation before force closing these processes."
     $answer=[Windows.Forms.MessageBox]::Show($Ui.Form,$message,'Force close LDPlayer',[Windows.Forms.MessageBoxButtons]::YesNo,[Windows.Forms.MessageBoxIcon]::Warning,[Windows.Forms.MessageBoxDefaultButton]::Button2)
     if($answer -ne [Windows.Forms.DialogResult]::Yes){return}
+
+    Stop-LauncherUiRandomText
     $Ui.CloseInstances=$false;$Ui.CloseWithoutApps=$false;$Ui.ForceClosePending=$true
     try{
         Stop-LauncherUiRun
@@ -10456,7 +10551,7 @@ function Complete-LauncherUiForceClose {
     $label=if($withoutApps){'Close emulators'}elseif($graceful){'Stop and close'}else{'Force close'}
     $idleText=if($withoutApps){'Close emulators'}elseif($graceful){'Stop and close instances'}else{'Force close LDPlayer'}
     if($Ui.ForceClosePending -and -not $Ui.ForceCloseTask){
-        if(($Ui.Process -and -not $Ui.Process.HasExited) -or (Test-LauncherRunning $Ui.Directory) -or $Ui.ArrangeTask){return}
+        if(($Ui.Process -and -not $Ui.Process.HasExited) -or (Test-LauncherRunning $Ui.Directory) -or $Ui.ArrangeTask -or $Ui.RandomTextTask){return}
         $worker=[Management.Automation.PowerShell]::Create()
         try{
             $names=@(Get-LauncherCloseTaskFunctionNames)
@@ -11264,6 +11359,8 @@ function Invoke-LauncherGeneralReset {
 }
 
 function Confirm-LauncherUiReset {
+    if($Ui.RandomTextTask){throw 'Wait for random typing to finish or cancel it first.'}
+
     if($Ui.SdTask){throw 'Wait for SD replacement to finish or cancel it first.'}
     if($Ui.ExportTask -or $Ui.ImportTask){throw 'Wait for app-data export/import to finish or cancel it first.'}
     if($Ui.ForceClosePending -or $Ui.ForceCloseTask){throw 'Wait for force close to finish.'}
@@ -11346,6 +11443,8 @@ function New-LauncherWorkerStartInfo {
 
 function Start-LauncherUiRun {
     param([ValidateSet('Run','Reset')][string]$Operation='Run')
+    if($Ui.RandomTextTask){throw 'Wait for random typing to finish or cancel it first.'}
+
     if($Ui.SdTask){throw 'Wait for SD replacement to finish or cancel it first.'}
 
     if($Ui.ExportTask -or $Ui.ImportTask){throw 'Wait for app-data export/import to finish or cancel it first.'}
@@ -11450,6 +11549,7 @@ function Update-LauncherUiWorkerStatus {
 }
 
 function Update-LauncherUi {
+    Complete-LauncherUiRandomText
 
     Complete-LauncherUiWindowArrangement
     Complete-LauncherUiForceClose
@@ -11533,6 +11633,8 @@ function Update-LauncherUi {
     Update-LauncherUiAppDataExport
 
     Update-LauncherUiSdReplacement
+    Set-LauncherUiProperty $Ui.RandomText Enabled (-not ($Ui.ForceClosePending -or $Ui.ForceCloseTask -or $Ui.ExportTask -or $Ui.ImportTask -or $Ui.SdTask -or $resetBusy))
+    if($Ui.RandomTextTask){foreach($name in @('Start','Reset','ExportData','ImportData','ReplaceSd')){Set-LauncherUiProperty $Ui[$name] Enabled $false}}
 }
 
 function Initialize-LauncherDarkControls {
