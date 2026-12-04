@@ -5380,7 +5380,7 @@ function Set-BootRequestPhase {
 
 function Get-LoadingLimitPolicy {
     param($Settings,$Inventory=$null)
-    if($Settings.LauncherServerGroup){
+    if($Settings.LauncherServerGroup -or $Settings.LauncherVpnOnly){
         $count=[math]::Max(1,@($Settings.LdPlayerIds|Sort-Object -Unique).Count)
         $running=0;if($null -ne $Inventory){$running=@($Inventory.Values|Where-Object{$_.ProcessId -gt 0 -or $_.AndroidStarted}).Count}
         return @{Limit=$count;RunningCount=$running;Threshold=0;LowLimit=$count;HighLimit=$count;WorkerCapacity=$count;Dynamic=$false}
@@ -5607,7 +5607,7 @@ function Update-BootScheduler {
     if($Scheduler.Active.Count -ge $policy.Limit){return}
     $Scheduler.InitialPending=@($Scheduler.InitialPending|Where-Object{$inventory.ContainsKey($_)})
     $loading=New-Object 'System.Collections.Generic.HashSet[int]'
-    foreach ($row in $inventory.Values) { if ($row.ProcessId -gt 0 -and -not $row.AndroidStarted -and (-not $settings.LauncherServerGroup -or $settings.LdPlayerIds -contains [int]$row.Id)) { $null=$loading.Add([int]$row.Id) } }
+    foreach ($row in $inventory.Values) { if ($row.ProcessId -gt 0 -and -not $row.AndroidStarted -and ((-not $settings.LauncherServerGroup -and -not $settings.LauncherVpnOnly) -or $settings.LdPlayerIds -contains [int]$row.Id)) { $null=$loading.Add([int]$row.Id) } }
     foreach ($id in $Scheduler.Active.Keys) { $null=$loading.Add([int]$id) }
     
     $candidates=@($waiting|Where-Object{$inventory.ContainsKey($_) -and ($loading.Count -lt $policy.Limit -or $loading.Contains([int]$_))})
@@ -5688,7 +5688,7 @@ function Invoke-ReservedEmulatorLaunch {
     while($true){
     
     Wait-LoadingActionPermission
-    $launchMutex=if($Config.LauncherServerGroup){$LaunchMutexName+'-Group-'+$InstanceIndex}else{$LaunchMutexName}
+    $launchMutex=if(($Config.LauncherServerGroup -or $Config.LauncherVpnOnly)){$LaunchMutexName+'-Group-'+$InstanceIndex}else{$LaunchMutexName}
     $mutex = New-Object Threading.Mutex $false, $launchMutex
     $held = $false
     try {
@@ -5698,7 +5698,7 @@ function Invoke-ReservedEmulatorLaunch {
         }
         $spacing = $Config.InstanceLaunchDelay
         if ($Relaunch) { $spacing = $Config.InstanceRelaunchDelay }
-        if (-not $Config.LauncherServerGroup -and (Test-Path -LiteralPath $LaunchStateFile)) {
+        if (-not ($Config.LauncherServerGroup -or $Config.LauncherVpnOnly) -and (Test-Path -LiteralPath $LaunchStateFile)) {
             $lastTicks = [long]([IO.File]::ReadAllText($LaunchStateFile))
             $last = [datetime]::new($lastTicks, [DateTimeKind]::Utc)
             $delay = $spacing - ([datetime]::UtcNow - $last).TotalSeconds
@@ -5735,7 +5735,7 @@ function Invoke-ReservedEmulatorLaunch {
         
         try { Invoke-Ld -Arguments @('launch', '--index', "$InstanceIndex") | Out-Null }
         catch [TimeoutException] {Register-FlowStageTimeout -Stage Instance;throw}
-        finally { if(-not $Config.LauncherServerGroup){[IO.File]::WriteAllText($LaunchStateFile, ([datetime]::UtcNow.Ticks).ToString())} }
+        finally { if(-not ($Config.LauncherServerGroup -or $Config.LauncherVpnOnly)){[IO.File]::WriteAllText($LaunchStateFile, ([datetime]::UtcNow.Ticks).ToString())} }
         return
     }
     finally {
