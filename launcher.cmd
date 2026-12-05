@@ -2104,8 +2104,20 @@ function Apply-LauncherLaunchConfig {
     Apply-LauncherInstanceConfig $Settings $Id "leidian0-template-$set.config"
 }
 
+function Apply-LauncherStartupLdConfig {
+    param($Settings=$Config)
+    Apply-LauncherGlobalLdConfig $Settings
+    $inventory=Get-BootInventory $Settings
+    if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped while applying startup settings.')}
+    $entry=$inventory[0]
+    if(-not $entry -or -not [IO.File]::Exists((Join-Path $Settings.LdPlayerInstallPath 'vms\config\leidian0.config'))){return}
+    if($entry.ProcessId -gt 0 -or $entry.AndroidStarted -or $entry.UiProcessId -gt 0 -or $entry.VmProcessId -gt 0){Write-Host 'LDPlayer 0 settings unchanged: template emulator is running.';return}
+    Apply-LauncherInstanceConfig $Settings 0 'leidian0-template-1.config' -AtStartup
+    Write-Host 'LDPlayer 0 startup settings: leidian0-template-1.config applied.'
+}
+
 function Apply-LauncherInstanceConfig {
-    param($Settings,[int]$Id,[string]$Name,[switch]$BeforeBackup)
+    param($Settings,[int]$Id,[string]$Name,[switch]$BeforeBackup,[switch]$AtStartup)
     if($Id -lt 0){throw 'Invalid emulator ID for settings.'}
     if($BeforeBackup){Assert-AllBackupEmulatorsClosed $Settings}else{Assert-LauncherInstanceConfigClosed $Settings $Id}
     $template=Read-LauncherLdConfigTemplate $Settings $Name
@@ -2123,7 +2135,7 @@ function Apply-LauncherInstanceConfig {
     if($BeforeBackup){Assert-AllBackupEmulatorsClosed $Settings}else{Assert-LauncherInstanceConfigClosed $Settings $Id -InventoryOnly}
     Set-LauncherLdConfigFile $path $current
     $phase=if($BeforeBackup){'backup'}else{'launch'}
-    Write-Host "LDPlayer $Id settings: $Name applied before $phase."
+    if(-not $AtStartup){Write-Host "LDPlayer $Id settings: $Name applied before $phase."}
 }
 
 function Get-LauncherManagerDirectories {
@@ -4315,7 +4327,6 @@ function Save-OfflineEmulatorBackup {
     foreach($package in $Settings.GamePackages){if(-not $Accounts[$package] -or @($Accounts[$package].Missing).Count){throw 'Session backup preflight has not passed.'}}
     Assert-AllBackupEmulatorsClosed $Settings
     if(Get-DiskBackupEntry $Settings $Id){Remove-LauncherLegacyBackupFiles $Settings $Id;return}
-    Apply-LauncherBackupConfig $Settings $Id
     $root=Get-DiskBackupRoot $Settings;[IO.Directory]::CreateDirectory($root)|Out-Null;Protect-DiskBackupDirectory $root
     $target=Join-Path $root "$Id";$stage=Join-Path $root ('.s-'+$Id+'-'+[guid]::NewGuid().ToString('N').Substring(0,12))
     foreach($path in @($target,$stage)){Assert-LauncherManagedPath $path $root}
@@ -7159,7 +7170,7 @@ function Get-GameAppDataRoot {param($Settings=$Config)return (Get-DiskBackupRoot
 
 function Initialize-GameAppDataStore {
     $null=Initialize-LauncherPiaGroups $Config -RequireSelection -CachedOnly
-    Apply-LauncherGlobalLdConfig $Config
+    Apply-LauncherStartupLdConfig $Config
     if($Config.LauncherVpnOnly){Ensure-LauncherMissingInstanceRecovery $Config;Write-Host 'VPN-only launch: new session backups are skipped.';return}
     Import-LauncherLegacyRecoveryQueues $Config
     Ensure-LauncherMissingInstanceRecovery $Config
