@@ -1319,9 +1319,32 @@ function Get-LauncherPiaScreenshotColor {
         $failure.Data['PiaScreenshotUnavailable']=$true;$failure.Data['PiaCaptureStage']=$captureStage;throw $failure
     }
 }
-function Test-LauncherPiaReady {
-    param($Screen)
-    return (Get-LauncherPiaColor $Screen) -cin @('Green','Yellow','Red')
+function Invoke-LauncherPiaLocationTap {
+    param([string]$Command,[datetime]$Deadline)
+    if($Deadline -eq [datetime]::MaxValue){$Deadline=(Get-LauncherVpnTime).AddSeconds([int]$Config.CommandTimeout)}
+    while((Get-LauncherVpnTime) -lt $Deadline){
+        if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped while opening PIA locations.')}
+        $output=''
+        try{$output=Invoke-LauncherPiaNative $Command $Deadline -AllowUnacknowledged}
+        catch [TimeoutException]{}
+        if($output -match '(?m)^PIA_CONTROL_OK\s*$'){return}
+        if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped while opening PIA locations.')}
+        if((Get-LauncherVpnTime) -ge $Deadline){break}
+        try{
+            $screen=Get-LauncherPiaUi $Deadline
+            if(Test-LauncherPiaId $screen ':VpnRegionSelectionScreen:searchBar'){return}
+        }catch [TimeoutException]{}
+        if((Get-LauncherVpnTime) -ge $Deadline){break}
+        $color=Get-LauncherPiaScreenshotColor $Deadline
+        if(-not $color.Visible -or $color.Color -notin @('Green','Yellow','Red')){
+            throw [TimeoutException]::new('PIA location search and top-bar colors are unavailable.')
+        }
+        Write-FlowStatus 'PIA is still on its main screen. Retrying the location selector.' -Key PiaSelectorRetry -Emulator
+        $remaining=($Deadline-(Get-LauncherVpnTime)).TotalSeconds
+        if($remaining -le 0){break}
+        Wait-FlowPause ([math]::Min([math]::Max(1,[int]$Config.UniversalAdbInterval),$remaining))
+    }
+    throw [TimeoutException]::new('PIA location selector did not open before the action timeout.')
 }
 function Reject-LauncherPiaLocation {
     param([string]$Location)
@@ -1433,15 +1456,25 @@ function Get-LauncherPiaLocationClaimPath {
 function Hide-LauncherPia {
     $null=Invoke-LauncherPiaNative 'shell input keyevent 3'
 }
-function Save-LauncherPiaGroupSelection {
-    if($Ui.LoadingPiaGroups -or -not $Ui.PiaGroup.SelectedItem -or (Test-LauncherRunning $Ui.Directory)){return}
-    $country=[string]$Ui.PiaGroup.SelectedItem.Country
-    if(-not $country){return}
-    try{
-        Set-LauncherConfigValues $Ui.ConfigPath @{PiaServerGroup=$country}
-        $Ui.PiaSelectedCountry=$country
-        $Ui.PiaUiStamp=Get-LauncherPiaUiStamp
-    }catch{Add-LauncherUiLog ('PIA group could not be saved: '+$_.Exception.Message+"`r`n")}
+function Wait-LauncherPiaOff {
+    param($Screen,[datetime]$Deadline)
+    while((Get-LauncherVpnTime) -lt $Deadline){
+        Assert-PoolSetupTurn
+        if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped while turning PIA off.')}
+        $state=Get-LauncherPiaPowerState $Screen
+        if($state -eq 'Off'){return}
+        if($state -eq 'Active'){
+            Write-FlowStatus 'Turning PIA off before choosing a location.' -Key PiaDisconnect -Emulator
+            try{Invoke-LauncherPiaAction disconnect -Deadline $Deadline}
+            catch [System.Management.Automation.PipelineStoppedException]{throw}
+            catch [OperationCanceledException]{throw}
+            catch [TimeoutException]{}
+        }
+        $remaining=[int][math]::Ceiling(($Deadline-(Get-LauncherVpnTime)).TotalSeconds)
+        if($remaining -gt 0){Wait-FlowPause ([math]::Min([int]$Config.VpnPollInterval,$remaining))}
+        try{$Screen=Get-LauncherPiaVisualUi $Deadline}catch [TimeoutException]{$Screen=[xml]'<hierarchy foreground="" vpn-color="Unknown"></hierarchy>'}
+    }
+    throw [TimeoutException]::new('PIA timed out: waiting for PIA to turn off.')
 }
 function Read-LauncherPiaPreferences {
     param([string]$Source)
@@ -1514,25 +1547,9 @@ function Update-LauncherPiaGroupChoices {
         if($Load){throw}
     }finally{$Ui.PiaUiStamp=Get-LauncherPiaUiStamp;$Ui.LoadingPiaGroups=$false}
 }
-function Wait-LauncherPiaOff {
-    param($Screen,[datetime]$Deadline)
-    while((Get-LauncherVpnTime) -lt $Deadline){
-        Assert-PoolSetupTurn
-        if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped while turning PIA off.')}
-        $state=Get-LauncherPiaPowerState $Screen
-        if($state -eq 'Off'){return}
-        if($state -eq 'Active'){
-            Write-FlowStatus 'Turning PIA off before choosing a location.' -Key PiaDisconnect -Emulator
-            try{Invoke-LauncherPiaAction disconnect -Deadline $Deadline}
-            catch [System.Management.Automation.PipelineStoppedException]{throw}
-            catch [OperationCanceledException]{throw}
-            catch [TimeoutException]{}
-        }
-        $remaining=[int][math]::Ceiling(($Deadline-(Get-LauncherVpnTime)).TotalSeconds)
-        if($remaining -gt 0){Wait-FlowPause ([math]::Min([int]$Config.VpnPollInterval,$remaining))}
-        try{$Screen=Get-LauncherPiaVisualUi $Deadline}catch [TimeoutException]{$Screen=[xml]'<hierarchy foreground="" vpn-color="Unknown"></hierarchy>'}
-    }
-    throw [TimeoutException]::new('PIA timed out: waiting for PIA to turn off.')
+function Test-LauncherPiaReady {
+    param($Screen)
+    return (Get-LauncherPiaColor $Screen) -cin @('Green','Yellow','Red')
 }
 function Initialize-LauncherPiaGroups {
     param($Settings=$Config,[switch]$RequireSelection,[switch]$CachedOnly,[switch]$Refresh)
@@ -1599,6 +1616,16 @@ function Test-LauncherPiaLocation {
     }
     return $true
 }
+function Save-LauncherPiaGroupSelection {
+    if($Ui.LoadingPiaGroups -or -not $Ui.PiaGroup.SelectedItem -or (Test-LauncherRunning $Ui.Directory)){return}
+    $country=[string]$Ui.PiaGroup.SelectedItem.Country
+    if(-not $country){return}
+    try{
+        Set-LauncherConfigValues $Ui.ConfigPath @{PiaServerGroup=$country}
+        $Ui.PiaSelectedCountry=$country
+        $Ui.PiaUiStamp=Get-LauncherPiaUiStamp
+    }catch{Add-LauncherUiLog ('PIA group could not be saved: '+$_.Exception.Message+"`r`n")}
+}
 function Invoke-LauncherPiaAction {
     param([ValidateSet('locations','back','cancel','confirm','connect','disconnect','search','select')][string]$Action,[string]$Value,[datetime]$Deadline=[datetime]::MaxValue)
     if($Action -in @('connect','disconnect','locations','back')){
@@ -1618,6 +1645,7 @@ function Invoke-LauncherPiaAction {
         if($Action -eq 'back'){$input='input keyevent 4'}
         $power=$Action -in @('connect','disconnect')
         $command='shell '+$input+$(if($power){''}else{' && echo PIA_CONTROL_OK'})
+        if($Action -eq 'locations'){Invoke-LauncherPiaLocationTap $command $Deadline;return}
         $output=Invoke-LauncherPiaNative $command $Deadline -AllowUnacknowledged:$power
         if(-not $power -and $output -notmatch '(?m)^PIA_CONTROL_OK\s*$'){throw [TimeoutException]::new('PIA control did not respond.')}
         return
