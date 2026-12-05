@@ -57,15 +57,18 @@ function Test-LauncherCopiedAndroidIdentityFiles {
     }
 }
 function Get-LauncherRecoveryIdentity {
-    param($Settings,[int]$Id,$TemplateConfiguration)
+    param($Settings,[int]$Id,$TemplateConfiguration,[switch]$KeepTemplateMac)
     if($Id -le 0){throw 'Data replacement requires a non-template ID.'}
     if(-not $TemplateConfiguration){$template=Get-LauncherTemplateFiles $Settings;$TemplateConfiguration=ConvertFrom-Json ([IO.File]::ReadAllText($template.ConfigFile))}
     foreach($name in @('phoneAndroidId','phoneIMEI','phoneIMSI','phoneSimSerial')){
         $value=[string]$TemplateConfiguration.('propertySettings.'+$name)
         if([string]::IsNullOrWhiteSpace($value) -or $value -ieq 'auto'){throw "LDPlayer 0 has no fixed $name value to copy."}
     }
-    $values=@{};foreach($property in $TemplateConfiguration.PSObject.Properties){if($property.Name -like 'propertySettings.*' -and $property.Name -cne 'propertySettings.macAddress'){$values[$property.Name]=$property.Value}}
-    return @{AndroidId=[string]$TemplateConfiguration.'propertySettings.phoneAndroidId';Imei=[string]$TemplateConfiguration.'propertySettings.phoneIMEI';Imsi=[string]$TemplateConfiguration.'propertySettings.phoneIMSI';Sim=[string]$TemplateConfiguration.'propertySettings.phoneSimSerial';Phone=[string]$TemplateConfiguration.'propertySettings.phoneNumber';Mac=(Get-LauncherRecoveryMac $Settings $Id -AdditionalForbidden @([string]$TemplateConfiguration.'propertySettings.macAddress'));ConfigValues=$values}
+    $mac=[string]$TemplateConfiguration.'propertySettings.macAddress'
+    if($KeepTemplateMac){if($mac -notmatch '^[a-fA-F0-9]{12}$'){throw 'LDPlayer 0 has no fixed MAC address to copy.'}}
+    else{$mac=Get-LauncherRecoveryMac $Settings $Id -AdditionalForbidden @($mac)}
+    $values=@{};foreach($property in $TemplateConfiguration.PSObject.Properties){if($property.Name -like 'propertySettings.*' -and ($KeepTemplateMac -or $property.Name -cne 'propertySettings.macAddress')){$values[$property.Name]=$property.Value}}
+    return @{AndroidId=[string]$TemplateConfiguration.'propertySettings.phoneAndroidId';Imei=[string]$TemplateConfiguration.'propertySettings.phoneIMEI';Imsi=[string]$TemplateConfiguration.'propertySettings.phoneIMSI';Sim=[string]$TemplateConfiguration.'propertySettings.phoneSimSerial';Phone=[string]$TemplateConfiguration.'propertySettings.phoneNumber';Mac=$mac;ConfigValues=$values}
 }
 function Import-LauncherLegacyRecoveryQueues {
     param($Settings)
@@ -208,16 +211,16 @@ function Get-LauncherRecoveryPaths {
     return @{State=(Join-Path $root 'data-replacements');History=(Join-Path $directory 'instance-replacements.json')}
 }
 function New-LauncherSessionTemplatePlan {
-    param($Settings,[int]$Id)
+    param($Settings,[int]$Id,[switch]$KeepTemplateMac)
     $template=Get-LauncherTemplateFiles $Settings
     $configuration=ConvertFrom-Json ([IO.File]::ReadAllText($template.ConfigFile));if($configuration.'basicSettings.standaloneSysVmdk'){throw 'Data replacement requires the shared-system LDPlayer template layout.'}
-    $identity=Get-LauncherRecoveryIdentity $Settings $Id $configuration
+    $identity=Get-LauncherRecoveryIdentity $Settings $Id $configuration -KeepTemplateMac:$KeepTemplateMac
     $configuration|Add-Member NoteProperty 'propertySettings.macAddress' $identity.Mac -Force
     $configuration|Add-Member NoteProperty 'basicSettings.rootMode' $false -Force;$configuration|Add-Member NoteProperty 'basicSettings.autoRun' $false -Force;$configuration|Add-Member NoteProperty 'statusSettings.playerName' "LDPlayer-$Id" -Force
     $xml=[xml]::new();$xml.XmlResolver=$null;$xml.PreserveWhitespace=$true;$xml.Load($template.VmFile)
     $machine=$xml.SelectSingleNode('//*[local-name()="Machine"]');if(-not $machine -or $machine.name -cne 'leidian0'){throw 'Template 0 VM registration has an unexpected ID.'}
     $sourceMacs=@($machine.SelectNodes('.//*[local-name()="Adapter"]')|ForEach-Object{[string]$_.MACAddress})
-    if($sourceMacs -contains $identity.Mac){$identity.Mac=Get-LauncherRecoveryMac $Settings $Id -AdditionalForbidden $sourceMacs;$configuration|Add-Member NoteProperty 'propertySettings.macAddress' $identity.Mac -Force}
+    if(-not $KeepTemplateMac -and $sourceMacs -contains $identity.Mac){$identity.Mac=Get-LauncherRecoveryMac $Settings $Id -AdditionalForbidden $sourceMacs;$configuration|Add-Member NoteProperty 'propertySettings.macAddress' $identity.Mac -Force}
     $sourceData=(Get-TemplateDiskDescriptor (Join-Path $template.VmDirectory 'data.vmdk')).Uuid;$sourceSd=(Get-TemplateDiskDescriptor (Join-Path $template.VmDirectory 'sdcard.vmdk')).Uuid
     if($sourceData -ieq $sourceSd){throw 'Template data and SD disks have duplicate identifiers.'}
     $dataUuid=Get-TemplateTargetUuid $sourceData 0 $Id;$sdUuid=Get-TemplateTargetUuid $sourceSd 0 $Id;$vmUuid=Get-TemplateTargetUuid $machine.uuid.Trim('{}') 0 $Id
@@ -228,7 +231,11 @@ function New-LauncherSessionTemplatePlan {
         elseif($disk.type -cne 'Readonly' -or [IO.Path]::GetFullPath([string]$disk.location) -ine (Join-Path $Settings.LdPlayerInstallPath 'system.vmdk')){throw 'Template references an unsupported disk.'}
     }
     $adapters=@($machine.SelectNodes('.//*[local-name()="Adapter"]'));$forbidden=@($adapters|ForEach-Object{[string]$_.MACAddress})+@($identity.Mac);$adapterMacs=@{}
-    foreach($adapter in $adapters){$mac=if($adapter.slot -eq '0'){$identity.Mac}else{Get-LauncherRecoveryMac $Settings $Id -Salt ('adapter-'+$adapter.slot) -AdditionalForbidden $forbidden};$adapter.SetAttribute('MACAddress',$mac);$adapterMacs[[string]$adapter.slot]=$mac;$forbidden+=@($mac)}
+    foreach($adapter in $adapters){
+        if($KeepTemplateMac){$mac=[string]$adapter.MACAddress}
+        else{$mac=if($adapter.slot -eq '0'){$identity.Mac}else{Get-LauncherRecoveryMac $Settings $Id -Salt ('adapter-'+$adapter.slot) -AdditionalForbidden $forbidden};$adapter.SetAttribute('MACAddress',$mac)}
+        $adapterMacs[[string]$adapter.slot]=$mac;$forbidden+=@($mac)
+    }
     $vmText=$xml.OuterXml -replace '(?i)leidian0(?=[\\/."\s]|$)',("leidian$Id")
     $configText=($configuration|ConvertTo-Json -Depth 40) -replace '(?i)leidian0(?=[\\/."\s]|$)',("leidian$Id")
     return @{Template=$template;Id=$Id;DataUuid=$dataUuid;SdUuid=$sdUuid;VmUuid=$vmUuid;Identity=$identity;IdentityFiles=@(Get-LauncherTemplateAndroidIdentityFiles $template);AdapterMacs=$adapterMacs;VmText=$vmText;ConfigText=$configText}
@@ -3429,7 +3436,7 @@ function Invoke-DataReplacement {
         Assert-DataReplacementClosed $Config $id $journal
         if($journal.StagePath){Remove-LauncherSessionRecoveryStage $journal.StagePath $root}
         $backup=Get-DiskBackupEntry $Config $id -Verify;if(-not $backup){throw 'This emulator has no complete login-session backup.'}
-        $plan=New-LauncherSessionTemplatePlan $Config $id;$inventory=Get-BootInventory $Config;$zero=$inventory[0]
+        $plan=New-LauncherSessionTemplatePlan $Config $id -KeepTemplateMac;$inventory=Get-BootInventory $Config;$zero=$inventory[0]
         if($zero -and ($zero.ProcessId -gt 0 -or $zero.AndroidStarted -or $zero.UiProcessId -gt 0 -or $zero.VmProcessId -gt 0)){throw 'Close LDPlayer 0 before data replacement uses its template.'}
         foreach($source in @($plan.Template.ConfigFile,$plan.Template.VmFile,(Join-Path $plan.Template.VmDirectory 'data.vmdk'),(Join-Path $plan.Template.VmDirectory 'sdcard.vmdk'))){$locks.Add([IO.File]::Open($source,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read))}
         $stage=Join-Path $root ('.session-recovery-'+[guid]::NewGuid().ToString('N'));[IO.Directory]::CreateDirectory($stage)|Out-Null
