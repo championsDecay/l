@@ -21,7 +21,8 @@ powershell.exe -NoProfile -STA -NonInteractive %flowWindow% -Command "$content =
 set "flowExit=%ERRORLEVEL%"
 if not "%flowExit%"=="0" pause
 exit /b %flowExit%
-:LAUNCHER_POWERSHELLfunction Test-LauncherRestoredSessionFiles {
+:LAUNCHER_POWERSHELLfunction Get-LauncherSessionFileNames {return @('Cookies','prefs.xml','appStorage.json')}
+function Test-LauncherRestoredSessionFiles {
     param($Settings,[string]$DiskPath,$Backup,$Records,$Removed=@(),$IdentityFiles=@())
     $disk=[LauncherOfflineDisk]::new($DiskPath)
     try{foreach($record in $Records){$bytes=$disk.TryRead($record.Path);if($null -eq $bytes -or $bytes.Length -ne $record.Length -or [LauncherSessionFiles]::Hash($bytes) -ine $record.Hash){throw 'Restored session/identity file verification failed.'};$m=$disk.SessionFileMetadata($record.Path);if($m[0] -ne $record.Mode -or $m[1] -ne $record.Uid -or $m[2] -ne $record.Gid){throw 'Restored targeted ownership or permissions differ.'}};foreach($path in $Removed){if($disk.ImportPathExists($path)){throw 'An old template session-storage file was not removed.'}}}finally{$disk.Dispose()}
@@ -80,20 +81,6 @@ function Import-LauncherLegacyRecoveryQueues {
         }
     }
 }
-function Save-LauncherSessionWebViewStorage {
-    param($Disk,[string]$Package,[string]$Folder)
-    $files=@();$directories=@()
-    foreach($entry in @($Disk.SessionWebViewEntries($Package))){
-        if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped while saving WebView session storage.')}
-        if(-not (Test-LauncherSessionWebViewPath $entry.Path)){throw 'Invalid WebView session path.'}
-        if($entry.Directory){$directories+=@{Path=$entry.Path;Mode=$entry.Mode};continue}
-        $bytes=$Disk.TryRead('data/'+$Package+'/'+$entry.Path);if($null -eq $bytes -or $bytes.LongLength -ne $entry.Length){throw 'WebView session file could not be read completely.'}
-        $key=[LauncherSessionFiles]::Hash([Text.Encoding]::UTF8.GetBytes($entry.Path)).ToLowerInvariant();$name='WebViewStorage/'+$key+'.bin';$path=Join-Path $Folder $name
-        [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($path))|Out-Null;[IO.File]::WriteAllBytes($path,$bytes);Flush-ReplacementFile $path
-        $files+=@{Path=$entry.Path;BackupName=$name;Length=$bytes.LongLength;Sha256=[LauncherSessionFiles]::Hash($bytes);Mode=$entry.Mode}
-    }
-    return @{Version=1;Directories=$directories;Files=$files}
-}
 function Initialize-LauncherTargetedEditor {
     param($Settings,[string]$StopPath)
     $tools=Initialize-LauncherOfflineImportTools $Settings $StopPath
@@ -107,6 +94,20 @@ function Initialize-LauncherTargetedEditor {
 function Remove-LauncherLegacyBackupFiles {
     param($Settings,[int]$Id)
     $backup=Get-DiskBackupEntry $Settings $Id -Verify;if(-not $backup){return}
+    $changed=$backup.Manifest.Version -ne 2
+    foreach($package in $Settings.GamePackages){
+        $app=$backup.Manifest.Apps.$package
+        if($app.PSObject.Properties['WebViewStorage']){$app.PSObject.Properties.Remove('WebViewStorage');$changed=$true}
+    }
+    if($changed){$backup.Manifest.Version=2;Write-TemplateStageManifest (Join-Path $backup.Directory 'manifest.json') $backup.Manifest}
+    foreach($package in $Settings.GamePackages){
+        $storage=Join-Path $backup.Directory "$package\WebViewStorage";Assert-LauncherManagedPath $storage $backup.Directory
+        if([IO.Directory]::Exists($storage)){
+            $items=@(Get-Item -LiteralPath $storage -Force)+@(Get-ChildItem -LiteralPath $storage -Force -Recurse)
+            foreach($item in $items){Assert-LauncherManagedPath $item.FullName $backup.Directory;if($item.Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'A saved WebView directory contains a linked path; no files were removed.'}}
+            [IO.Directory]::Delete($storage,$true)
+        }
+    }
     foreach($name in @('data.vmdk','sdcard.vmdk','leidian.config','leidian.vbox','progress.json','handoff.json')){$file=Join-Path $backup.Directory $name;Assert-LauncherManagedPath $file (Get-DiskBackupRoot $Settings);if([IO.File]::Exists($file)){[IO.File]::Delete($file)}}
     foreach($package in $Settings.GamePackages){foreach($name in @('.ROBLOSECURITY','account.json')){$file=Join-Path $backup.Directory "$package\$name";Assert-LauncherManagedPath $file (Get-DiskBackupRoot $Settings);if([IO.File]::Exists($file)){[IO.File]::Delete($file)}}}
 }
@@ -136,10 +137,15 @@ function Get-LauncherRecoveryMac {
     }}finally{$hash.Dispose()}
     throw 'Could not assign a unique emulator MAC address.'
 }
-function Get-LauncherSessionFileNames {return @('Cookies','prefs.xml','appStorage.json')}
+function Remove-LauncherSessionRecoveryStage {
+    param([string]$Path,[string]$Root)
+    if(-not $Path){return};Assert-LauncherManagedPath $Path $Root
+    if([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($Path)) -ine [IO.Path]::GetFullPath($Root) -or [IO.Path]::GetFileName($Path) -notmatch '^\.session-recovery-[a-f0-9]{32}$'){throw 'Unexpected targeted-recovery stage path.'}
+    if([IO.Directory]::Exists($Path)){foreach($item in Get-ChildItem -LiteralPath $Path -Recurse -Force){Assert-LauncherManagedPath $item.FullName $Root};[IO.Directory]::Delete($Path,$true)}
+}
 function Get-LauncherSessionBackupBytes {
     param($Entry)
-    $size=0L;foreach($app in $Entry.Manifest.Apps.PSObject.Properties){foreach($record in $app.Value.Files.PSObject.Properties){$size+=[long]$record.Value.Length};foreach($record in @($app.Value.WebViewStorage.Files)){$size+=[long]$record.Length}};return $size
+    $size=0L;foreach($app in $Entry.Manifest.Apps.PSObject.Properties){foreach($name in Get-LauncherSessionFileNames){$size+=[long]$app.Value.Files.$name.Length}};return $size
 }
 function Ensure-LauncherMissingInstanceRecovery {
     param($Settings)
@@ -170,20 +176,10 @@ function Invoke-LauncherTargetedSessionRestore {
         $issues=@(Get-OfflineBackupPackageIssues $disk $Settings.GamePackages);if($issues.Count){throw ('Template 0: '+($issues -join '; '))}
         foreach($package in $Settings.GamePackages){
             $root='data/'+$package;$owner=$disk.ImportOwners($package)
-            $storage=$Backup.Manifest.Apps.$package.WebViewStorage
-            if($storage){
-                foreach($old in @($disk.SessionWebViewEntries($package)|Where-Object{-not $_.Directory})){$remove.Add($root+'/'+$old.Path)}
-                foreach($dir in @($storage.Directories)){
-                    if(-not (Test-LauncherSessionWebViewPath $dir.Path)){throw 'Invalid WebView backup directory.'}
-                    $parent=$root+'/'+$dir.Path
-                    while(-not $disk.ImportPathExists($parent)){$dirs[$parent]=@{Uid=$owner[0];Gid=$owner[1];Mode=[int]$dir.Mode};$parent=$parent.Substring(0,$parent.LastIndexOf('/'))}
-                }
-            }
             foreach($entry in @(Get-LauncherSessionBackupFilePlan $Backup $package)){
                 $path=$root+'/'+$entry.RelativePath;$file=Join-Path $Backup.Directory "$package\$($entry.BackupName)"
                 if(([IO.FileInfo]$file).Length -ne $entry.Length -or (Get-FileHash -LiteralPath $file).Hash -ine $entry.Sha256){throw 'Saved session file changed before editing.'}
                 $m=if($disk.ImportPathExists($path)){$disk.SessionFileMetadata($path)}else{@(384,$owner[0],$owner[1],0)}
-                if($entry.BackupName -like 'WebViewStorage/*'){$m[0]=[int]$entry.Mode}
                 $parent=$path.Substring(0,$path.LastIndexOf('/'));while(-not $disk.ImportPathExists($parent)){if(-not $dirs.ContainsKey($parent)){$dirs[$parent]=@{Uid=$owner[0];Gid=$owner[1];Mode=448}};$parent=$parent.Substring(0,$parent.LastIndexOf('/'))}
                 $records.Add(@{Path=$path;Input=$file;Hash=$entry.Sha256;Length=$entry.Length;Mode=$m[0];Uid=$owner[0];Gid=$owner[1];Modified=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()})
             }
@@ -210,22 +206,6 @@ function Get-LauncherRecoveryPaths {
     $directory=Get-LauncherConfigRoot $Settings.ConfigFilePath
     $root=if($Settings.RestoreStateDirectory){$Settings.RestoreStateDirectory}else{Join-Path $directory 'restore'}
     return @{State=(Join-Path $root 'data-replacements');History=(Join-Path $directory 'instance-replacements.json')}
-}
-function Remove-LauncherSessionRecoveryStage {
-    param([string]$Path,[string]$Root)
-    if(-not $Path){return};Assert-LauncherManagedPath $Path $Root
-    if([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($Path)) -ine [IO.Path]::GetFullPath($Root) -or [IO.Path]::GetFileName($Path) -notmatch '^\.session-recovery-[a-f0-9]{32}$'){throw 'Unexpected targeted-recovery stage path.'}
-    if([IO.Directory]::Exists($Path)){foreach($item in Get-ChildItem -LiteralPath $Path -Recurse -Force){Assert-LauncherManagedPath $item.FullName $Root};[IO.Directory]::Delete($Path,$true)}
-}
-function Test-LauncherSessionWebViewBackupReady {
-    param($Entry,[string[]]$Packages)
-    if(-not $Entry){return $false}
-    foreach($package in $Packages){if(-not $Entry.Manifest.Apps.$package.WebViewStorage -or $Entry.Manifest.Apps.$package.WebViewStorage.Version -ne 1){return $false}}
-    return $true
-}
-function Test-LauncherSessionWebViewPath {
-    param([string]$Path)
-    return ($Path.Length -le 768 -and $Path -cmatch '^app_webview/Default/(?:Local Storage|Session Storage)(?:/[^/]+)*$' -and $Path -notmatch '[\\\x00-\x1f]' -and @($Path.Split('/')|Where-Object{$_ -in @('.','..')}).Count -eq 0)
 }
 function New-LauncherSessionTemplatePlan {
     param($Settings,[int]$Id)
@@ -275,15 +255,6 @@ function Get-LauncherSessionRelativePath {
 function Get-LauncherSessionBackupFilePlan {
     param($Backup,[string]$Package)
     foreach($name in Get-LauncherSessionFileNames){$entry=$Backup.Manifest.Apps.$Package.Files.$name;[pscustomobject]@{RelativePath=(Get-LauncherSessionRelativePath $name);BackupName=$name;Length=[long]$entry.Length;Sha256=$entry.Sha256;Mode=384}}
-    $storage=$Backup.Manifest.Apps.$Package.WebViewStorage
-    if(-not $storage){return}
-    if($storage.Version -ne 1){throw 'Unsupported WebView session-backup format.'}
-    $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-    foreach($dir in @($storage.Directories)){if(-not $dir -or -not (Test-LauncherSessionWebViewPath ([string]$dir.Path)) -or $dir.Mode -lt 0 -or $dir.Mode -gt 511 -or -not $seen.Add([string]$dir.Path)){throw 'Invalid WebView backup directory.'}}
-    foreach($file in @($storage.Files)){
-        if(-not $file -or -not (Test-LauncherSessionWebViewPath ([string]$file.Path)) -or $file.Path -notmatch '/(?:Local Storage|Session Storage)/.+$' -or $file.BackupName -cnotmatch '^WebViewStorage/[a-f0-9]{64}\.bin$' -or $file.Length -lt 0 -or $file.Sha256 -notmatch '^[a-fA-F0-9]{64}$' -or $file.Mode -lt 0 -or $file.Mode -gt 511 -or -not $seen.Add([string]$file.Path)){throw 'Invalid WebView backup file.'}
-        [pscustomobject]@{RelativePath=$file.Path;BackupName=$file.BackupName;Length=[long]$file.Length;Sha256=$file.Sha256;Mode=[int]$file.Mode}
-    }
 }
 function Copy-LauncherBackupFile {
     param([string]$Source,[string]$Target)
@@ -2111,7 +2082,7 @@ function Update-LauncherBatchInventory {
     $fingerprint=$settings|ConvertTo-Json -Compress
     if($fingerprint -ceq $Ui.BatchInventoryFingerprint -and [datetime]::UtcNow -lt $Ui.NextBatchInventory){return}
     $Ui.BatchInventoryFingerprint=$fingerprint;$Ui.NextBatchInventory=[datetime]::UtcNow.AddSeconds(15)
-    $names=@('Get-LauncherBatchAssignments','Get-LauncherBatchNativeListing','Get-SelectedLdPlayerIds','Test-LauncherServerGroupId','Get-LauncherBackedUpIds','Get-DiskBackupEntry','Get-LauncherLegacyBackupDisk','Get-LauncherSessionFileNames','Get-LauncherSessionRelativePath','Get-LauncherSessionBackupFilePlan','Test-LauncherSessionWebViewPath','Get-DiskBackupRoot','Get-LauncherConfigRoot','Assert-LauncherManagedPath')
+    $names=@('Get-LauncherBatchAssignments','Get-LauncherBatchNativeListing','Get-SelectedLdPlayerIds','Test-LauncherServerGroupId','Get-LauncherBackedUpIds','Get-DiskBackupEntry','Get-LauncherLegacyBackupDisk','Get-LauncherSessionFileNames','Get-LauncherSessionRelativePath','Get-LauncherSessionBackupFilePlan','Get-DiskBackupRoot','Get-LauncherConfigRoot','Assert-LauncherManagedPath')
     $definitions=foreach($name in $names){'function '+$name+" {`n"+(Get-Command $name -CommandType Function).Definition+"`n}"}
     $worker=[Management.Automation.PowerShell]::Create()
     try{
@@ -3095,18 +3066,7 @@ function Invoke-LauncherImportPackage {
         foreach($name in Get-LauncherSessionFileNames){$path='data/'+$Package+'/'+(Get-LauncherSessionRelativePath $name);$entry=@($Entries|Where-Object {$_.Path -ceq $path -and $_.Type -eq '0'})|Select-Object -First 1;if(-not $entry -and $name -eq 'prefs.xml'){$entry=@($Entries|Where-Object {$_.Path -ceq ('data/'+$Package+'/shared_prefs/pref.xml') -and $_.Type -eq '0'})|Select-Object -First 1};if(-not $entry){throw "Export has no $name for $Package."};[IO.File]::Copy($entry.Content,(Join-Path $folder $name));$files[$name]=@{Length=$entry.Size;Sha256=$entry.Hash}}
         $prefix='data/'+$Package+'/app_webview/Default/Cookies';$wal=@($Entries|Where-Object Path -CEQ ($prefix+'-wal'))|Select-Object -First 1;$journal=@($Entries|Where-Object Path -CEQ ($prefix+'-journal'))|Select-Object -First 1
         $cookie=Join-Path $folder 'Cookies';$null=[LauncherSessionFiles]::ConsolidateCookies([IO.File]::ReadAllBytes($cookie),$(if($wal){[IO.File]::ReadAllBytes($wal.Content)}else{$null}),$(if($journal){[IO.File]::ReadAllBytes($journal.Content)}else{$null}),$cookie);$files.Cookies=@{Length=([IO.FileInfo]$cookie).Length;Sha256=(Get-FileHash -LiteralPath $cookie).Hash}
-        $webFiles=@();$webDirs=@();$prefix='data/'+$Package+'/'
-        foreach($entry in $Entries){
-            if(-not $entry.Path.StartsWith($prefix,[StringComparison]::Ordinal)){continue}
-            $relative=$entry.Path.Substring($prefix.Length)
-            if(-not (Test-LauncherSessionWebViewPath $relative)){continue}
-            if($entry.Type -eq '5'){$webDirs+=@{Path=$relative;Mode=([int]$entry.Mode -band 511)};continue}
-            if($entry.Type -ne '0'){throw 'WebView session import contains a non-regular file.'}
-            $key=[LauncherSessionFiles]::Hash([Text.Encoding]::UTF8.GetBytes($relative)).ToLowerInvariant();$name='WebViewStorage/'+$key+'.bin';$dest=Join-Path $folder $name
-            [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($dest))|Out-Null;[IO.File]::Copy($entry.Content,$dest)
-            $webFiles+=@{Path=$relative;BackupName=$name;Length=$entry.Size;Sha256=$entry.Hash;Mode=([int]$entry.Mode -band 511)}
-        }
-        $profile=ConvertFrom-AppDataAccountPreferences ([IO.File]::ReadAllText((Join-Path $folder 'prefs.xml')));$backup=@{Directory=$backupDir;Manifest=@{Apps=@{}}};$backup.Manifest.Apps[$Package]=@{Profile=$profile;Files=$files;WebViewStorage=@{Version=1;Files=$webFiles;Directories=$webDirs}}
+        $profile=ConvertFrom-AppDataAccountPreferences ([IO.File]::ReadAllText((Join-Path $folder 'prefs.xml')));$backup=@{Directory=$backupDir;Manifest=@{Apps=@{}}};$backup.Manifest.Apps[$Package]=@{Profile=$profile;Files=$files}
         $config=$Settings.Clone();$config.GamePackages=@($Package);$plan=New-LauncherSessionTemplatePlan $Settings ([int]$Settings.ImportCurrentId)
         $copy=Join-Path $stage 'data.vmdk';[IO.File]::Move($DiskPath,$copy)
         $null=Invoke-LauncherTargetedSessionRestore $config $copy $backup $plan $stage $StopPath
@@ -3122,7 +3082,7 @@ function Invoke-LauncherAppDataExport {
         $ids=@(Get-LauncherBackedUpIds $Settings|Where-Object{$Settings.ExcludedLdPlayerIds -notcontains $_}|Sort-Object);if(-not $ids.Count){throw 'No included session backup was found.'}
         foreach($id in $ids){if(-not (Get-DiskBackupEntry $Settings $id -Verify)){throw "Backup $id needs migration. Start the tool once to convert it before exporting."}}
         $stage=Join-Path $directory ('app-data-export-'+[DateTime]::Now.ToString('yyyyMMdd-HHmmss')+'-'+[guid]::NewGuid().ToString('N').Substring(0,8));[IO.Directory]::CreateDirectory($stage)|Out-Null;Protect-DiskBackupDirectory $stage
-        $manifest=@{Version=3;Kind='EmulatorAppDataExport';Profile='SessionFilesWithWebViewV3';State='Exporting';StartedUtc=[DateTime]::UtcNow.ToString('o');EmulatorIds=$ids;Packages=@($Settings.GamePackages);Apps=@()};Write-TemplateStageManifest (Join-Path $stage 'export.json') $manifest
+        $manifest=@{Version=3;Kind='EmulatorAppDataExport';Profile='ThreeSessionFilesV2';State='Exporting';StartedUtc=[DateTime]::UtcNow.ToString('o');EmulatorIds=$ids;Packages=@($Settings.GamePackages);Apps=@()};Write-TemplateStageManifest (Join-Path $stage 'export.json') $manifest
         foreach($id in $ids){
             $backup=Get-DiskBackupEntry $Settings $id -Verify
             foreach($package in $Settings.GamePackages){
@@ -3130,7 +3090,7 @@ function Invoke-LauncherAppDataExport {
                 Assert-LauncherAppDataInstancesClosed $Settings 'exporting session backups'
                 $folder=Join-Path $stage "$id\$package";[IO.Directory]::CreateDirectory($folder)|Out-Null;$archive=Join-Path $folder 'app-data.tar'
                 $plan=@(Get-LauncherSessionBackupFilePlan $backup $package)
-                $directories=[string[]]@($backup.Manifest.Apps.$package.WebViewStorage.Directories|Where-Object{$_ -and $_.Path}|ForEach-Object{$_.Path})
+                $directories=[string[]]@()
                 $dirs=[LauncherSessionFiles]::ExportTar((Join-Path $backup.Directory $package),$package,$archive,[string[]]$plan.RelativePath,[string[]]$plan.BackupName,$directories)
                 $payload=[long]($plan|Measure-Object Length -Sum).Sum
                 $manifest.Apps+=@{EmulatorId=$id;Package=$package;Archive="$id/$package/app-data.tar";Sha256=(Get-FileHash -LiteralPath $archive).Hash;Files=$plan.Count;Directories=$dirs;Links=0;Bytes=$payload;ArchiveBytes=([IO.FileInfo]$archive).Length}
@@ -3893,6 +3853,13 @@ function Get-HybridAppState {
     }
     return $script:HybridApps
 }
+function Start-HybridServerLinkAttempt {
+    param([int]$Attempt)
+    if(-not $script:HybridApps -or -not $script:HybridApps.ContainsKey($Config.GamePackage)){return}
+    $app=$script:HybridApps[$Config.GamePackage]
+    if($Attempt -gt 1 -or -not $app.AttemptId){$app.AttemptId=[guid]::NewGuid().ToString('N')}
+    $app.Ready=$false;$app.LinkSentUtc=[datetime]::UtcNow;$app.JoiningUtc=$null
+}
 function Initialize-HybridStatusNative {
     if('LauncherPcPresence' -as [type]){return}
     $gate=[string]::Intern('Launcher.HybridStatus');[Threading.Monitor]::Enter($gate)
@@ -4350,6 +4317,14 @@ function Get-AppAttemptFailureKey {
     if($app.OpenRequestUtc){return 'Open|'+$app.OpenRequestUtc.Ticks}
     return ''
 }
+function Complete-HybridServerLinkDispatch {
+    $now=[datetime]::UtcNow
+    if($script:HybridApps -and $script:HybridApps.ContainsKey($Config.GamePackage)){
+        $app=$script:HybridApps[$Config.GamePackage];$app.LinkSentUtc=$now;$app.JoiningUtc=$null;$app.OpenRequestUtc=$null
+    }
+    if($null -eq $script:GameLinkSentAt){$script:GameLinkSentAt=@{}}
+    $script:GameLinkSentAt[$Config.GamePackage]=$now
+}
 function Get-HybridPresence {
     param([string]$Package=$Config.GamePackage)
     Initialize-HybridStatusNative
@@ -4441,8 +4416,7 @@ function Save-OfflineEmulatorBackup {
     foreach($package in $Settings.GamePackages){if(-not $Accounts[$package] -or @($Accounts[$package].Missing).Count){throw 'Session backup preflight has not passed.'}}
     Assert-AllBackupEmulatorsClosed $Settings
     $existing=Get-DiskBackupEntry $Settings $Id -Verify
-    if(Test-LauncherSessionWebViewBackupReady $existing $Settings.GamePackages){Remove-LauncherLegacyBackupFiles $Settings $Id;return}
-    if($existing){foreach($package in $Settings.GamePackages){if([LauncherOfflineSession]::Read((Join-Path $existing.Directory "$package\Cookies")) -cne $Accounts[$package].Session){throw "LDPlayer $Id / $package : live login differs from the saved backup. WebView upgrade was not applied; existing backup kept."}}}
+    if($existing){Remove-LauncherLegacyBackupFiles $Settings $Id;return}
     $root=Get-DiskBackupRoot $Settings;[IO.Directory]::CreateDirectory($root)|Out-Null;Protect-DiskBackupDirectory $root
     $target=Join-Path $root "$Id";$stage=Join-Path $root ('.s-'+$Id+'-'+[guid]::NewGuid().ToString('N').Substring(0,12))
     foreach($path in @($target,$stage)){Assert-LauncherManagedPath $path $root}
@@ -4462,18 +4436,17 @@ function Save-OfflineEmulatorBackup {
                 [IO.File]::WriteAllBytes((Join-Path $folder $name),$bytes)
             }
             $files=@{};foreach($name in Get-LauncherSessionFileNames){$file=Join-Path $folder $name;Flush-ReplacementFile $file;$files[$name]=@{Length=([IO.FileInfo]$file).Length;Sha256=(Get-FileHash -LiteralPath $file).Hash}}
-            if($existing){foreach($name in Get-LauncherSessionFileNames){[IO.File]::Copy((Join-Path $existing.Directory "$package\$name"),(Join-Path $folder $name),$true);$files[$name]=@{Length=([IO.FileInfo](Join-Path $folder $name)).Length;Sha256=(Get-FileHash -LiteralPath (Join-Path $folder $name)).Hash}}}
-            $apps[$package]=@{Files=$files;Profile=$(if($existing){$existing.Manifest.Apps.$package.Profile}else{$Accounts[$package].Profile});WebViewStorage=(Save-LauncherSessionWebViewStorage $disk $package $folder)}
+            $apps[$package]=@{Files=$files;Profile=$Accounts[$package].Profile}
         }
     }catch{Assert-LauncherManagedPath $stage $root;if([IO.Directory]::Exists($stage)){[IO.Directory]::Delete($stage,$true)};throw}finally{$disk.Dispose()}
     try{
         Assert-AllBackupEmulatorsClosed $Settings
         [IO.Directory]::CreateDirectory($target)|Out-Null;Protect-DiskBackupDirectory $target
         foreach($package in $Settings.GamePackages){$folder=Join-Path $target $package;[IO.Directory]::CreateDirectory($folder)|Out-Null;foreach($file in @(Get-ChildItem -LiteralPath (Join-Path $stage $package) -Recurse -File)){$relative=$file.FullName.Substring((Join-Path $stage $package).Length).TrimStart('\');$dest=Join-Path $folder $relative;[IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($dest))|Out-Null;if([IO.File]::Exists($dest)){[IO.File]::Replace($file.FullName,$dest,[NullString]::Value)}else{[IO.File]::Move($file.FullName,$dest)}}}
-        Write-TemplateStageManifest (Join-Path $target 'manifest.json') @{Version=3;Kind='SessionFilesBackup';OwnerId=$Id;SourceId=$Id;SavedUtc=[datetime]::UtcNow.ToString('o');Packages=@($Settings.GamePackages);Apps=$apps}
+        Write-TemplateStageManifest (Join-Path $target 'manifest.json') @{Version=2;Kind='SessionFilesBackup';OwnerId=$Id;SourceId=$Id;SavedUtc=[datetime]::UtcNow.ToString('o');Packages=@($Settings.GamePackages);Apps=$apps}
         if(-not (Get-DiskBackupEntry $Settings $Id -Verify)){throw 'Session backup was not complete after publishing.'}
         Remove-LauncherLegacyBackupFiles $Settings $Id
-        Write-Host "LDPlayer $Id : login files and WebView storage saved."
+        Write-Host "LDPlayer $Id : saved three session files per app."
     }finally{Assert-LauncherManagedPath $stage $root;if([IO.Directory]::Exists($stage)){[IO.Directory]::Delete($stage,$true)}}
 }
 function Get-LauncherTemplateFileStatus {
@@ -4565,12 +4538,7 @@ function Get-DiskBackupEntry {
             if(([IO.FileInfo]$file).Length -ne $record.Length){throw "Session backup $Id / $package / $name is incomplete."}
             if(($Verify -or $RequireHashes) -and (Get-FileHash -LiteralPath $file).Hash -ine $record.Sha256){throw "Session backup $Id / $package / $name failed verification."}
         }
-        if($entry.Version -eq 3 -and -not $app.WebViewStorage){return $null}
-        foreach($record in @(Get-LauncherSessionBackupFilePlan @{Directory=$directory;Manifest=$entry} $package|Where-Object BackupName -like 'WebViewStorage/*')){
-            $file=Join-Path $directory "$package\$($record.BackupName)";Assert-LauncherManagedPath $file $root
-            if(-not [IO.File]::Exists($file) -or ([IO.FileInfo]$file).Length -ne $record.Length){throw "WebView session backup $Id / $package is incomplete."}
-            if(($Verify -or $RequireHashes) -and (Get-FileHash -LiteralPath $file).Hash -ine $record.Sha256){throw "WebView session backup $Id / $package failed verification."}
-        }
+
     }
     return @{Directory=$directory;Manifest=$entry}
 }
@@ -5038,29 +5006,7 @@ public static class LauncherImportArchive {
     }
 }
 
-public sealed class LauncherSessionWebViewEntry {public string Path;public bool Directory;public long Length;public int Mode;}
 public sealed partial class LauncherOfflineDisk {
-    public LauncherSessionWebViewEntry[] SessionWebViewEntries(string package){
-        if(!System.Text.RegularExpressions.Regex.IsMatch(package,@"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$"))throw new System.IO.IOException("Invalid session package.");
-        var result=new System.Collections.Generic.List<LauncherSessionWebViewEntry>();
-        foreach(string root in new[]{"app_webview/Default/Local Storage","app_webview/Default/Session Storage"}){
-            uint ino;try{ino=ExportResolve("data/"+package+"/"+root,0);}catch(System.IO.FileNotFoundException){continue;}
-            SessionWebViewWalk(ino,root,0,result,new System.Collections.Generic.HashSet<uint>());
-        }
-        return result.ToArray();
-    }
-    void SessionWebViewWalk(uint ino,string path,int depth,System.Collections.Generic.List<LauncherSessionWebViewEntry> result,System.Collections.Generic.HashSet<uint> visited){
-        if(depth>24||result.Count>=8192||path.Length>768)throw new System.IO.IOException("WebView session storage exceeds the targeted backup limits.");
-        byte[] node=Inode(ino);int kind=U16(node,0)&0xf000;
-        if(kind!=0x4000&&kind!=0x8000)throw new System.IO.IOException("WebView session storage contains a non-regular entry.");
-        bool directory=kind==0x4000;
-        result.Add(new LauncherSessionWebViewEntry{Path=path,Directory=directory,Length=directory?0:U32(node,4)+(long)U32(node,108)*4294967296L,Mode=U16(node,0)&0x1ff});
-        if(!directory)return;if(!visited.Add(ino))throw new System.IO.IOException("WebView storage has a repeated directory.");
-        foreach(var child in ExportChildren(ino)){
-            if(child.Name.IndexOf('\\')>=0||child.Name.IndexOf('\t')>=0||child.Name.IndexOf('\r')>=0||child.Name.IndexOf('\n')>=0)throw new System.IO.IOException("Unsupported WebView storage filename.");
-            SessionWebViewWalk(child.Inode,path+"/"+child.Name,depth+1,result,visited);
-        }
-    }
     public long[] SessionFileMetadata(string path){
         byte[] node=Inode(ExportResolve(path,0));
         if((U16(node,0)&0xf000)!=0x8000)throw new System.IO.IOException("Session file is not a regular file.");
@@ -7184,71 +7130,55 @@ function Wait-LauncherSessionState {
 }
 
 function Open-ServerLinkWithRetry {
-    $androidLink = $Config.ServerLink.Replace("'", '%27')
-    $attempt = 0
-    while ($true) {
-        Enter-EmulatorLoadingSlot
-        $attempt++
+    $androidLink=$Config.ServerLink.Replace("'",'%27');$attempt=0
+    while($true){
+        if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped before sending the server link.')}
+        Enter-EmulatorLoadingSlot;$attempt++;Start-HybridServerLinkAttempt $attempt
         Write-FlowStatus "Sending server link (attempt $attempt)..."
-        
-        
-        if ($null -ne $script:NextGameConnectionDialogProbe) {
-            $script:NextGameConnectionDialogProbe.Remove($Config.GamePackage)
-        }
-        $commandTimedOut = $false
-        try {
-            
-            if ($null -eq $script:GameLinkSentAt) { $script:GameLinkSentAt=@{} }
+        if($null -ne $script:NextGameConnectionDialogProbe){$script:NextGameConnectionDialogProbe.Remove($Config.GamePackage)}
+        $commandTimedOut=$false
+        try{
+            if($null -eq $script:GameLinkSentAt){$script:GameLinkSentAt=@{}}
             $script:GameLinkSentAt[$Config.GamePackage]=[datetime]::UtcNow
-            $result = Invoke-Android "shell am start -W -a android.intent.action.VIEW -c android.intent.category.BROWSABLE -d '$androidLink' -p $($Config.GamePackage)"
-        }
-        catch [TimeoutException] {
-            $commandTimedOut = $true
-            $result = $_.Exception.Message
-        }
-        if (-not $commandTimedOut -and $result -match '(?im)^\s*Status:\s*ok\s*$' -and $result -notmatch '(?i)(Error:|Error type|Exception|unable to resolve)') {
+            $result=Invoke-Android "shell am start -W -a android.intent.action.VIEW -c android.intent.category.BROWSABLE -d '$androidLink' -p $($Config.GamePackage)"
+        }catch [TimeoutException]{$commandTimedOut=$true;$result=$_.Exception.Message}
+        if(-not $commandTimedOut -and $result -match '(?im)^\s*Status:\s*ok\s*$' -and $result -notmatch '(?i)(Error:|Error type|Exception|unable to resolve)'){
+            Complete-HybridServerLinkDispatch
             Write-FlowStatus 'Server link sent. Waiting for the game.'
             return 'LinkOpened'
         }
-        if (-not $commandTimedOut -and $result -notmatch '(?im)^\s*Status:\s*timeout\s*$') {
-            throw ('Android did not confirm that the server link opened: ' + $result)
+        if(-not $commandTimedOut -and $result -notmatch '(?im)^\s*Status:\s*timeout\s*$'){throw ('Android did not confirm that the server link opened: '+$result)}
+        $session=Wait-LauncherSessionState -Seconds $Config.LauncherOpenTimeout
+        if($session -in @('InGame','Joining')){
+            Complete-HybridServerLinkDispatch
+            Write-FlowStatus 'Link acknowledgement timed out, but the app is in game or joining. Keeping it open.'
+            return $(if($session -eq 'InGame'){'AlreadyInGame'}else{'AlreadyJoining'})
         }
-        $session = Wait-LauncherSessionState -Seconds $Config.LauncherOpenTimeout
-        if ($session -eq 'InGame') {
-            Write-FlowStatus 'Android timed out, but launcher is already in a game. Preserving the session.'
-            return 'AlreadyInGame'
-        }
-        if ($session -eq 'Joining') {
-            Write-FlowStatus 'Android timed out, but launcher is already joining a game. Skipping a duplicate link.'
-            return 'AlreadyJoining'
-        }
-        if ($session -eq 'Blocked') { throw 'Launcher reported an account/access/kick error. Automatic rejoining was stopped.' }
-        if ($session -notin @('Home','Disconnected')) { throw 'Launcher game state could not be read after the timeout. The app was left open to avoid interrupting a possible game.' }
-        Register-FlowStageTimeout -Stage Game
-        if ($Config.MaxServerLinkAttempts -gt 0 -and $attempt -ge $Config.MaxServerLinkAttempts) {
-            throw "Server link timed out after $attempt attempts."
-        }
+        if($session -eq 'Blocked'){throw 'Launcher reported an account/access/kick error. Automatic rejoining was stopped.'}
+        if($session -notin @('Home','Disconnected')){throw 'Launcher game state could not be read after the timeout. The app was left open to avoid interrupting a possible game.'}
+        Register-FlowStageTimeout -Stage Game -Reason 'Server-link dispatch timed out; the account is still outside a game.'
+        if($Config.MaxServerLinkAttempts -gt 0 -and $attempt -ge $Config.MaxServerLinkAttempts){throw "Server link timed out after $attempt attempts."}
         Write-FlowStatus 'Server link timed out. Confirming the VPN before reopening the game app...'
         Ensure-SessionVpn
         Write-FlowStatus "VPN connected. Closing $($Config.GamePackage), then reopening and retrying..."
-        Invoke-Ld -Arguments @('killapp', '--index', "$InstanceIndex", '--packagename', $Config.GamePackage) | Out-Null
-        Start-Sleep -Seconds $Config.LauncherRelaunchDelay
+        Invoke-Ld -Arguments @('killapp','--index',"$InstanceIndex",'--packagename',$Config.GamePackage)|Out-Null
+        Wait-FlowPause ([math]::Max(1,[int]$Config.LauncherRelaunchDelay))
         Clear-GameHomeLinkTimer
-        Invoke-Ld -Arguments @('runapp', '--index', "$InstanceIndex", '--packagename', $Config.GamePackage) | Out-Null
-        if (-not (Wait-AppForeground -Package $Config.GamePackage -Seconds $Config.LauncherOpenTimeout)) {
-            Register-FlowStageTimeout -Stage Game
+        if($script:HybridApps -and $script:HybridApps.ContainsKey($Config.GamePackage)){
+            $app=$script:HybridApps[$Config.GamePackage];$app.AttemptId=[guid]::NewGuid().ToString('N');$app.OpenRequestUtc=[datetime]::UtcNow;$app.LinkSentUtc=$null;$app.JoiningUtc=$null
+        }
+        Invoke-Ld -Arguments @('runapp','--index',"$InstanceIndex",'--packagename',$Config.GamePackage)|Out-Null
+        if(-not (Wait-AppForeground -Package $Config.GamePackage -Seconds $Config.LauncherOpenTimeout)){
+            Register-FlowStageTimeout -Stage Game -Reason 'App reopening timed out after a server-link failure.'
             throw "$($Config.GamePackage) did not reopen within $($Config.LauncherOpenTimeout) seconds after the server-link timeout."
         }
-        $session = Wait-LauncherSessionState -Seconds $Config.LauncherOpenTimeout
-        if ($session -eq 'InGame') {
-            Write-FlowStatus 'Launcher reopened into a game. Skipping another server link.'
-            return 'AlreadyInGame'
+        $session=Wait-LauncherSessionState -Seconds $Config.LauncherOpenTimeout
+        if($session -in @('InGame','Joining')){
+            Complete-HybridServerLinkDispatch
+            Write-FlowStatus 'App reopened into a game or an active join. Keeping it open.'
+            return $(if($session -eq 'InGame'){'AlreadyInGame'}else{'AlreadyJoining'})
         }
-        if ($session -eq 'Joining') {
-            Write-FlowStatus 'Launcher is already joining after reopening. Skipping another server link.'
-            return 'AlreadyJoining'
-        }
-        if ($session -ne 'Home') { throw 'Launcher reopened, but its Home/game state could not be confirmed. No duplicate link was sent.' }
+        if($session -ne 'Home'){throw 'Launcher reopened, but its Home/game state could not be confirmed. No duplicate link was sent.'}
     }
 }
 
@@ -7324,10 +7254,7 @@ function Initialize-GameAppDataStore {
     if($Config.LauncherVpnOnly){Ensure-LauncherMissingInstanceRecovery $Config;Write-Host 'VPN-only launch: new session backups are skipped.';return}
     Import-LauncherLegacyRecoveryQueues $Config
     Ensure-LauncherMissingInstanceRecovery $Config
-    $ids=@(Get-SelectedLdPlayerIds $Config);$missing=@($ids|Where-Object{
-        $entry=Get-DiskBackupEntry $Config ([int]$_)
-        -not $entry -or (-not (Test-LauncherSessionWebViewBackupReady $entry $Config.GamePackages) -and [IO.File]::Exists((Join-Path $Config.LdPlayerInstallPath "vms\leidian$_\data.vmdk")) -and -not (Read-PendingDataReplacement $Config ([int]$_)))
-    })
+    $ids=@(Get-SelectedLdPlayerIds $Config);$missing=@($ids|Where-Object{-not (Get-DiskBackupEntry $Config ([int]$_))})
     foreach($id in $ids){if(Get-DiskBackupEntry $Config $id){Remove-LauncherLegacyBackupFiles $Config $id}}
     if(-not $missing.Count){Write-Host 'Session backups are ready. Root stays OFF.';return}
     $inventory=Get-BootInventory $Config
@@ -7354,7 +7281,7 @@ function Initialize-GameAppDataStore {
     if($issues.Count){Set-DiskBackupNotice $issues.ToArray();throw ('Session preflight failed; no new backups were created. '+($issues -join '; '))}
     foreach($id in $missing){$entry=$prepared[$id];$f=[IO.FileInfo]$entry.Sources['data.vmdk'];if($f.Length -ne $entry.Length -or $f.LastWriteTimeUtc.Ticks -ne $entry.Ticks){throw 'Source disk changed after preflight.'};Save-OfflineEmulatorBackup $Config $id $entry.Sources $entry.Accounts}
     $warning=Join-Path (Get-LauncherConfigRoot $Config.ConfigFilePath) 'backup-warning.json';if([IO.File]::Exists($warning)){[IO.File]::Delete($warning)}
-    Write-Host 'Saved login files and WebView storage. Root stays OFF.'
+    Write-Host 'Saved three session files per app. Root stays OFF.'
 }
 
 
@@ -10062,7 +9989,7 @@ function Read-LauncherUiAccounts {
             $id=[int]$file.Directory.Name;$entry=Get-DiskBackupEntry $Config $id
             if(-not $entry){continue}
             $size=Get-LauncherSessionBackupBytes $entry
-            $models.Add([pscustomobject]@{Key=[string]$id;Values=[object[]]@($id,($entry.Manifest.Packages -join ', '),([math]::Round($size/1KB,1).ToString()+' KiB'),$entry.Manifest.SavedUtc,'Verified backup','Login files and WebView storage (per app)')})
+            $models.Add([pscustomobject]@{Key=[string]$id;Values=[object[]]@($id,($entry.Manifest.Packages -join ', '),([math]::Round($size/1KB,1).ToString()+' KiB'),$entry.Manifest.SavedUtc,'Verified backup','Cookies, prefs.xml, appStorage.json (per app)')})
         }
         $grid=$Ui.Accounts;$selected='';$topKey='';$oldCell=$grid.CurrentCell;$horizontal=$grid.HorizontalScrollingOffset
         if($grid.SelectedRows.Count){$selected=[string]$grid.SelectedRows[0].Tag}
@@ -10099,7 +10026,7 @@ function Read-LauncherUiAccounts {
                 if($grid.HorizontalScrollingOffset -ne $horizontal){$grid.HorizontalScrollingOffset=$horizontal}
             }catch{}
         }finally{$grid.ResumeLayout($false);$Ui.RefreshingAccounts=$false}
-        Set-LauncherUiProperty $Ui.AppDataHint Text 'Login files and WebView storage are stored in backup/<ID>.'
+        Set-LauncherUiProperty $Ui.AppDataHint Text 'Three login-session files per app are stored in backup/<ID>.'
         $Ui.AccountsFingerprint=$fingerprint
     }catch{Set-LauncherUiProperty $Ui.AppDataHint Text 'Could not read an emulator backup. Check the live log and backup folder.'}
     finally{$map=$null}
