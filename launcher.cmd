@@ -877,52 +877,34 @@ function Get-LauncherPiaVisualUi {
     $ui.DocumentElement.SetAttribute('vpn-color-detail',[string]$color.Detail)
     return $ui
 }
-function Invoke-LauncherPiaConnection {
-    Open-LauncherPia
-    $deadline=(Get-LauncherVpnTime).AddSeconds([int]$Config.CommandTimeout)
-    $screen=Wait-LauncherPiaColor {
-        param($screen)
-        return (Test-LauncherPiaReady $screen)
-    } $deadline 'waiting for the PIA top-bar color'
-    Initialize-LauncherPiaReader
-    while($true){
-        $location=Get-LauncherPiaCandidate
-        $script:PiaSelectedLocation=[string]$location.Name
-        Write-FlowStatus ('PIA location: '+$location.Name+'.') -Key PiaLocation -Emulator
-        $deadline=(Get-LauncherVpnTime).AddSeconds([int]$Config.CommandTimeout)
-        Invoke-LauncherPiaAction locations -Deadline $deadline
-        Wait-FlowPause ([math]::Max(1,[int]$Config.VpnPollInterval))
-        $deadline=(Get-LauncherVpnTime).AddSeconds([int]$Config.CommandTimeout)
-        Invoke-LauncherPiaAction search $location.Name $deadline
-        $searchSeen=$false;$found=$false;$unmatched=0
-        $script:PiaPendingProtected=@{Boot=$script:AppDataBootIdentity;Group=$Config.PiaServerGroup;Location=[string]$location.Name}
-        while((Get-LauncherVpnTime) -lt $deadline){
-            Assert-PoolSetupTurn
-            try{
-                $found=[bool](Invoke-LauncherPiaAction select $location.Name $deadline)
-                if($found){break}
-                $searchSeen=$true;$unmatched++;if($unmatched -ge 2){break}
-            }catch [System.Management.Automation.PipelineStoppedException]{throw}catch [OperationCanceledException]{throw}catch [TimeoutException]{
-                $seen=Get-LauncherPiaVisualUi $deadline
-                if((Get-LauncherPiaColor $seen) -in @('Green','Yellow')){$found=$true;break}
-                $searchSeen=$false;$unmatched=0
-            }
-            $remaining=[int][math]::Ceiling(($deadline-(Get-LauncherVpnTime)).TotalSeconds)
-            if($remaining -gt 0){Wait-FlowPause ([math]::Min([int]$Config.VpnPollInterval,$remaining))}
+function Update-LauncherPiaGroupChoices {
+    param([switch]$Load,[switch]$ReloadSelection)
+    if(-not $Ui.PiaGroup){return}
+    $Ui.LoadingPiaGroups=$true
+    try{
+        $settings=Read-FlowConfig $Ui.ConfigPath
+        $cache=Read-LauncherPiaGroups $settings
+        if($Load){$cache=Initialize-LauncherPiaGroups $settings -Refresh}
+        $country='US'
+        $choices=@([pscustomobject]@{Country='';Label=$(if($cache){'PIA server group...'}else{'PIA groups - refresh first'})})
+        if($cache){$choices=@(foreach($group in @($cache.Groups|Where-Object Country -ceq 'US')){[pscustomobject]@{Country='US';Label=('US ('+@($group.Locations).Count+')')}})}
+        $fingerprint=($choices|ForEach-Object{$_.Country+'|'+$_.Label}) -join "`n"
+        $Ui.PiaGroupsUnavailable=(-not $cache);$Ui.PiaCachedGroups=if($cache){@($cache.Groups)}else{@()};$Ui.PiaGroup.Enabled=([bool]$cache -and -not (Test-LauncherRunning $Ui.Directory))
+        if($fingerprint -ceq $Ui.PiaChoicesFingerprint -and -not $ReloadSelection){return}
+        $Ui.PiaGroupsUnavailable=(-not $cache);$Ui.PiaCachedGroups=@();$Ui.PiaGroup.Items.Clear()
+        $selected=0
+        foreach($choice in $choices){$index=$Ui.PiaGroup.Items.Add($choice);if($choice.Country -and $choice.Country -ieq $country){$selected=$index}}
+        if($cache){
+            $Ui.PiaCachedGroups=@($cache.Groups)
         }
-        if(-not $found){
-            if(-not $searchSeen){throw [TimeoutException]::new('PIA closed, crashed or stopped responding during search.')}
-            if(Read-LauncherPiaAssignment){throw [TimeoutException]::new('The saved PIA location did not appear in search. Retrying the same assigned location.')}
-            $script:PiaRejected[[string]$location.Id]=$true
-            Write-FlowStatus ('PIA search did not show '+$location.Name+'. Choosing another location.') -Key PiaMissing -Emulator
-            $deadline=(Get-LauncherVpnTime).AddSeconds([int]$Config.CommandTimeout)
-            Invoke-LauncherPiaAction back -Deadline $deadline
-            $null=Wait-LauncherPiaColor {param($screen)Test-LauncherPiaReady $screen} $deadline 'returning to the location selector'
-            continue
-        }
-        Wait-LauncherPiaProtected $location.Name
-        return $location.Name
-    }
+        $Ui.PiaGroup.SelectedIndex=$selected
+        $Ui.PiaSelectedCountry=if($Ui.PiaGroup.SelectedItem){[string]$Ui.PiaGroup.SelectedItem.Country}else{''}
+        $Ui.PiaChoicesFingerprint=$fingerprint
+    }catch{
+        $Ui.PiaGroupsUnavailable=$true;$Ui.PiaCachedGroups=@();$Ui.PiaChoicesFingerprint=$null;$Ui.PiaGroup.Items.Clear()
+        $null=$Ui.PiaGroup.Items.Add([pscustomobject]@{Country='';Label='PIA groups - refresh first'});$Ui.PiaGroup.SelectedIndex=0;$Ui.PiaGroup.Enabled=$false
+        if($Load){throw}
+    }finally{$Ui.PiaUiStamp=Get-LauncherPiaUiStamp;$Ui.LoadingPiaGroups=$false}
 }
 function New-LauncherPiaGroupControl {
     param($Panel)
@@ -949,21 +931,13 @@ function New-LauncherPiaGroupControl {
     $combo.Add_SelectionChangeCommitted({Save-LauncherPiaGroupSelection})
     return $combo
 }
-function Invoke-LauncherPiaNative {
-    param([string]$Command,[datetime]$Deadline=[datetime]::MaxValue,[switch]$AllowUnacknowledged)
-    Assert-PoolSetupTurn
-    if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped during PIA setup.')}
-    $seconds=[int]$Config.CommandTimeout
-    if($Deadline -lt [datetime]::MaxValue){$seconds=[math]::Min($seconds,[math]::Ceiling(($Deadline-(Get-LauncherVpnTime)).TotalSeconds))}
-    if($seconds -le 0){throw [TimeoutException]::new('PIA action timed out.')}
-    $result=Invoke-NoRootNative @('adb','--index',"$InstanceIndex",'--command',$Command) $seconds
-    $readerCommand=$Command -match 'app_process /system/bin PiaUi(?:\s|$)'
-    $complete=$readerCommand -and ($result.Output -match '(?s)PIA_UI_BEGIN\s*<\?xml.*</hierarchy>\s*PIA_UI_END' -or $result.Output -match '(?m)^PIA_ACTION_OK\s*$' -or ($Command -match 'PiaUi confirm(?:\s|$)' -and $result.Output -match '(?m)^PIA_CONNECT_ABSENT\s*$') -or ($Command -match 'PiaUi public-ip(?:\s|$)' -and $result.Output -match '(?m)^PIA_PUBLIC_IP:[0-9.]+\s*$'))
-    if($readerCommand -and $result.Output -match '(?m)^PIA_UI_UNAVAILABLE: ([^\r\n]{1,160})'){throw [TimeoutException]::new(('PIA element reader failed while '+$Matches[1]+'.'))}
-    if(-not $result.Success -and -not $complete -and -not $AllowUnacknowledged){
-        throw [TimeoutException]::new('PIA control or Android response was unavailable.')
+function Assert-LauncherPiaEmulatorsClosed {
+    param($Settings=$Config)
+    $inventory=Get-BootInventory $Settings
+    if(@($inventory.Values|Where-Object{$_.ProcessId -gt 0 -or $_.AndroidStarted -or $_.UiProcessId -gt 0 -or $_.VmProcessId -gt 0}).Count){throw 'Close every LDPlayer instance before creating the PIA server-group cache.'}
+    foreach($process in @(Get-Process -Name dnplayer,ld9boxheadless -ErrorAction SilentlyContinue)){
+        try{if(-not $process.HasExited){throw 'An emulator process is still closing. Wait for it to exit, then reload the PIA groups.'}}finally{$process.Dispose()}
     }
-    return [string]$result.Output
 }
 function Test-LauncherPiaUiReady {
     if(-not $Ui.PiaGroup -or $Ui.LoadingPiaGroups){return $false}
@@ -1017,7 +991,7 @@ function Invoke-LauncherPiaRecovery {
     $probe=Invoke-NoRootNative @('adb','--index',"$InstanceIndex",'--command','shell echo LAUNCHER_PIA_ANDROID_READY') 3
     if($probe.Success -and $probe.Output -ceq 'LAUNCHER_PIA_ANDROID_READY'){
         if($GameCheck){Write-FlowStatus 'Game-app check unavailable; Android responds. Retrying without reopening PIA.' -Key PiaGameCheck -Emulator;return}
-        if($ScreenshotCheck){Write-FlowStatus 'PIA process check is unavailable; Android responds. Retrying without counting a VPN failure or replacing disks.' -Key PiaCapture -Emulator;return}
+        if($ScreenshotCheck){Write-FlowStatus 'PIA screenshot is unavailable; Android responds. Retrying without counting a VPN failure or replacing disks.' -Key PiaCapture -Emulator;return}
         Write-FlowStatus 'Android is responding. Restarting PIA and reconnecting; saved assignments stay unchanged.' -Key PiaRecovery -Emulator
         $script:PiaRecoveryPending=$false;$script:PiaCaptureRetryBoot=0
     }else{
@@ -1037,7 +1011,7 @@ function Open-LauncherPia {
     $closed=Invoke-NoRootNative @('adb','--index',"$InstanceIndex",'--command','shell am force-stop com.privateinternetaccess.android') ([int]$Config.CommandTimeout)
     if(-not $closed.Success){throw [TimeoutException]::new('PIA did not close. It will not be opened until closing succeeds.')}
     $result=Invoke-NoRootNative @('runapp','--index',"$InstanceIndex",'--packagename','com.privateinternetaccess.android') ([int]$Config.CommandTimeout)
-    if(-not $result.Success){Wait-LauncherPiaOpen}
+    if(-not $result.Success){throw [TimeoutException]::new('PIA opening command did not complete. Retrying through normal recovery.')}
 }
 function Get-LauncherRequiredApps {
     if(Test-LauncherRunningGameApp){
@@ -1101,7 +1075,7 @@ public static class LauncherPiaColorPixels {
  [StructLayout(LayoutKind.Sequential)]struct BitmapHeader{public uint Size;public int Width,Height;public ushort Planes,Bits;public uint Compression,ImageSize;public int Xppm,Yppm;public uint Used,Important;}
  [StructLayout(LayoutKind.Sequential)]struct BitmapInfo{public BitmapHeader Header;public uint Color;}
  [DllImport("gdi32.dll")]static extern IntPtr CreateDIBSection(IntPtr dc,ref BitmapInfo info,uint usage,out IntPtr bits,IntPtr section,uint offset);
- public sealed class Result{public string Color="Unknown",Detail="";public bool Visible;public int Width,Height,PowerX=-1,PowerY=-1;}
+ public sealed class Result{public string Color="Unknown",Detail="";public bool Visible;public int Width,Height,PowerX=-1,PowerY=-1,BarProbesMatched,BarProbesTotal,BackgroundProbesMatched,BackgroundProbesTotal;}
  static bool OwnsWindow(IntPtr handle,int pid){uint owner;return pid>0&&IsWindow(handle)&&GetWindowThreadProcessId(handle,out owner)!=0&&owner==(uint)pid;}
  static bool OwnsRenderer(IntPtr main,IntPtr renderer,int pid){return OwnsWindow(main,pid)&&IsWindow(renderer)&&(GetAncestor(renderer,2)==main||GetAncestor(renderer,3)==main);}
  static System.Drawing.Bitmap PrintClient(IntPtr window){
@@ -1122,14 +1096,32 @@ public static class LauncherPiaColorPixels {
   if(width<32||height<32||left<0||top<0||left+width>bitmap.Width||top+height>bitmap.Height)throw new System.IO.IOException("Renderer bounds are outside the captured window client.");
   double scale=Math.Min(width/(double)androidWidth,height/(double)androidHeight);
   int contentWidth=(int)Math.Round(androidWidth*scale),contentHeight=(int)Math.Round(androidHeight*scale);
-  left+=(width-contentWidth)/2;top+=(height-contentHeight)/2;int columns=21,rows=32;int[] samples=new int[columns*rows];
-  for(int y=0;y<rows;y++)for(int x=0;x<columns;x++){
-   int px=left+(int)((contentWidth-1)*(0.10+x*0.80/(columns-1))),py=top+Math.Min(contentHeight-1,y*Math.Max(8,contentHeight/5)/(rows-1));
-   samples[y*columns+x]=bitmap.GetPixel(px,py).ToArgb()&0xffffff;
+  left+=(width-contentWidth)/2;top+=(height-contentHeight)/2;
+  int[] anchors={12,22,32,42,50,58,68,78,88},barY={7,18,24,30},bodyY={44,50};
+  int[,] bar=new int[barY.Length,anchors.Length];bool blank=true;
+  for(int y=0;y<barY.Length;y++)for(int x=0;x<anchors.Length;x++){
+   int px=left+(int)Math.Round((contentWidth-1)*anchors[x]/100.0),py=top+Math.Min(contentHeight-1,(int)Math.Round(contentHeight*barY[y]/270.0));
+   int rgb=bitmap.GetPixel(px,py).ToArgb()&0xffffff;bar[y,x]=rgb;if(rgb!=0&&rgb!=0xff00ff)blank=false;
   }
-  bool blank=true;foreach(int pixel in samples)if(pixel!=0&&pixel!=0xff00ff){blank=false;break;}
   if(blank)throw new System.IO.IOException("Window capture returned blank or unpainted top-bar pixels.");
-  return new Result{Visible=true,Color=Detect(samples,columns),Width=androidWidth,Height=androidHeight,Detail=detail};
+  int candidate=0,matched=0;bool valid=true;int[][] counts=new int[barY.Length][];
+  for(int y=0;y<barY.Length;y++){
+   counts[y]=new int[4];for(int x=0;x<anchors.Length;x++)counts[y][Classify(bar[y,x])]++;
+   int found=0;for(int c=1;c<=3;c++)if(counts[y][c]>=7)found=c;
+   if(found==0||(candidate!=0&&candidate!=found))valid=false;if(candidate==0)candidate=found;
+  }
+  if(candidate!=0)for(int y=0;y<barY.Length;y++)matched+=counts[y][candidate];
+  int bodyMatched=0,bodyTotal=bodyY.Length*anchors.Length;
+  for(int y=0;y<bodyY.Length;y++){
+   int neutral=0;for(int x=0;x<anchors.Length;x++){
+    int px=left+(int)Math.Round((contentWidth-1)*anchors[x]/100.0),py=top+Math.Min(contentHeight-1,(int)Math.Round(contentHeight*bodyY[y]/270.0));
+    int rgb=bitmap.GetPixel(px,py).ToArgb()&0xffffff,r=(rgb>>16)&255,g=(rgb>>8)&255,b=rgb&255;
+    if(Math.Max(r,Math.Max(g,b))-Math.Min(r,Math.Min(g,b))<=35)neutral++;
+   }
+   bodyMatched+=neutral;if(neutral<7)valid=false;
+  }
+  string color=valid&&candidate!=0?(candidate==1?"Green":candidate==2?"Yellow":"Red"):"Unknown";
+  return new Result{Visible=true,Color=color,Width=androidWidth,Height=androidHeight,BarProbesMatched=matched,BarProbesTotal=barY.Length*anchors.Length,BackgroundProbesMatched=bodyMatched,BackgroundProbesTotal=bodyTotal,Detail=detail+"; PIA bar probes "+matched+"/"+(barY.Length*anchors.Length)+", background "+bodyMatched+"/"+bodyTotal};
  }
  static Result CaptureWindow(long mainHandle,long renderHandle,int pid,int androidWidth,int androidHeight){
   var main=new IntPtr(mainHandle);var renderer=new IntPtr(renderHandle);
@@ -1181,12 +1173,7 @@ public static class LauncherPiaColorPixels {
   long w=((long)png[16]<<24)|((long)png[17]<<16)|((long)png[18]<<8)|png[19],h=((long)png[20]<<24)|((long)png[21]<<16)|((long)png[22]<<8)|png[23];
   if(w<32||h<32||w*h>16777216)throw new System.IO.IOException("ADB screenshot dimensions are invalid or exceed the size limit.");
   using(var stream=new System.IO.MemoryStream(png,false))using(var bitmap=new System.Drawing.Bitmap(stream)){
-   int columns=21,rows=32;int[] samples=new int[columns*rows];
-   for(int y=0;y<rows;y++)for(int x=0;x<columns;x++){
-    int px=(int)((bitmap.Width-1)*(0.10+x*0.80/(columns-1))),py=Math.Min(bitmap.Height-1,y*Math.Max(8,bitmap.Height/5)/(rows-1));
-    samples[y*columns+x]=bitmap.GetPixel(px,py).ToArgb()&0xffffff;
-   }
-   return new Result{Visible=true,Color=Detect(samples,columns),Width=bitmap.Width,Height=bitmap.Height,Detail="ADB screenshot top-bar colors"};
+   return InspectWindowBitmap(bitmap,0,0,bitmap.Width,bitmap.Height,bitmap.Width,bitmap.Height,"PIA screenshot pattern");
   }
  }
  static int Pixel(IntPtr dc,IntPtr owner,int x,int y){var hit=WindowFromPhysicalPoint(new Point{X=x,Y=y});if(hit==IntPtr.Zero||GetAncestor(hit,2)!=owner)return -1;uint c=GetPixel(dc,x,y);return c==0xffffffff?-1:(int)(((c&255)<<16)|(c&0xff00)|((c>>16)&255));}
@@ -1271,10 +1258,9 @@ function Get-LauncherPiaScreenshotColor {
     param([datetime]$Deadline=[datetime]::MaxValue)
     Assert-PoolSetupTurn
     Initialize-LauncherPiaColorsNative
-    $captureStage='Android process check'
+    $captureStage='emulator window lookup'
     try{
         if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped before the PIA window capture.')}
-        Wait-LauncherPiaOpen
         $seconds=[int]$Config.CommandTimeout
         if($Deadline -lt [datetime]::MaxValue){$seconds=[math]::Min($seconds,[math]::Ceiling(($Deadline-(Get-LauncherVpnTime)).TotalSeconds))}
         if($seconds -le 0){throw [TimeoutException]::new('PIA window capture reached its deadline.')}
@@ -1354,12 +1340,51 @@ function Get-LauncherPiaReaderFile {
         return $path
     }finally{[Threading.Monitor]::Exit($gate)}
 }
-function Assert-LauncherPiaEmulatorsClosed {
-    param($Settings=$Config)
-    $inventory=Get-BootInventory $Settings
-    if(@($inventory.Values|Where-Object{$_.ProcessId -gt 0 -or $_.AndroidStarted -or $_.UiProcessId -gt 0 -or $_.VmProcessId -gt 0}).Count){throw 'Close every LDPlayer instance before creating the PIA server-group cache.'}
-    foreach($process in @(Get-Process -Name dnplayer,ld9boxheadless -ErrorAction SilentlyContinue)){
-        try{if(-not $process.HasExited){throw 'An emulator process is still closing. Wait for it to exit, then reload the PIA groups.'}}finally{$process.Dispose()}
+function Invoke-LauncherPiaConnection {
+    Open-LauncherPia
+    $deadline=(Get-LauncherVpnTime).AddSeconds([int]$Config.CommandTimeout)
+    $screen=Wait-LauncherPiaColor {
+        param($screen)
+        return (Test-LauncherPiaReady $screen)
+    } $deadline 'waiting for the PIA top-bar color'
+    Initialize-LauncherPiaReader
+    while($true){
+        $location=Get-LauncherPiaCandidate
+        $script:PiaSelectedLocation=[string]$location.Name
+        Write-FlowStatus ('PIA location: '+$location.Name+'.') -Key PiaLocation -Emulator
+        $deadline=(Get-LauncherVpnTime).AddSeconds([int]$Config.CommandTimeout)
+        Invoke-LauncherPiaAction locations -Deadline $deadline
+        Wait-FlowPause ([math]::Max(1,[int]$Config.VpnPollInterval))
+        $deadline=(Get-LauncherVpnTime).AddSeconds([int]$Config.CommandTimeout)
+        Invoke-LauncherPiaAction search $location.Name $deadline
+        $searchSeen=$false;$found=$false;$unmatched=0
+        $script:PiaPendingProtected=@{Boot=$script:AppDataBootIdentity;Group=$Config.PiaServerGroup;Location=[string]$location.Name}
+        while((Get-LauncherVpnTime) -lt $deadline){
+            Assert-PoolSetupTurn
+            try{
+                $found=[bool](Invoke-LauncherPiaAction select $location.Name $deadline)
+                if($found){break}
+                $searchSeen=$true;$unmatched++;if($unmatched -ge 2){break}
+            }catch [System.Management.Automation.PipelineStoppedException]{throw}catch [OperationCanceledException]{throw}catch [TimeoutException]{
+                $seen=Get-LauncherPiaVisualUi $deadline
+                if((Get-LauncherPiaColor $seen) -in @('Green','Yellow')){$found=$true;break}
+                $searchSeen=$false;$unmatched=0
+            }
+            $remaining=[int][math]::Ceiling(($deadline-(Get-LauncherVpnTime)).TotalSeconds)
+            if($remaining -gt 0){Wait-FlowPause ([math]::Min([int]$Config.VpnPollInterval,$remaining))}
+        }
+        if(-not $found){
+            if(-not $searchSeen){throw [TimeoutException]::new('PIA closed, crashed or stopped responding during search.')}
+            if(Read-LauncherPiaAssignment){throw [TimeoutException]::new('The saved PIA location did not appear in search. Retrying the same assigned location.')}
+            $script:PiaRejected[[string]$location.Id]=$true
+            Write-FlowStatus ('PIA search did not show '+$location.Name+'. Choosing another location.') -Key PiaMissing -Emulator
+            $deadline=(Get-LauncherVpnTime).AddSeconds([int]$Config.CommandTimeout)
+            Invoke-LauncherPiaAction back -Deadline $deadline
+            $null=Wait-LauncherPiaColor {param($screen)Test-LauncherPiaReady $screen} $deadline 'returning to the location selector'
+            continue
+        }
+        Wait-LauncherPiaProtected $location.Name
+        return $location.Name
     }
 }
 function Get-LauncherPiaCandidate {
@@ -1436,68 +1461,46 @@ function Get-LauncherPiaColor {
     if($color -cin @('Green','Yellow','Red')){return $color}
     return 'Unknown'
 }
-function Wait-LauncherPiaOpen {
-    Assert-PoolSetupTurn
-    while($true){
-        if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped while opening PIA.')}
-        $now=Get-LauncherVpnTime
-        $state=$script:PiaOpeningState
-        if($state -and $state.Boot -ne $script:AppDataBootIdentity){$state=$null;$script:PiaOpeningState=$null}
-        $expired=$state -and ($now-$state.Since).TotalSeconds -ge 30
-        $tryOpen=-not $expired -and (-not $state -or ($now-$state.LastAttempt).TotalSeconds -ge 3)
-        $command='shell if pidof com.privateinternetaccess.android >/dev/null; then echo PIA_PROCESS_OPEN; else echo PIA_PROCESS_CLOSED; '+$(if($tryOpen){'am start -n com.privateinternetaccess.android/com.kape.vpn.MainActivity; '})+'fi'
-        $budget=[int]$Config.CommandTimeout
-        if($state -and -not $expired){$budget=[math]::Min($budget,[math]::Max(1,[math]::Ceiling(30-($now-$state.Since).TotalSeconds)))}else{$budget=[math]::Min($budget,30)}
-        $output=Invoke-LauncherPiaNative $command ($now.AddSeconds($budget)) -AllowUnacknowledged
-        if($output -match '(?m)^PIA_PROCESS_OPEN\s*$'){$script:PiaOpeningState=$null;return}
-        if($output -notmatch '(?m)^PIA_PROCESS_CLOSED\s*$'){throw [IO.IOException]::new('Android did not return PIA process status.')}
-        if(-not $state){$state=@{Boot=$script:AppDataBootIdentity;Since=$now;LastAttempt=[datetime]::MinValue};$script:PiaOpeningState=$state}
-        if($tryOpen){$state.LastAttempt=$now;Write-FlowStatus 'PIA is not open. Retrying every 3s.' -Key PiaOpening -Emulator}
-        if(((Get-LauncherVpnTime)-$state.Since).TotalSeconds -ge 30){
-            Write-FlowStatus 'PIA did not open for 30s. Closing and reopening PIA.' -Key PiaOpening -Emulator
-            $closed=Invoke-NoRootNative @('adb','--index',"$InstanceIndex",'--command','shell am force-stop com.privateinternetaccess.android') ([int]$Config.CommandTimeout)
-            if(-not $closed.Success){throw [IO.IOException]::new('PIA did not close before reopening.')}
-            $null=Invoke-NoRootNative @('runapp','--index',"$InstanceIndex",'--packagename','com.privateinternetaccess.android') ([int]$Config.CommandTimeout)
-            $script:PiaOpeningState=$null;$script:PiaCaptureRetryBoot=$script:AppDataBootIdentity
-            $retry=[OperationCanceledException]::new('PIA reopened after 30s of opening attempts.');$retry.Data['PoolNeedsSetup']=$true;throw $retry
-        }
-        $remaining=[math]::Max(0,30-((Get-LauncherVpnTime)-$state.Since).TotalSeconds)
-        $delay=[math]::Max(0,3-((Get-LauncherVpnTime)-$state.LastAttempt).TotalSeconds)
-        if($delay -gt 0 -and $remaining -gt 0){Wait-FlowPause ([math]::Min($delay,$remaining))}
+function Test-LauncherRunningGameApp {
+    $packages=@($Config.GamePackages|Where-Object{$_ -match '^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$'}|Select-Object -Unique)
+    if(-not $packages.Count){return $false}
+    $command='shell pidof '+($packages -join ' ')+'; echo PIA_GAME_CHECK_DONE:$?'
+    $deadline=(Get-LauncherVpnTime).AddSeconds([int]$Config.CommandTimeout)
+    for($attempt=0;$attempt -lt 2;$attempt++){
+        try{
+            $reply=Invoke-LauncherPiaNative $command $deadline -AllowUnacknowledged
+            if($reply -match '(?m)^PIA_GAME_CHECK_DONE:([01])\s*$'){
+                $status=[int]$Matches[1]
+                $body=[regex]::Replace($reply,'(?m)^PIA_GAME_CHECK_DONE:[01]\s*$','').Trim()
+                if($status -eq 1 -and -not $body){return $false}
+                if($status -eq 0 -and $body -match '^\d+(?:\s+\d+)*$'){return $true}
+            }
+        }catch [TimeoutException]{}
+        $remaining=[int][math]::Ceiling(($deadline-(Get-LauncherVpnTime)).TotalSeconds)
+        if($attempt -eq 0 -and $remaining -gt 0){Wait-FlowPause ([math]::Min([int]$Config.VpnPollInterval,$remaining))}else{break}
     }
+    $failure=[TimeoutException]::new('Android game-app process information is unavailable.')
+    $failure.Data['PiaGameCheckUnavailable']=$true;throw $failure
+}
+function Invoke-LauncherPiaNative {
+    param([string]$Command,[datetime]$Deadline=[datetime]::MaxValue,[switch]$AllowUnacknowledged)
+    Assert-PoolSetupTurn
+    if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped during PIA setup.')}
+    $seconds=[int]$Config.CommandTimeout
+    if($Deadline -lt [datetime]::MaxValue){$seconds=[math]::Min($seconds,[math]::Ceiling(($Deadline-(Get-LauncherVpnTime)).TotalSeconds))}
+    if($seconds -le 0){throw [TimeoutException]::new('PIA action timed out.')}
+    $result=Invoke-NoRootNative @('adb','--index',"$InstanceIndex",'--command',$Command) $seconds
+    $readerCommand=$Command -match 'app_process /system/bin PiaUi(?:\s|$)'
+    $complete=$readerCommand -and ($result.Output -match '(?s)PIA_UI_BEGIN\s*<\?xml.*</hierarchy>\s*PIA_UI_END' -or $result.Output -match '(?m)^PIA_ACTION_OK\s*$' -or ($Command -match 'PiaUi confirm(?:\s|$)' -and $result.Output -match '(?m)^PIA_CONNECT_ABSENT\s*$') -or ($Command -match 'PiaUi public-ip(?:\s|$)' -and $result.Output -match '(?m)^PIA_PUBLIC_IP:[0-9.]+\s*$'))
+    if($readerCommand -and $result.Output -match '(?m)^PIA_UI_UNAVAILABLE: ([^\r\n]{1,160})'){throw [TimeoutException]::new(('PIA element reader failed while '+$Matches[1]+'.'))}
+    if(-not $result.Success -and -not $complete -and -not $AllowUnacknowledged){
+        throw [TimeoutException]::new('PIA control or Android response was unavailable.')
+    }
+    return [string]$result.Output
 }
 function Get-LauncherPiaNodes {
     param($Screen)
     return @($Screen.SelectNodes('//node')|Where-Object{$_.GetAttribute('package') -ceq 'com.privateinternetaccess.android' -and $_.GetAttribute('visible') -cne 'false'})
-}
-function Update-LauncherPiaGroupChoices {
-    param([switch]$Load,[switch]$ReloadSelection)
-    if(-not $Ui.PiaGroup){return}
-    $Ui.LoadingPiaGroups=$true
-    try{
-        $settings=Read-FlowConfig $Ui.ConfigPath
-        $cache=Read-LauncherPiaGroups $settings
-        if($Load){$cache=Initialize-LauncherPiaGroups $settings -Refresh}
-        $country='US'
-        $choices=@([pscustomobject]@{Country='';Label=$(if($cache){'PIA server group...'}else{'PIA groups - refresh first'})})
-        if($cache){$choices=@(foreach($group in @($cache.Groups|Where-Object Country -ceq 'US')){[pscustomobject]@{Country='US';Label=('US ('+@($group.Locations).Count+')')}})}
-        $fingerprint=($choices|ForEach-Object{$_.Country+'|'+$_.Label}) -join "`n"
-        $Ui.PiaGroupsUnavailable=(-not $cache);$Ui.PiaCachedGroups=if($cache){@($cache.Groups)}else{@()};$Ui.PiaGroup.Enabled=([bool]$cache -and -not (Test-LauncherRunning $Ui.Directory))
-        if($fingerprint -ceq $Ui.PiaChoicesFingerprint -and -not $ReloadSelection){return}
-        $Ui.PiaGroupsUnavailable=(-not $cache);$Ui.PiaCachedGroups=@();$Ui.PiaGroup.Items.Clear()
-        $selected=0
-        foreach($choice in $choices){$index=$Ui.PiaGroup.Items.Add($choice);if($choice.Country -and $choice.Country -ieq $country){$selected=$index}}
-        if($cache){
-            $Ui.PiaCachedGroups=@($cache.Groups)
-        }
-        $Ui.PiaGroup.SelectedIndex=$selected
-        $Ui.PiaSelectedCountry=if($Ui.PiaGroup.SelectedItem){[string]$Ui.PiaGroup.SelectedItem.Country}else{''}
-        $Ui.PiaChoicesFingerprint=$fingerprint
-    }catch{
-        $Ui.PiaGroupsUnavailable=$true;$Ui.PiaCachedGroups=@();$Ui.PiaChoicesFingerprint=$null;$Ui.PiaGroup.Items.Clear()
-        $null=$Ui.PiaGroup.Items.Add([pscustomobject]@{Country='';Label='PIA groups - refresh first'});$Ui.PiaGroup.SelectedIndex=0;$Ui.PiaGroup.Enabled=$false
-        if($Load){throw}
-    }finally{$Ui.PiaUiStamp=Get-LauncherPiaUiStamp;$Ui.LoadingPiaGroups=$false}
 }
 function Wait-LauncherPiaOff {
     param($Screen,[datetime]$Deadline)
@@ -1578,7 +1581,8 @@ function Test-LauncherPiaLocation {
 function Invoke-LauncherPiaAction {
     param([ValidateSet('locations','back','cancel','confirm','connect','disconnect','search','select')][string]$Action,[string]$Value,[datetime]$Deadline=[datetime]::MaxValue)
     if($Action -in @('connect','disconnect','locations','back')){
-        if($Action -in @('connect','disconnect')){
+        $color=$null
+        if($Action -ne 'back'){
             $color=Get-LauncherPiaScreenshotColor $Deadline
             if(-not $color.Visible){throw [TimeoutException]::new('PIA color capture is unavailable.')}
             if(($Action -eq 'disconnect' -and $color.Color -eq 'Red') -or ($Action -eq 'connect' -and $color.Color -in @('Green','Yellow'))){return}
@@ -1592,13 +1596,9 @@ function Invoke-LauncherPiaAction {
         $input='input tap '+$x+' '+$y
         if($Action -eq 'back'){$input='input keyevent 4'}
         $power=$Action -in @('connect','disconnect')
-        $command='shell if pidof com.privateinternetaccess.android >/dev/null; then '+$input+$(if($power){''}else{' && echo PIA_POWER_TAP_OK'})+'; else echo PIA_NOT_OPEN; fi'
+        $command='shell '+$input+$(if($power){''}else{' && echo PIA_CONTROL_OK'})
         $output=Invoke-LauncherPiaNative $command $Deadline -AllowUnacknowledged:$power
-        if($output -match '(?m)^PIA_NOT_OPEN\s*$'){
-            Wait-LauncherPiaOpen
-            $retry=[OperationCanceledException]::new('PIA reopened before continuing setup.');$retry.Data['PoolNeedsSetup']=$true;$script:PiaCaptureRetryBoot=$script:AppDataBootIdentity;throw $retry
-        }
-        if(-not $power -and $output -notmatch '(?m)^PIA_POWER_TAP_OK\s*$'){throw [TimeoutException]::new('PIA control did not respond.')}
+        if(-not $power -and $output -notmatch '(?m)^PIA_CONTROL_OK\s*$'){throw [TimeoutException]::new('PIA control did not respond.')}
         return
     }
     $argument=if($Value){' '+[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($Value))}else{''}
@@ -1671,27 +1671,6 @@ function Test-LauncherPiaId {
     param($Screen,[string]$Id)
     foreach($node in @(Get-LauncherPiaNodes $Screen)){if(Test-LauncherPiaNodeId $node $Id){return $true}}
     return $false
-}
-function Test-LauncherRunningGameApp {
-    $packages=@($Config.GamePackages|Where-Object{$_ -match '^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$'}|Select-Object -Unique)
-    if(-not $packages.Count){return $false}
-    $command='shell pidof '+($packages -join ' ')+'; echo PIA_GAME_CHECK_DONE:$?'
-    $deadline=(Get-LauncherVpnTime).AddSeconds([int]$Config.CommandTimeout)
-    for($attempt=0;$attempt -lt 2;$attempt++){
-        try{
-            $reply=Invoke-LauncherPiaNative $command $deadline -AllowUnacknowledged
-            if($reply -match '(?m)^PIA_GAME_CHECK_DONE:([01])\s*$'){
-                $status=[int]$Matches[1]
-                $body=[regex]::Replace($reply,'(?m)^PIA_GAME_CHECK_DONE:[01]\s*$','').Trim()
-                if($status -eq 1 -and -not $body){return $false}
-                if($status -eq 0 -and $body -match '^\d+(?:\s+\d+)*$'){return $true}
-            }
-        }catch [TimeoutException]{}
-        $remaining=[int][math]::Ceiling(($deadline-(Get-LauncherVpnTime)).TotalSeconds)
-        if($attempt -eq 0 -and $remaining -gt 0){Wait-FlowPause ([math]::Min([int]$Config.VpnPollInterval,$remaining))}else{break}
-    }
-    $failure=[TimeoutException]::new('Android game-app process information is unavailable.')
-    $failure.Data['PiaGameCheckUnavailable']=$true;throw $failure
 }
 
 
