@@ -698,9 +698,7 @@ function Get-LauncherSupportedConfigValues {
         InstanceLaunchDelay = '5'; InstanceRelaunchDelay = '10'
         MaxLoadingInstances = '5'; InstancesPerRow = '10'; LoadingInstanceThreshold = '10'; MaxLoadingInstancesAboveThreshold = '3'
         MaxLoadingApps = '2'
-        AutoRestartHours = '0'; PostSyncDelay = '20'
-        
-         SkipRepairNextStart = '0'
+        AutoRestartHours = '0'; SkipRepairNextStart = '0'
         InstanceOpenTimeoutLimit = '2'; GameOpenTimeoutLimit = '2'; AppCrashLimit = '2'; AppAttemptFailureLimit = '2'
         PackageCheckFailuresBeforeRestart = '2'; PackageCheckRecoveryCyclesBeforeRestore = '2'; PackageCheckRetryDelay = '10'
         MaxReplacingInstances = '1'; RestoreBackupFile = ''; RecoveryMode = 'Backup'; RecoveryTemplateId = '0'; ResetInstanceCount = '20'
@@ -2683,7 +2681,6 @@ function Get-LauncherDefaultConfigValues {
         'LoadingInstanceThreshold'='10'
         'MaxLoadingInstancesAboveThreshold'='4'
         'AutoRestartHours'='3'
-        'PostSyncDelay'='20'
         'InstanceLaunchDelay'='5'
         'InstanceRelaunchDelay'='5'
         'ExcludedLdPlayerIds'='0'
@@ -5381,9 +5378,7 @@ function Read-FlowConfig {
         InstanceLaunchDelay = '5'; InstanceRelaunchDelay = '10'
         MaxLoadingInstances = '5'; InstancesPerRow = '10'; LoadingInstanceThreshold = '10'; MaxLoadingInstancesAboveThreshold = '3'
         MaxLoadingApps = '2'
-        AutoRestartHours = '0'; PostSyncDelay = '20'
-        
-         SkipRepairNextStart = '0'
+        AutoRestartHours = '0'; SkipRepairNextStart = '0'
         InstanceOpenTimeoutLimit = '2'; GameOpenTimeoutLimit = '2'; AppCrashLimit = '2'; AppAttemptFailureLimit = '2'
         PackageCheckFailuresBeforeRestart = '2'; PackageCheckRecoveryCyclesBeforeRestore = '2'; PackageCheckRetryDelay = '10'
         MaxReplacingInstances = '1'; RestoreBackupFile = ''; RecoveryMode = 'Backup'; RecoveryTemplateId = '0'; ResetInstanceCount = '20'
@@ -5455,10 +5450,10 @@ function Read-FlowConfig {
     $values.LogSnapshotDirectory=Join-Path (Get-LauncherConfigRoot $Path) 'logs'
     $values.UniversalAdbInterval=Get-UniversalAdbInterval $values
     $values.PollInterval=$values.UniversalAdbInterval;$values.MinCheckDelay=$values.UniversalAdbInterval
-    foreach ($key in @('MaxLoadingInstances', 'EmulatorsPerServerLink', 'LdPlayerOpenTimeout',   'LauncherOpenTimeout', 'GameJoinTimeout', 'GameHomeTimeout', 'AppStateRecoveryTimeout', 'CommandTimeout', 'PollInterval', 'MinCheckDelay', 'RetryDelay', 'InstanceLaunchDelay', 'InstanceRelaunchDelay', 'PostSyncDelay', 'MaxInstanceLaunchAttempts',  'LauncherRelaunchDelay', 'MaxServerLinkAttempts', 'MonitorGame', 'GameCheckInterval',  'SkipRepairNextStart','PackageCheckRetryDelay')) {
+    foreach ($key in @('MaxLoadingInstances', 'EmulatorsPerServerLink', 'LdPlayerOpenTimeout',   'LauncherOpenTimeout', 'GameJoinTimeout', 'GameHomeTimeout', 'AppStateRecoveryTimeout', 'CommandTimeout', 'PollInterval', 'MinCheckDelay', 'RetryDelay', 'InstanceLaunchDelay', 'InstanceRelaunchDelay', 'MaxInstanceLaunchAttempts',  'LauncherRelaunchDelay', 'MaxServerLinkAttempts', 'MonitorGame', 'GameCheckInterval',  'SkipRepairNextStart','PackageCheckRetryDelay')) {
         $number = 0
         $minimum = 1
-        if ($key -in @('RetryDelay', 'InstanceLaunchDelay', 'InstanceRelaunchDelay', 'PostSyncDelay', 'MaxInstanceLaunchAttempts',  'LauncherRelaunchDelay', 'MaxServerLinkAttempts', 'MonitorGame','SkipRepairNextStart')) { $minimum = 0 }
+        if ($key -in @('RetryDelay', 'InstanceLaunchDelay', 'InstanceRelaunchDelay', 'MaxInstanceLaunchAttempts',  'LauncherRelaunchDelay', 'MaxServerLinkAttempts', 'MonitorGame','SkipRepairNextStart')) { $minimum = 0 }
         if (-not [int]::TryParse($values[$key], [ref]$number) -or $number -lt $minimum -or $number -gt 86400) {
             throw "$key must be a whole number from $minimum to 86400."
         }
@@ -6170,10 +6165,7 @@ function Close-AppsBeforeEmulatorRestart {
     $result=Invoke-Android $command
     if ($result -match 'APP_CLOSE_FAILED:') { throw 'A running app did not close yet. Emulator restart will retry before closing LDPlayer.' }
     Invoke-Android 'shell sync' | Out-Null
-    if ($Config.PostSyncDelay -gt 0) {
-        Write-FlowStatus "Apps closed and disk synced. Closing emulator in $($Config.PostSyncDelay)s..."
-        Start-Sleep -Seconds $Config.PostSyncDelay
-    }
+    
     Start-Sleep -Seconds ([math]::Max(1,$Config.LauncherRelaunchDelay))
 }
 
@@ -9515,7 +9507,7 @@ function Close-AppsBeforeManualShutdown {
         $failure.Data['ManualShutdownAdbUnavailable']=$true;throw $failure
     }
     Write-FlowStatus 'Game apps and VPN closed. Disk synced.'
-    if($Config.PostSyncDelay -gt 0){Write-FlowStatus "Closing emulator in $($Config.PostSyncDelay)s...";Wait-FlowPause $Config.PostSyncDelay}
+    
 }
 
 function Get-LauncherShutdownWorkerFunctionNames {return @('Assert-PoolSetupTurn','Clear-ProcessCheckCache','Close-AppsBeforeManualShutdown','Confirm-AdbTransportFailure','ConvertTo-NativeArgument','Enter-EmulatorLoadingSlot','Enter-LauncherAdbInterval','Format-LauncherLogReason','Get-AdbTransportFailure','Get-AppAttemptFailureKey','Get-InstanceInfo','Get-LoadingLimitPolicy','Get-NoRootConfigPath','Get-NoRootRootMode','Get-UniversalAdbInterval','Initialize-LauncherAdbInterval','Invoke-Android','Invoke-LauncherCloseInstance','Invoke-Ld','Invoke-NoRootNative','New-LdCommandTimeoutError','Prepare-GameAppDataForOpening','Register-AppAttemptFailure','Register-FlowStageTimeout','Register-GameAttemptFailure','Request-EmulatorLoadingSlot','Request-DataReplacement','Reset-AppCrashTracking','Set-BootRequestPhase','Set-EmulatorLiveObservation','Set-EmulatorRestoreRequired','Start-LauncherProcess','Sync-AppCrashBoot','Test-EmulatorResponsive','Test-FlowStopRequested','Test-LoadingActionPermission','Test-StatusCheckCommand','Wait-FlowPause','Wait-LoadingActionPermission','Wait-StatusCheckSlot','Write-FlowStatus')}
@@ -9559,9 +9551,9 @@ function Invoke-LauncherCloseRunningInstances {
         try{$held=$mutex.WaitOne(0)}catch [Threading.AbandonedMutexException]{$held=$true}
         if(-not $held){throw 'Automation is still running. Wait for Stop to finish before closing instances.'}
         $configPath=(Get-LauncherConfigPath $Directory);$Config=Get-LauncherRuntimeSettings $configPath
-        $values=Read-LauncherUiConfig $configPath;$delay=10
-        if($values.PostSyncDelay -and (-not [int]::TryParse([string]$values.PostSyncDelay,[ref]$delay) -or $delay -lt 0 -or $delay -gt 3600)){throw 'Pause after disk sync must be between 0 and 3600 seconds.'}
-        $Config.PostSyncDelay=$delay;$Config.LauncherRelaunchDelay=0;$Config.CommandTimeout=10;$Config.StopFilePath=$StopFile
+        $values=Read-LauncherUiConfig $configPath
+        
+        $Config.LauncherRelaunchDelay=0;$Config.CommandTimeout=10;$Config.StopFilePath=$StopFile
         $inventory=Get-BootInventory $Config
         $ids=@($inventory.Values|Where-Object{$_.ProcessId -gt 0}|ForEach-Object{[int]$_.Id}|Sort-Object -Unique)
         $failures=New-Object 'System.Collections.Generic.List[string]';$blocked=New-Object 'System.Collections.Generic.List[int]';$cancelled=$false
@@ -9818,7 +9810,7 @@ function Read-LauncherUiSettings {
 
     if(-not $values.Contains('RecoveryMode')){$values['RecoveryMode']='Backup'}
     if(-not $values.Contains('RecoveryTemplateId')){$values['RecoveryTemplateId']='0'}
-    $labels=@{PiaProtectedTimeout='Wait for PIA green top bar (seconds)';VpnPollInterval='VPN check interval (seconds)';VpnFailuresBeforeDataReplacement='Consecutive VPN failures before data replacement';UniversalAdbInterval='Universal ADB interval (seconds)';RobloxEndpointProxy='Roblox endpoint proxy (login:password@host:port)';AppStateRecoveryTimeout='Unknown/hidden/closed app timeout (seconds)';AppAttemptFailureLimit='Failed app/game attempts before data replacement';GamePackages='Game app packages';MaxLoadingInstances='Emulators loading at once';MaxReplacingInstances='Concurrent data replacements';InstanceOpenTimeoutLimit='Startup timeouts before data replacement';GameOpenTimeoutLimit='Game timeouts before data replacement';RestoreBackupFile='Restore backup (.ldbk)';AutoRestartHours='Restart after (hours)';PostSyncDelay='Pause after disk sync (seconds)';ExcludedLdPlayerIds='Excluded emulator IDs';LdPlayerInstallPath='LDPlayer installation folder';GameCheckInterval='Game check interval (seconds)';GameHomeTimeout='Home timeout after link (seconds)';GameJoinTimeout='Join timeout (seconds)';LauncherOpenTimeout='Game app opening timeout (seconds)'}
+    $labels=@{PiaProtectedTimeout='Wait for PIA green top bar (seconds)';VpnPollInterval='VPN check interval (seconds)';VpnFailuresBeforeDataReplacement='Consecutive VPN failures before data replacement';UniversalAdbInterval='Universal ADB interval (seconds)';RobloxEndpointProxy='Roblox endpoint proxy (login:password@host:port)';AppStateRecoveryTimeout='Unknown/hidden/closed app timeout (seconds)';AppAttemptFailureLimit='Failed app/game attempts before data replacement';GamePackages='Game app packages';MaxLoadingInstances='Emulators loading at once';MaxReplacingInstances='Concurrent data replacements';InstanceOpenTimeoutLimit='Startup timeouts before data replacement';GameOpenTimeoutLimit='Game timeouts before data replacement';RestoreBackupFile='Restore backup (.ldbk)';AutoRestartHours='Restart after (hours)';ExcludedLdPlayerIds='Excluded emulator IDs';LdPlayerInstallPath='LDPlayer installation folder';GameCheckInterval='Game check interval (seconds)';GameHomeTimeout='Home timeout after link (seconds)';GameJoinTimeout='Join timeout (seconds)';LauncherOpenTimeout='Game app opening timeout (seconds)'}
     $Ui.Settings.Rows.Clear()
     $labels['InstancesPerRow']='Instances per row'
     $labels['ResetInstanceCount']='Game emulators after reset (plus template 0)'
@@ -9861,7 +9853,6 @@ function Read-LauncherUiSettings {
         InstanceRelaunchDelay='Delay before emulator restart (seconds)'
         LauncherRelaunchDelay='Delay before reopening a game app (seconds)'
         AutoRestartHours='Scheduled restart interval (hours; 0 disables)'
-        PostSyncDelay='Wait after disk sync before closing (seconds)'
         MonitorGame='Regular game checks (1 on, 0 off)'
     }
     foreach($key in $simpleLabels.Keys){$labels[$key]=$simpleLabels[$key]}
@@ -9870,7 +9861,7 @@ function Read-LauncherUiSettings {
         'Timeout and failure counts'=@('VpnFailuresBeforeDataReplacement','InstanceOpenTimeoutLimit','PackageCheckFailuresBeforeRestart','AppCrashLimit','AppAttemptFailureLimit','MaxServerLinkAttempts')
         'Timeouts (seconds)'=@('PiaProtectedTimeout','LdPlayerOpenTimeout','LauncherOpenTimeout','GameJoinTimeout','GameHomeTimeout','AppStateRecoveryTimeout','CommandTimeout')
         'Check intervals and retry delays (seconds)'=@('VpnPollInterval','UniversalAdbInterval','GameCheckInterval','PollInterval','MinCheckDelay','RetryDelay','PackageCheckRetryDelay','InstanceLaunchDelay','InstanceRelaunchDelay','LauncherRelaunchDelay')
-        'Scheduled restart and shutdown'=@('AutoRestartHours','PostSyncDelay')
+        'Scheduled restart and shutdown'=@('AutoRestartHours')
         'Game monitoring'=@('RobloxEndpointProxy','MonitorGame','GameReadyLogMarker','LogSnapshotLdPlayerId')
     }
     $hidden=@('InstancesPerRow','LaunchMode','SelectedEmulatorGroup','PiaServerGroup','EnableVpnCheck','GroupServerLink','PollInterval','MinCheckDelay','RobloxEndpointProxy','LogSnapshotLdPlayerId','GameReadyLogMarker','PackageCheckFailuresBeforeRestart','PackageCheckRetryDelay','ResetInstanceCount','RestoreBackupFile','RecoveryMode','RecoveryTemplateId','SkipRepairNextStart','ServerLink','GameOpenTimeoutLimit','PackageCheckRecoveryCyclesBeforeRestore','MaxInstanceLaunchAttempts')
