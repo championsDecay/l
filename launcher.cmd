@@ -263,10 +263,7 @@ function Get-LauncherSessionBackupFilePlan {
     param($Backup,[string]$Package)
     foreach($name in Get-LauncherSessionFileNames){$entry=$Backup.Manifest.Apps.$Package.Files.$name;[pscustomobject]@{RelativePath=(Get-LauncherSessionRelativePath $name);BackupName=$name;Length=[long]$entry.Length;Sha256=$entry.Sha256;Mode=384}}
 }
-function Copy-LauncherBackupFile {
-    param([string]$Source,[string]$Target)
-    [IO.File]::Copy($Source,$Target,$true)
-}
+
 function Read-LauncherPiaAssignment {
     param($Settings=$Config,[int]$Id=$InstanceIndex)
     $path=Get-LauncherPiaAssignmentPath $Settings $Id
@@ -419,21 +416,7 @@ function Get-LauncherUnassignedPiaCandidate {
         return $location
     }finally{if($held){$mutex.ReleaseMutex()};$mutex.Dispose()}
 }
-function Move-LauncherPiaAssignment {
-    param($Settings,$Journal)
-    $mutex=Enter-LauncherPiaAssignmentLock $Settings
-    try{
-        $old=Read-LauncherPiaAssignment $Settings ([int]$Journal.OldId);$new=Read-LauncherPiaAssignment $Settings ([int]$Journal.NewId)
-        if(-not $old){return}
-        if($new -and ($new.LocationId -cne $old.LocationId -or $new.PublicIp -cne $old.PublicIp)){throw 'The new emulator already owns a different VPN assignment. Both files were kept.'}
-        $newPath=Get-LauncherPiaAssignmentPath $Settings ([int]$Journal.NewId)
-        $old.EmulatorId=[int]$Journal.NewId
-        if(-not $new){Write-TemplateStageManifest $newPath $old}
-        $confirmed=Read-LauncherPiaAssignment $Settings ([int]$Journal.NewId)
-        if($confirmed.LocationId -cne $old.LocationId -or $confirmed.PublicIp -cne $old.PublicIp){throw 'VPN assignment handoff did not verify.'}
-        $oldPath=Get-LauncherPiaAssignmentPath $Settings ([int]$Journal.OldId);[IO.File]::Delete($oldPath)
-    }finally{$mutex.ReleaseMutex();$mutex.Dispose()}
-}
+
 function Get-LauncherPiaAssignmentPath {
     param($Settings=$Config,[int]$Id=$InstanceIndex)
     if($Id -lt 0){throw 'Invalid emulator ID for VPN assignment.'}
@@ -837,6 +820,42 @@ function Update-LauncherConfigFormat {
     }finally{if($held){$mutex.ReleaseMutex()};$mutex.Dispose()}
 }
 
+function Get-LauncherWindowListing {
+    param($Settings)
+    return (Get-LauncherBatchNativeListing $Settings)
+}
+function Save-LauncherWindowColumns {
+    if($Ui.LoadingWindowColumns -or -not $Ui.InstancesPerRow -or -not $Ui.ConfigPath -or -not [IO.File]::Exists($Ui.ConfigPath)){return}
+    try{Set-LauncherConfigValues $Ui.ConfigPath @{InstancesPerRow=[string][int]$Ui.InstancesPerRow.Value} -Automatic}
+    catch{Add-LauncherUiLog ('Could not save windows per row: '+$_.Exception.GetBaseException().Message+"`r`n")}
+}
+function Read-LauncherLiveWindowColumns {
+    param($Settings,$State)
+    $now=[datetime]::UtcNow
+    if($State.NextColumnCheck -and $now -lt $State.NextColumnCheck){return $false}
+    $State.NextColumnCheck=$now.AddSeconds(3)
+    $columns=10;if($Settings.InstancesPerRow){$columns=[int]$Settings.InstancesPerRow}
+    if($Settings.ConfigFilePath -and [IO.File]::Exists($Settings.ConfigFilePath)){
+        try{
+            foreach($line in [IO.File]::ReadAllLines($Settings.ConfigFilePath)){
+                if($line -match '^\s*InstancesPerRow\s*=\s*(\d+)\s*$'){$candidate=0;if([int]::TryParse($Matches[1],[ref]$candidate) -and $candidate -ge 1 -and $candidate -le 50){$columns=$candidate}}
+            }
+        }catch{return $false}
+    }
+    $changed=($columns -ne [int]$Settings.InstancesPerRow)
+    $Settings.InstancesPerRow=$columns
+    return $changed
+}
+function Initialize-LauncherArrangeControl {
+    if(-not $Ui.Arrange -or $Ui.ArrangeBox){return}
+    $box=[Windows.Forms.Panel]::new();$box.Size=[Drawing.Size]::new(196,32);$box.BorderStyle='FixedSingle';$box.AccessibleName='Arrange windows and instances per row'
+    $number=[Windows.Forms.NumericUpDown]::new();$number.Minimum=1;$number.Maximum=50;$number.Value=10;$number.Dock='Right';$number.Width=58;$number.AccessibleName='Instances per row';$number.Margin=[Windows.Forms.Padding]::new(0)
+    $Ui.Arrange.Dock='Fill';$Ui.Arrange.Margin=[Windows.Forms.Padding]::new(0)
+    $box.Controls.Add($Ui.Arrange);$box.Controls.Add($number);$Ui.ArrangeBox=$box;$Ui.InstancesPerRow=$number
+    $tip=[Windows.Forms.ToolTip]::new();$tip.AutoPopDelay=15000;$tip.SetToolTip($number,'Windows per row. Changes are saved and applied while the launcher is running.');$Ui.ArrangeTip=$tip
+    $number.Add_ValueChanged({Save-LauncherWindowColumns})
+    if($Ui.ArrangeStatus){$Ui.ArrangeStatus.Add_MouseEnter({if($Ui.ArrangeTip){$Ui.ArrangeTip.SetToolTip($Ui.ArrangeStatus,[string]$Ui.ArrangeStatus.Text)}})}
+}
 function Invoke-LauncherWindowArrangement {
     param($Settings)
     $Config=$Settings
@@ -847,19 +866,6 @@ function Invoke-LauncherWindowArrangement {
         }catch{if($_.Exception.Data['LayoutCannotFit'] -or $attempt -eq 3){throw}}
         Start-Sleep -Milliseconds 500
     }
-}
-function Initialize-LauncherArrangeControl {
-    if(-not $Ui.Arrange -or $Ui.ArrangeBox){return}
-    $box=[Windows.Forms.Panel]::new();$box.Size=[Drawing.Size]::new(196,32);$box.BorderStyle='FixedSingle';$box.AccessibleName='Arrange windows and instances per row'
-    $number=[Windows.Forms.NumericUpDown]::new();$number.Minimum=1;$number.Maximum=50;$number.Value=10;$number.Dock='Right';$number.Width=58;$number.AccessibleName='Instances per row';$number.Margin=[Windows.Forms.Padding]::new(0)
-    $Ui.Arrange.Dock='Fill';$Ui.Arrange.Margin=[Windows.Forms.Padding]::new(0)
-    $box.Controls.Add($Ui.Arrange);$box.Controls.Add($number);$Ui.ArrangeBox=$box;$Ui.InstancesPerRow=$number
-    $tip=[Windows.Forms.ToolTip]::new();$tip.AutoPopDelay=15000;$tip.SetToolTip($number,'Instances per row. Used by Arrange windows; Save settings remembers this value.');$Ui.ArrangeTip=$tip
-    if($Ui.ArrangeStatus){$Ui.ArrangeStatus.Add_MouseEnter({if($Ui.ArrangeTip){$Ui.ArrangeTip.SetToolTip($Ui.ArrangeStatus,[string]$Ui.ArrangeStatus.Text)}})}
-}
-function Get-LauncherWindowListing {
-    param($Settings)
-    return (Get-LauncherBatchNativeListing $Settings)
 }
 function New-LauncherResetDialog {
     param([int]$Count=20)
@@ -960,7 +966,7 @@ function Restore-LauncherLaunchChoices {
         elseif($Ui.PendingEmulatorGroup -lt $Ui.ServerGroup.Items.Count){$Ui.ServerGroup.SelectedIndex=$Ui.PendingEmulatorGroup;$Ui.PendingEmulatorGroup=$null}
     }finally{$Ui.RestoringLaunchChoices=$false}
 }
-function Assert-LauncherVpnOnlyDataRecoverySafe {}
+
 function Test-LauncherUiVpnOnly {
     return ($Ui.LaunchMode -and $Ui.LaunchMode.SelectedIndex -eq 1)
 }
@@ -1093,20 +1099,7 @@ function Test-LauncherPiaUiReady {
     $country=[string]$Ui.PiaGroup.SelectedItem.Country
     return (@($Ui.PiaCachedGroups|Where-Object{$_.Country -ceq $country -and @($_.Locations|Where-Object{-not $_.Offline}).Count -gt 0}).Count -eq 1)
 }
-function Wait-LauncherPiaUi {
-    param([scriptblock]$Condition,[datetime]$Deadline,[string]$Stage)
-    while((Get-LauncherVpnTime) -lt $Deadline){
-        Assert-PoolSetupTurn
-        if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped while waiting for PIA.')}
-        try{$screen=Get-LauncherPiaUi $Deadline;if(& $Condition $screen){return $screen}}
-        catch [System.Management.Automation.PipelineStoppedException]{throw}
-        catch [OperationCanceledException]{throw}
-        catch [TimeoutException]{}
-        $remaining=[int][math]::Ceiling(($Deadline-(Get-LauncherVpnTime)).TotalSeconds)
-        if($remaining -gt 0){Wait-FlowPause ([math]::Min([int]$Config.VpnPollInterval,$remaining))}
-    }
-    throw [TimeoutException]::new("PIA timed out: $Stage.")
-}
+
 function Test-LauncherPiaNodeId {
     param($Node,[string]$Id)
     return $Node.GetAttribute('resource-id').EndsWith($Id,[StringComparison]::Ordinal)
@@ -1167,15 +1160,7 @@ function Open-LauncherPia {
     $result=Invoke-NoRootNative @('runapp','--index',"$InstanceIndex",'--packagename','com.privateinternetaccess.android') ([int]$Config.CommandTimeout)
     if(-not $result.Success){throw [TimeoutException]::new('PIA opening command did not complete. Retrying through normal recovery.')}
 }
-function Get-LauncherRequiredApps {
-    if(Test-LauncherRunningGameApp){
-        Set-LauncherPiaAssumedReady
-        if($Config.LauncherVpnOnly){return @()}
-        return @($Config.GamePackages)
-    }
-    if($Config.LauncherVpnOnly){return @('com.privateinternetaccess.android')}
-    return @($Config.GamePackages)+@('com.privateinternetaccess.android')
-}
+
 function Read-LauncherPiaGroups {
     param($Settings=$Config)
     $path=Get-LauncherPiaCachePath $Settings
@@ -1404,10 +1389,7 @@ function Test-LauncherPiaProtected {
     param($Screen,[string]$Location)
     return (Get-LauncherPiaColor $Screen) -ceq 'Green'
 }
-function Get-LauncherPiaPowerState {
-    param($Screen)
-    switch(Get-LauncherPiaColor $Screen){'Green'{return 'Active'};'Yellow'{return 'Active'};'Red'{return 'Off'};default{return 'Unknown'}}
-}
+
 function Get-LauncherPiaScreenshotColor {
     param([datetime]$Deadline=[datetime]::MaxValue)
     Assert-PoolSetupTurn
@@ -1557,15 +1539,8 @@ function Get-LauncherPiaUi {
     try{[xml]$ui=$output.Substring($start,$end+12-$start)}catch{throw [TimeoutException]::new('PIA returned invalid location elements.')}
     return $ui
 }
-function Get-LauncherPiaPowerButton {
-    param($Screen)
-    return @(Get-LauncherPiaNodes $Screen|Where-Object{(Test-LauncherPiaNodeId $_ ':ConnectionScreen:connection_button') -or $_.GetAttribute('content-desc') -match '(?i)Toggle connection button\s*:'})|Select-Object -First 1
-}
-function Test-LauncherPiaText {
-    param($Screen,[string]$Text)
-    foreach($node in @(Get-LauncherPiaNodes $Screen)){if($node.GetAttribute('text').Trim() -ceq $Text){return $true}}
-    return $false
-}
+
+
 function Get-LauncherPiaLocationClaimPath {
     param($Settings=$Config)
     return (Join-Path (Get-LauncherConfigRoot $Settings.ConfigFilePath) 'restore\pia-location-claims.json')
@@ -1573,26 +1548,7 @@ function Get-LauncherPiaLocationClaimPath {
 function Hide-LauncherPia {
     $null=Invoke-LauncherPiaNative 'shell input keyevent 3'
 }
-function Wait-LauncherPiaOff {
-    param($Screen,[datetime]$Deadline)
-    while((Get-LauncherVpnTime) -lt $Deadline){
-        Assert-PoolSetupTurn
-        if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped while turning PIA off.')}
-        $state=Get-LauncherPiaPowerState $Screen
-        if($state -eq 'Off'){return}
-        if($state -eq 'Active'){
-            Write-FlowStatus 'Turning PIA off before choosing a location.' -Key PiaDisconnect -Emulator
-            try{Invoke-LauncherPiaAction disconnect -Deadline $Deadline}
-            catch [System.Management.Automation.PipelineStoppedException]{throw}
-            catch [OperationCanceledException]{throw}
-            catch [TimeoutException]{}
-        }
-        $remaining=[int][math]::Ceiling(($Deadline-(Get-LauncherVpnTime)).TotalSeconds)
-        if($remaining -gt 0){Wait-FlowPause ([math]::Min([int]$Config.VpnPollInterval,$remaining))}
-        try{$Screen=Get-LauncherPiaVisualUi $Deadline}catch [TimeoutException]{$Screen=[xml]'<hierarchy foreground="" vpn-color="Unknown"></hierarchy>'}
-    }
-    throw [TimeoutException]::new('PIA timed out: waiting for PIA to turn off.')
-}
+
 function Read-LauncherPiaPreferences {
     param([string]$Source)
     Initialize-OfflineDiskNative
@@ -1722,17 +1678,7 @@ function Initialize-LauncherPiaReader {
     $failure=[TimeoutException]::new('PIA controls are not ready: Android did not confirm the UI reader checksum after two transfers.')
     $failure.Data['PiaReaderUnavailable']=$true;throw $failure
 }
-function Test-LauncherPiaLocation {
-    param($Screen,[string]$Location)
-    if($Location -and -not (Test-LauncherPiaText $Screen $Location)){
-        $locationFound=$false
-        foreach($node in @(Get-LauncherPiaNodes $Screen)){
-            if($node.GetAttribute('content-desc').Trim() -cmatch ('(?:^|:\s*)'+[regex]::Escape($Location)+'\s*$')){$locationFound=$true;break}
-        }
-        if(-not $locationFound){return $false}
-    }
-    return $true
-}
+
 function Save-LauncherPiaGroupSelection {
     if($Ui.LoadingPiaGroups -or -not $Ui.PiaGroup.SelectedItem -or (Test-LauncherRunning $Ui.Directory)){return}
     $country=[string]$Ui.PiaGroup.SelectedItem.Country
@@ -1823,16 +1769,7 @@ function ConvertTo-LauncherPiaGroups {
     if(-not $groups.Count){throw 'PIA has no cached US group with at least five locations.'}
     return $groups
 }
-function Test-LauncherPiaConnectPrompt {
-    param($Screen)
-    $title=$false;$button=$false
-    foreach($node in @(Get-LauncherPiaNodes $Screen)){
-        $text=$node.GetAttribute('text').Trim()
-        if($text -ieq 'Changing Location?'){$title=$true}
-        if($text -ieq 'CONNECT' -and $node.GetAttribute('enabled') -cne 'false'){$button=$true}
-    }
-    return $title -and $button
-}
+
 function Test-LauncherPiaId {
     param($Screen,[string]$Id)
     foreach($node in @(Get-LauncherPiaNodes $Screen)){if(Test-LauncherPiaNodeId $node $Id){return $true}}
@@ -1988,10 +1925,7 @@ function Invoke-LauncherSdReplacement {
         return @{Count=$journal.Rows.Count;Backups=@($journal.Backups).Count}
     }finally{if($sourceLock){$sourceLock.Dispose()};for($i=$mutexes.Count-1;$i -ge 0;$i--){if($held[$i]){$mutexes[$i].ReleaseMutex()};$mutexes[$i].Dispose()}}
 }
-function Set-LauncherSdBackupFile {
-    param([string]$Stage,[string]$Target)
-    [IO.File]::Replace($Stage,$Target,[NullString]::Value)
-}
+
 function Update-LauncherUiSdReplacement {
     $task=$Ui.SdTask
     if($task -and -not $task.Completing){
@@ -2081,27 +2015,7 @@ function Get-LauncherBatchUiSettings {
     $settings.RestoreStateDirectory=Join-Path (Get-LauncherConfigRoot $Ui.ConfigPath) ('restore\'+$digest)
     return $settings
 }
-function Get-LauncherGroupWindowLayoutPlan {
-    param([object[]]$Windows,$WorkArea,[int[]]$GroupIds=@())
-    if(-not $Windows.Count){return @()}
-    $ids=if($GroupIds.Count){@($GroupIds|Sort-Object -Unique)}else{@($Windows|ForEach-Object{[int]$_.Id}|Sort-Object -Unique)}
-    $visible=@{};foreach($window in $Windows){$visible[[int]$window.Id]=$window}
-    $rows=[math]::Min(2,$ids.Count)
-    $topCount=[int][math]::Ceiling($ids.Count/2.0);$index=0
-    $width=[int][math]::Floor($WorkArea.Width/[double]$topCount)
-    $height=[int][math]::Floor($WorkArea.Height/[double]$rows)
-    if($width -le 32 -or $height -le 36){throw 'The selected group has too many windows to fit on this screen.'}
-    foreach($window in $Windows){if($width -lt [int]$window.MinWidth -or $height -lt [int]$window.MinHeight){throw 'This group cannot fit in two rows at LDPlayer''s minimum window size. Use fewer emulators in the group.'}}
-    for($row=0;$row -lt $rows;$row++){
-        $count=if($row -eq 0){$topCount}else{$ids.Count-$topCount}
-        $top=$row*$height
-        for($column=0;$column -lt $count;$column++){
-            $id=[int]$ids[$index++];$left=$column*$width
-            if(-not $visible.ContainsKey($id)){continue};$window=$visible[$id]
-            [pscustomobject]@{Id=[int]$window.Id;Handle=$window.Handle;ProcessId=$window.ProcessId;X=([int]$WorkArea.Left+$left);Y=([int]$WorkArea.Top+$top);Width=$width;Height=$height}
-        }
-    }
-}
+
 function Get-AllLauncherPendingDataReplacements {
     param($Settings)
     $folder=(Get-LauncherRecoveryPaths $Settings).State
@@ -2200,11 +2114,7 @@ function Set-LauncherLdConfigFile {
     }finally{if([IO.File]::Exists($temporary)){[IO.File]::Delete($temporary)}}
 }
 
-function Apply-LauncherBackupConfig {
-    param($Settings,[int]$Id)
-    if($Id -le 0){throw 'Backup settings cannot be applied to template 0.'}
-    Apply-LauncherInstanceConfig $Settings $Id 'leidian0-template-1.config' -BeforeBackup
-}
+
 
 function Assert-LauncherInstanceConfigClosed {
     param($Settings,[int]$Id,[switch]$InventoryOnly)
@@ -3404,22 +3314,7 @@ function Get-LauncherImportNativeInventory {
     }
     return $map
 }
-function Repair-LauncherImportFilesystemCopy {
-    param([string]$Tools,[string]$Partition,[string]$Work,[string]$StopPath,[string]$Step,[ref]$WasRepaired)
-    $checker=Join-Path $Tools 'e2fsck.exe';$log=Join-Path $Work 'filesystem-check.log'
-    Write-LauncherImportPhase ($Step+': checking filesystem')
-    $check=Invoke-LauncherOfflineTool $checker @('-p','-f',$Partition) $Work $StopPath
-    [IO.File]::AppendAllText($log,("$Step : automatic check (exit $($check.ExitCode))`r`n"+$check.Output+$check.Error+"`r`n"),[Text.UTF8Encoding]::new($false))
-    if($check.ExitCode -notin @(0,1,2)){
-        throw (Get-LauncherOfflineToolError $check ($Step+' could not be repaired on its temporary copy. Original LDPlayer 0 and export were not modified.'))
-    }
-    if($check.ExitCode){Write-Host ($Step+': repaired the temporary filesystem copy; verifying it before continuing.')}
-    $verify=Invoke-LauncherOfflineTool $checker @('-n','-f',$Partition) $Work $StopPath
-    [IO.File]::AppendAllText($log,("$Step : read-only verification (exit $($verify.ExitCode))`r`n"+$verify.Output+$verify.Error+"`r`n"),[Text.UTF8Encoding]::new($false))
-    $uncorrected=($verify.Output+$verify.Error) -match '(?im)(?:\?\s*no\s*$|WARNING:\s*Filesystem still has errors|UNEXPECTED INCONSISTENCY|unsupported (?:feature|filesystem))'
-    if($verify.ExitCode -ne 0 -or $uncorrected){throw (Get-LauncherOfflineToolError $verify ($Step+' did not pass verification after temporary-copy repair. Original LDPlayer 0 and export were not modified.'))}
-    if($WasRepaired){$WasRepaired.Value=[bool]($check.ExitCode -ne 0 -or ($check.Output+$check.Error) -match '(?i)recovering journal|filesystem was modified|file system was modified')}
-}
+
 function Assert-LauncherAppDataInstancesClosed {
     param($Settings,[string]$Action='continuing')
     $Config=$Settings;$Config.ImportOfflineActive=$true
@@ -3429,10 +3324,7 @@ function Assert-LauncherAppDataInstancesClosed {
     $running=@($inventory.Keys|Where-Object{$inventory[$_].Running}|Sort-Object)
     if($running.Count){throw ("Close all running LDPlayer instances before $Action. Running IDs: "+($running -join ', ')+'. No import/export files were changed.')}
 }
-function Initialize-LauncherAppExportNative {
-    if('LauncherAppExportResult' -as [type]){return}
-    throw 'The app-data exporter is unavailable. Reopen the updated launcher.'
-}
+
 function Invoke-LauncherOfflineTool {
     param([string]$File,[string[]]$Arguments,[string]$Directory,[string]$StopPath,[int]$Timeout=300)
     $info=[Diagnostics.ProcessStartInfo]::new();$info.FileName=$File;$info.Arguments=(@($Arguments|ForEach-Object{ConvertTo-NativeArgument $_}) -join ' ')
@@ -3528,7 +3420,7 @@ function Get-EmulatorPoolMonitorCandidates {
     param($Records,[datetime]$Now=[datetime]::UtcNow)
     $eligible=@($Records|Where-Object{-not $_.BusyRole -and $_.Status -ne 'NeedsSetup' -and $_.NextCheckAt -le $Now}|Sort-Object {[int]$_.Id})
     $replacements=@($eligible|Where-Object{Test-EmulatorPoolReplacementQueued $_})
-    if($replacements.Count){return $replacements}
+    
     return $eligible
 }
 function Get-AdbTransportFailure {
@@ -5117,7 +5009,7 @@ function ConvertFrom-AppDataAccountPreferences {
 
 
 
-function Save-AppDataAccountFiles {}
+
 
 
 function Start-NoRootBaseEmulator {
@@ -6278,10 +6170,9 @@ public static class LauncherEmulatorWindowLayout {
  [StructLayout(LayoutKind.Sequential)] public struct Rect { public int Left,Top,Right,Bottom; }
  [StructLayout(LayoutKind.Sequential)] struct Placement { public int Length,Flags,Show; public int MinX,MinY,MaxX,MaxY; public Rect Normal; }
  [StructLayout(LayoutKind.Sequential)] struct Point {public int X,Y;}
- [StructLayout(LayoutKind.Sequential)] struct MinMax {public Point Reserved,MaxSize,MaxPosition,MinTrack,MaxTrack;}
  [StructLayout(LayoutKind.Sequential,CharSet=CharSet.Unicode)] struct MonitorInfo {public int Size;public Rect Monitor,Work;public uint Flags;[MarshalAs(UnmanagedType.ByValTStr,SizeConst=32)]public string Device;}
  [StructLayout(LayoutKind.Explicit,Size=220)] struct DisplayMode {[FieldOffset(68)]public ushort Size;[FieldOffset(76)]public int X;[FieldOffset(80)]public int Y;[FieldOffset(172)]public uint Width;[FieldOffset(176)]public uint Height;}
- public sealed class Geometry { public int Width,Height,ChromeWidth,ChromeHeight,MinWidth,MinHeight,ScalePercent; }
+ public sealed class Geometry { public int Width,Height,ChromeWidth,ChromeHeight,ScalePercent; }
  public sealed class DpiScope : IDisposable {
   IntPtr previous;public bool Physical {get;private set;}
   internal bool Applied {get{return previous!=IntPtr.Zero;}}
@@ -6300,7 +6191,6 @@ public static class LauncherEmulatorWindowLayout {
  [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h,out Rect r);
  [DllImport("user32.dll",SetLastError=true)] static extern bool SystemParametersInfo(uint a,uint p,out Rect r,uint f);
  [DllImport("user32.dll",SetLastError=true)] static extern bool SetWindowPos(IntPtr h,IntPtr after,int x,int y,int w,int height,uint flags);
- [DllImport("user32.dll",SetLastError=true)] static extern IntPtr SendMessageTimeout(IntPtr h,uint message,IntPtr w,ref MinMax info,uint flags,uint timeout,out IntPtr result);
  [DllImport("user32.dll")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
  [DllImport("user32.dll")] static extern IntPtr MonitorFromWindow(IntPtr window,uint flags);
  [DllImport("user32.dll")] static extern IntPtr MonitorFromPoint(Point point,uint flags);
@@ -6361,10 +6251,7 @@ public static class LauncherEmulatorWindowLayout {
   else if(!GetWindowRect(h,out outer))return null;
   int width=outer.Right-outer.Left,height=outer.Bottom-outer.Top;if(width<=0||height<=0)return null;
   int displayScale=MonitorScale(MonitorFromWindow(h,2)),callerScale=scope.Physical||Awareness(0)!=0?100:displayScale;
-  int targetScale=Awareness(pid)==0?displayScale:100;
   var g=new Geometry {Width=width,Height=height,ChromeWidth=ConvertPixelUnits(32,displayScale,callerScale),ChromeHeight=ConvertPixelUnits(36,displayScale,callerScale),ScalePercent=displayScale};Rect inner;
-  var limits=new MinMax();IntPtr ignored;
-  if(SendMessageTimeout(h,0x24,IntPtr.Zero,ref limits,2,200,out ignored)!=IntPtr.Zero){g.MinWidth=ConvertPixelUnits(limits.MinTrack.X,targetScale,callerScale);g.MinHeight=ConvertPixelUnits(limits.MinTrack.Y,targetScale,callerScale);}
   if(!IsIconic(h)&&renderer!=0&&renderer!=handle&&IsWindow(new IntPtr(renderer))&&GetWindowRect(new IntPtr(renderer),out inner)) {
    int w=inner.Right-inner.Left,hgt=inner.Bottom-inner.Top;
    if(w>0&&hgt>0&&w<=width&&hgt<=height){int cap=ConvertPixelUnits(96,displayScale,callerScale);g.ChromeWidth=Math.Min(cap,width-w);g.ChromeHeight=Math.Min(cap,height-hgt);}
@@ -6378,7 +6265,7 @@ public static class LauncherEmulatorWindowLayout {
   for(int attempt=0;attempt<3;attempt++) {
    if(!Owned(h,pid))return false;
    if(IsIconic(h)||IsZoomed(h))ShowWindowAsync(h,9);
-   if(!SetWindowPos(h,IntPtr.Zero,x,y,width,height,0x4000|0x0010|0x0004|0x0200)){
+   if(!SetWindowPos(h,IntPtr.Zero,x,y,width,height,0x4000|0x0010|0x0004|0x0200|0x0400)){
     int error=Marshal.GetLastWin32Error();
     if(error==5)throw new InvalidOperationException("Windows blocked window access. Run launcher and LDPlayer with the same administrator permissions.");
     throw new System.ComponentModel.Win32Exception(error,"Windows could not move the emulator window");
@@ -6437,40 +6324,26 @@ function Get-EmulatorWindowLayoutPlan {
     param([object[]]$Windows,[int]$Columns,$WorkArea)
     if($Columns -lt 1 -or $Columns -gt 50){throw 'InstancesPerRow must be a whole number from 1 to 50.'}
     if(-not $Windows.Count){return @()}
-    $ordered=@($Windows|Sort-Object {[int]$_.Id});$gap=2
-    $minWidth=1;$minHeight=1
-    foreach($window in $ordered){$minWidth=[math]::Max($minWidth,[int]$window.MinWidth);$minHeight=[math]::Max($minHeight,[int]$window.MinHeight)}
-    $fit=[int][math]::Floor(($WorkArea.Width+$gap)/[double]($minWidth+$gap))
-    if($fit -lt 1){throw 'LDPlayer minimum window width is larger than the usable screen.'}
-    if($Columns -gt $fit){$scaleNote=if($WorkArea.ScalePercent){" at $($WorkArea.ScalePercent)% Windows scaling"}else{''};$units=if($WorkArea.PhysicalPixels){'physical px'}else{'px'};$failure=[InvalidOperationException]::new("Cannot fit $Columns windows per row: available width is $($WorkArea.Width)$units$scaleNote; LDPlayer requires at least ${minWidth}$units per window. Maximum is $fit per row. Windows were not rearranged.");$failure.Data['LayoutCannotFit']=$true;throw $failure}
-    $width=[int][math]::Floor(($WorkArea.Width-($Columns-1)*$gap)/[double]$Columns)
-    $minimum=$minWidth
-    foreach($window in $ordered){$minimum=[math]::Max($minimum,[int]$window.ChromeWidth+1)}
-    if($width -lt $minimum){throw 'Too many instances per row for the usable screen width.'}
-    $rows=[int][math]::Ceiling($ordered.Count/[double]$Columns)
-    $rowSpace=[int][math]::Floor(($WorkArea.Height-($rows-1)*$gap)/[double]$rows)
-    if($rowSpace -lt $minHeight){throw "These windows cannot fit without overlap: LDPlayer requires at least ${minWidth}x${minHeight} pixels per window."}
-    $heightWidth=$width
-    foreach($window in $ordered){
-        $ratio=[double]$window.ResolutionHeight/[double]$window.ResolutionWidth
-        if($ratio -le 0){throw 'An emulator resolution is unavailable for window arrangement.'}
-        $heightWidth=[math]::Min($heightWidth,[int][math]::Floor(($rowSpace-$window.ChromeHeight)/$ratio+$window.ChromeWidth))
-    }
-    
-    
-    if($heightWidth -ge $minimum){$width=$heightWidth}
+    if($WorkArea.Width -le 0 -or $WorkArea.Height -le 0){throw 'The available screen size is unavailable.'}
+    $ordered=@($Windows|Sort-Object {[int]$_.Id});$rows=[int][math]::Ceiling($ordered.Count/[double]$Columns)
+    $gap=[math]::Max(0,[math]::Min(2,[math]::Floor(($WorkArea.Width-$Columns)/[double][math]::Max(1,$Columns-1))))
+    $rowGap=[math]::Max(0,[math]::Min(2,[math]::Floor(($WorkArea.Height-$rows)/[double][math]::Max(1,$rows-1))))
+    $rowSpace=[math]::Max(1,[int][math]::Floor(($WorkArea.Height-($rows-1)*$rowGap)/[double]$rows))
     $y=[int]$WorkArea.Top
     for($row=0;$row -lt $rows;$row++){
-        $rowHeight=0
+        $rowHeight=1
         for($column=0;$column -lt $Columns;$column++){
             $index=$row*$Columns+$column;if($index -ge $ordered.Count){break}
             $window=$ordered[$index]
-            $height=[int][math]::Ceiling(($width-$window.ChromeWidth)*([double]$window.ResolutionHeight/$window.ResolutionWidth))+$window.ChromeHeight
-            $height=[math]::Max($minHeight,$height)
-            $rowHeight=[math]::Max($rowHeight,$height)
-            [pscustomobject]@{Columns=$Columns;Id=[int]$window.Id;Handle=$window.Handle;ProcessId=$window.ProcessId;X=([int]$WorkArea.Left+$column*($width+$gap));Y=$y;Width=$width;Height=$height}
+            $left=[int][math]::Floor($column*($WorkArea.Width+$gap)/[double]$Columns)
+            $right=[int][math]::Floor(($column+1)*($WorkArea.Width+$gap)/[double]$Columns)-$gap
+            $width=[math]::Max(1,$right-$left)
+            $ratio=if($window.ResolutionWidth -gt 0 -and $window.ResolutionHeight -gt 0){[double]$window.ResolutionHeight/$window.ResolutionWidth}else{9.0/16.0}
+            $height=[int][math]::Ceiling([math]::Max(1,$width-[int]$window.ChromeWidth)*$ratio)+[int]$window.ChromeHeight
+            $height=[math]::Max(1,[math]::Min($rowSpace,$height));$rowHeight=[math]::Max($rowHeight,$height)
+            [pscustomobject]@{Columns=$Columns;Id=[int]$window.Id;Handle=$window.Handle;ProcessId=$window.ProcessId;X=([int]$WorkArea.Left+$left);Y=$y;Width=$width;Height=$height}
         }
-        $y+=$rowHeight+$gap
+        $y+=$rowHeight+$rowGap
     }
 }
 
@@ -6482,8 +6355,9 @@ function Set-EmulatorHostWindowPlacement {
 function Update-EmulatorWindowLayout {
     param($Settings,$State,[switch]$Force)
     if(-not $Force -and -not $Settings.WindowLayoutDirectory){return}
+    $columnsChanged=if($Force){$false}else{Read-LauncherLiveWindowColumns $Settings $State}
     $files=@(if($Settings.WindowLayoutDirectory){Get-ChildItem -LiteralPath $Settings.WindowLayoutDirectory -Filter 'loaded-*.json' -File})
-    if(-not $Force -and (-not $files.Count -or [datetime]::UtcNow -lt $State.NextAttempt)){return}
+    if(-not $Force -and -not $columnsChanged -and (-not $files.Count -or [datetime]::UtcNow -lt $State.NextAttempt)){return}
     $directory=if($Settings.ConfigFilePath){(Get-LauncherConfigRoot $Settings.ConfigFilePath)}else{$Settings.WindowLayoutDirectory}
     $mutex=New-Object Threading.Mutex $false,((Get-LauncherRunPaths $directory).MutexName+'-Windows');$held=$false
     try{
@@ -6497,7 +6371,7 @@ function Update-EmulatorWindowLayout {
         if($Settings.LdPlayerIds -notcontains [int]$record.Id){[IO.File]::Delete($file.FullName);continue}
         $records+=@{File=$file.FullName;Record=$record}
     }
-    if(-not $Force -and -not $records.Count){return}
+    if(-not $Force -and -not $columnsChanged -and -not $records.Count){return}
     $Config=$Settings
     $listing=Invoke-Ld -Arguments @('list2') -TimeoutSeconds ([math]::Min(10,$Settings.CommandTimeout))
     $included=$Settings.LdPlayerIds
@@ -6510,17 +6384,17 @@ function Update-EmulatorWindowLayout {
     foreach($entry in $entries){
         $geometry=Get-EmulatorHostWindowGeometry $entry
         if(-not $geometry){continue}
-        $windows+=@{Id=$entry.Id;Handle=$entry.Handle;ProcessId=$entry.ProcessId;MinWidth=$geometry.MinWidth;MinHeight=$geometry.MinHeight;ChromeWidth=$geometry.ChromeWidth;ChromeHeight=$geometry.ChromeHeight;ResolutionWidth=$entry.ResolutionWidth;ResolutionHeight=$entry.ResolutionHeight}
+        $windows+=@{Id=$entry.Id;Handle=$entry.Handle;ProcessId=$entry.ProcessId;ChromeWidth=$geometry.ChromeWidth;ChromeHeight=$geometry.ChromeHeight;ResolutionWidth=$entry.ResolutionWidth;ResolutionHeight=$entry.ResolutionHeight}
     }
     $ready=@($records|Where-Object{
         $event=$_.Record
         @($entries|Where-Object{$_.Id -eq $event.Id -and $_.ProcessId -eq $event.ProcessId -and $_.AndroidStarted}).Count -and
         @($windows|Where-Object{$_.Id -eq $event.Id -and $_.ProcessId -eq $event.ProcessId}).Count
     })
-    if(-not $Force -and -not $ready.Count){return}
+    if(-not $Force -and -not $columnsChanged -and -not $ready.Count){return}
     if(-not $Force){foreach($record in $ready){[IO.File]::Delete($record.File)}}
     $columns=10;if($Settings.InstancesPerRow){$columns=[int]$Settings.InstancesPerRow}
-    $plan=@(if($Settings.LauncherServerGroup){Get-LauncherGroupWindowLayoutPlan $windows (Get-EmulatorWindowWorkArea) $included}else{Get-EmulatorWindowLayoutPlan $windows $columns (Get-EmulatorWindowWorkArea)})
+    $plan=@(Get-EmulatorWindowLayoutPlan $windows $columns (Get-EmulatorWindowWorkArea))
     $failed=[Collections.Generic.List[string]]::new()
     foreach($placement in $plan){
         try{if(-not (Set-EmulatorHostWindowPlacement $placement)){$failed.Add("LDPlayer $($placement.Id): window closed or its process changed.")}}
@@ -6532,9 +6406,7 @@ function Update-EmulatorWindowLayout {
         $current=@($entries|Where-Object{$_.Id -eq $event.Id})|Select-Object -First 1
         if($ready -contains $record -or ($current -and $current.ProcessId -ne $event.ProcessId)){[IO.File]::Delete($record.File)}
     }
-    if($Settings.LauncherServerGroup){$top=[int][math]::Ceiling($included.Count/2.0);$bottom=$included.Count-$top;Write-Host "Arranged $($plan.Count)/$($included.Count) group windows: $top top, $bottom bottom."}else{        $usedColumns=if($plan.Count){[int]$plan[0].Columns}else{$columns}
-        $note=if($usedColumns -ne $columns){" ($columns requested; LDPlayer minimum window size requires fewer columns)"}else{''}
-        Write-Host "Arranged $($plan.Count) emulator windows, $usedColumns per row$note."}
+    Write-Host "Arranged $($plan.Count) emulator windows, $columns per row."
     if($Force){return $plan.Count}
     }finally{if($held){$mutex.ReleaseMutex()};$mutex.Dispose()}
 }
@@ -6555,15 +6427,7 @@ function Get-ScreenXml {
 
 
 
-function Tap-ScreenCenter {
-    $sizeOutput = Invoke-Android 'shell wm size'
-    $sizes = [regex]::Matches($sizeOutput, '(\d+)x(\d+)')
-    if ($sizes.Count -eq 0) { throw 'Cannot read the emulator screen size.' }
-    $size = $sizes[$sizes.Count - 1]
-    $x = [int][math]::Floor([int]$size.Groups[1].Value / 2)
-    $y = [int][math]::Floor([int]$size.Groups[2].Value / 2)
-    Invoke-Android "shell input tap $x $y" | Out-Null
-}
+
 
 function Wait-AppForeground {
     param([string]$Package, [int]$Seconds)
@@ -6584,13 +6448,7 @@ function Wait-AppForeground {
     return $false
 }
 
-function Test-AppForeground {
-    param([string]$Package)
-    $activities = Invoke-Android 'shell dumpsys -t 5 activity activities'
-    if ($activities -match 'DUMP TIMEOUT') { throw 'Android activity service is not responding.' }
-    $pattern = '(?m)(?:mResumedActivity|ResumedActivity|topResumedActivity)\s*[:=][^\r\n]*\s' + [regex]::Escape($Package) + '/'
-    return ($activities -match $pattern)
-}
+
 
 function Convert-AppWindowsToPresentation {
     param([string]$Windows,[string]$Package)
@@ -6653,38 +6511,9 @@ function Get-GameAppPresentation {
     return (Convert-AppWindowsToPresentation -Windows $windows -Package $Config.GamePackage)
 }
 
-function Assert-MonitoredAppVisible {
-    param([datetime]$Deadline=[datetime]::UtcNow.AddSeconds($Config.CommandTimeout))
-    
-    
-    $crashed=@(Get-VisibleAppCrashPackages -Deadline $Deadline)
-    if($crashed -ccontains $Config.GamePackage){return}
-    if($script:AppWindowSnapshotInstance -ne $InstanceIndex -or $script:AppWindowSnapshotTicks -le 0){return}
-    $age=([Diagnostics.Stopwatch]::GetTimestamp()-$script:AppWindowSnapshotTicks)/[double][Diagnostics.Stopwatch]::Frequency
-    if($age -gt [math]::Max(1,$Config.GameCheckInterval)){return}
-    $presentation=Convert-AppWindowsToPresentation -Windows $script:AppWindowSnapshot -Package $Config.GamePackage
-    if($presentation.State -notin @('Minimized','Background')){return}
-    
-    
-    $confirmed=Get-GameAppPresentation -Deadline $Deadline -Fresh
-    if($confirmed.State -notin @('Minimized','Background')){return}
-    Set-EmulatorLiveObservation -AppState Hidden -Package $Config.GamePackage
-    $failure=[InvalidOperationException]::new("The floating app $($Config.GamePackage) is not visible ($($confirmed.State)). Restarting the affected app if Android responds.")
-    $failure.Data['AppWindowNotVisible']=$true
-    throw $failure
-}
 
-function Get-LauncherStateWithPresentation {
-    param([string]$State,[datetime]$Deadline,[switch]$CachedOnly)
-    if($State -notin @('Home','Joining','Unknown')){return $State}
-    $maxAge=0;if($State -eq 'Home'){$maxAge=5}
-    $presentation=Get-GameAppPresentation -Deadline $Deadline -MaxAgeSeconds $maxAge -CachedOnly:$CachedOnly
-    if($null -eq $script:GameAppPresentation){$script:GameAppPresentation=@{}}
-    $script:GameAppPresentation[$Config.GamePackage]=@{LogicalState=$State;WindowState=$presentation.State}
-    if($presentation.State -in @('Minimized','Background')){return 'Minimized'}
-    if($State -eq 'Home' -and $presentation.State -eq 'Unknown'){throw (New-GameStatusReadError 'Home was logged, but its window visibility could not be confirmed. No server link was sent.')}
-    return $State
-}
+
+
 
 function Restore-GameAppWindow {
     param([datetime]$Deadline)
@@ -6709,24 +6538,7 @@ function Restore-GameAppWindow {
     throw [TimeoutException]::new('The minimized app did not become visible within its opening timeout.')
 }
 
-function Get-AndroidProcesses {
-    param([int]$TimeoutSeconds = $Config.CommandTimeout)
-    if ($script:ProcessCheckCacheTicks -gt 0) {
-        $cacheAge = ([Diagnostics.Stopwatch]::GetTimestamp() - $script:ProcessCheckCacheTicks) / [double][Diagnostics.Stopwatch]::Frequency
-        if ($cacheAge -lt 1) { return $script:ProcessCheckCache }
-    }
-    $processes = Invoke-Android 'shell ps -A -o STAT,UID,NAME' -TimeoutSeconds $TimeoutSeconds
-    $entries = New-Object 'System.Collections.Generic.List[object]'
-    foreach ($line in ($processes -split '\r?\n')) {
-        $match = [regex]::Match($line, '^\s*(\S+)\s+(\d+)\s+(\S+)\s*$')
-        if ($match.Success) {
-            $entries.Add([pscustomobject]@{ State=$match.Groups[1].Value; Uid=[int]$match.Groups[2].Value; Name=$match.Groups[3].Value })
-        }
-    }
-    $script:ProcessCheckCache = $entries.ToArray()
-    $script:ProcessCheckCacheTicks = [Diagnostics.Stopwatch]::GetTimestamp()
-    return $script:ProcessCheckCache
-}
+
 
 function New-GameStatusReadError {
     param([string]$Message,[Exception]$Cause)
@@ -6765,47 +6577,11 @@ function Invoke-GameStatusCommand {
     }
 }
 
-function New-AppPresenceReadError {
-    param([string]$Message)
-    $failure=New-GameStatusReadError $Message
-    $failure.Data['AppPresenceUnavailable']=$true
-    return $failure
-}
 
-function Get-GameAppPids {
-    param([string]$Package,[datetime]$Deadline)
-    if($Package -notmatch '^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$'){throw 'Invalid game package.'}
-    try{
-        $reply=(Invoke-GameStatusCommand -Command "shell pidof $Package" -Description 'read the game process ID' -Deadline $Deadline).Trim()
-        if($reply -match '^\d+(?:\s+\d+)*$'){return $reply}
-    }catch [InvalidOperationException]{
-        if($_.Exception.Data['GameStatusDeadlineApproaching']){throw}
-    }
-    
-    
-    $command='shell sh -c ''echo LAUNCHER_PROC_BEGIN; ps -A -o PID,NAME; r=$?; echo LAUNCHER_PROC_STATUS:$r; echo LAUNCHER_PROC_END'''
-    try{$raw=Invoke-GameStatusCommand -Command $command -Description 'confirm whether the game process exists' -Deadline $Deadline}
-    catch [InvalidOperationException]{$_.Exception.Data['AppPresenceUnavailable']=$true;throw}
-    $lines=@($raw -split '\r?\n'|ForEach-Object{$_.Trim()}|Where-Object{$_})
-    if($lines.Count -lt 5 -or $lines[0] -cne 'LAUNCHER_PROC_BEGIN' -or $lines[-1] -cne 'LAUNCHER_PROC_END' -or $lines[-2] -cne 'LAUNCHER_PROC_STATUS:0'){
-        throw (New-AppPresenceReadError 'Android process inventory was incomplete; the app was not assumed closed.')
-    }
-    $pids=New-Object 'System.Collections.Generic.List[string]';$systemSeen=$false
-    foreach($line in $lines[1..($lines.Count-3)]){
-        if($line -match '^PID\s+NAME$'){continue}
-        if($line -notmatch '^(\d+)\s+(.+?)\s*$'){throw (New-AppPresenceReadError 'Android process inventory was malformed; the app was not assumed closed.')}
-        if($Matches[2] -ceq 'system_server'){$systemSeen=$true}
-        if($Matches[2] -ceq $Package){$pids.Add($Matches[1])}
-    }
-    if(-not $systemSeen){throw (New-AppPresenceReadError 'Android process inventory did not confirm system_server; the app was not assumed closed.')}
-    return $pids.ToArray() -join ' '
-}
 
-function Test-AppRunning {
-    param([string]$Package)
-    $pids = Get-GameAppPids -Package $Package -Deadline ([datetime]::UtcNow.AddSeconds($Config.CommandTimeout))
-    return ($pids -match '^\d+(?:\s+\d+)*$')
-}
+
+
+
 
 
 
@@ -6964,15 +6740,6 @@ function Update-AppCrashObservations {
     }
 }
 
-function New-AppCrashError {
-    param([string]$Package)
-    if($script:AppCrashRestartPending){$Package=[string]$script:AppCrashRestartPending}
-    Set-EmulatorLiveObservation -AppState Crashed -Package $Package
-    $failure=[InvalidOperationException]::new("Android crash dialog is visible for $Package.")
-    $failure.Data['GamePackage']=$Package;$failure.Data['AppCrashDialog']=$true
-    if($script:AppCrashRestartPending){$failure.Data['AppCrashRestartRequired']=$true}
-    return $failure
-}
 
 
 
@@ -6980,35 +6747,8 @@ function New-AppCrashError {
 
 
 
-function Get-VisibleAppCrashPackages {
-    param([datetime]$Deadline=[datetime]::UtcNow.AddSeconds($Config.CommandTimeout))
-    Sync-AppCrashBoot -BootIdentity ([long]$script:CurrentEmulatorInstance.ProcessId)
-    $ttl=[math]::Max(1,[int]$Config.GameCheckInterval)
-    if ($script:AppCrashWindowCacheTicks -gt 0 -and $script:AppCrashWindowCacheInstance -eq $InstanceIndex) {
-        $age=([Diagnostics.Stopwatch]::GetTimestamp()-$script:AppCrashWindowCacheTicks)/[double][Diagnostics.Stopwatch]::Frequency
-        if ($age -lt $ttl) { return $script:AppCrashWindowCache }
-    }
-    $packages=@()
-    try {
-        $windows=Invoke-Android 'shell dumpsys -t 5 window windows' -TimeoutSeconds ([math]::Min(6,(Get-CommandBudget $Deadline)))
-        if ($windows -notmatch 'WINDOW MANAGER WINDOWS|mCurrentFocus=' -or $windows -match 'DUMP TIMEOUT') { throw 'Android window state is unavailable.' }
-        $script:AppWindowSnapshot=$windows;$script:AppWindowSnapshotInstance=$InstanceIndex;$script:AppWindowSnapshotTicks=[Diagnostics.Stopwatch]::GetTimestamp()
-        if (Get-FocusedAndroidAnrOwner -Windows $windows) { $null=Invoke-AndroidAnrWait -Windows $windows -Deadline $Deadline }
-        $packages=@(Get-AppCrashPackagesFromWindows -Windows $windows -Packages $Config.GamePackages)
-        Update-AppCrashObservations -Packages $packages
-        $script:AppCrashProbeUnavailable=$false
-    }
-    catch [System.Management.Automation.PipelineStoppedException] { throw }
-    catch [OperationCanceledException] { throw }
-    catch {
-        if (-not $script:AppCrashProbeUnavailable) { Write-FlowStatus 'Crash check unavailable. Will retry.' }
-        $script:AppCrashProbeUnavailable=$true
-    }
-    $script:AppCrashWindowCache=$packages
-    $script:AppCrashWindowCacheInstance=$InstanceIndex
-    $script:AppCrashWindowCacheTicks=[Diagnostics.Stopwatch]::GetTimestamp()
-    return $packages
-}
+
+
 
 
 
@@ -7054,36 +6794,7 @@ function Get-LauncherSessionState {
     return (Publish-GameAppObservation 'InGame')
 }
 
-function Test-GameConnectionErrorDialog {
-    param([datetime]$Deadline)
-    $now=[datetime]::UtcNow
-    $package=$Config.GamePackage
-    
-    
-    if ($null -eq $script:NextGameConnectionDialogProbe) { $script:NextGameConnectionDialogProbe=@{} }
-    if ($now -lt $script:NextGameConnectionDialogProbe[$package]) { return $false }
-    $probeDeadline=$now.AddSeconds([math]::Min(12,$Config.CommandTimeout))
-    if ($probeDeadline -gt $Deadline) { $probeDeadline=$Deadline }
-    if (($probeDeadline-$now).TotalSeconds -lt 3) { return $false }
-    $script:NextGameConnectionDialogProbe[$package]=$now.AddSeconds([math]::Max(1,$Config.GameCheckInterval))
-    try { $screen=Get-ScreenXml -Deadline $probeDeadline -SkipAnr }
-    catch [System.Management.Automation.PipelineStoppedException] { throw }
-    catch [OperationCanceledException] { throw }
-    catch { return $false }
-    if ($null -eq $screen) { return $false }
 
-    $labels=foreach ($node in $screen.SelectNodes('//node')) {
-        if ($node.GetAttribute('package') -cne $package -or $node.GetAttribute('visible-to-user') -eq 'false') { continue }
-        $label=$node.GetAttribute('text')
-        $description=$node.GetAttribute('content-desc')
-        if ($label) { $label }
-        if ($description -and $description -cne $label) { $description }
-    }
-    $dialogText=($labels -join ' ') -replace '\s+',' '
-    return ($dialogText -match '\bConnection Error\b' -and
-            $dialogText -match '\bthere was a problem reaching our servers\b' -and
-            $dialogText -match '\bRetry\b')
-}
 
 function Clear-GameHomeLinkTimer {
     if ($null -ne $script:GameLinkSentAt) { $script:GameLinkSentAt.Remove($Config.GamePackage) }
@@ -7173,25 +6884,7 @@ function Open-ServerLinkWithRetry {
     }
 }
 
-function Restart-DisconnectedLauncher {
-    param([string]$Reason = 'Network disconnect confirmed')
-    Ensure-SessionVpn
-    Write-FlowStatus "$Reason. Closing and reopening $($Config.GamePackage)..."
-    Invoke-Ld -Arguments @('killapp','--index',"$InstanceIndex",'--packagename',$Config.GamePackage) | Out-Null
-    Start-Sleep -Seconds $Config.LauncherRelaunchDelay
-    Clear-GameHomeLinkTimer
-    Invoke-Ld -Arguments @('runapp','--index',"$InstanceIndex",'--packagename',$Config.GamePackage) | Out-Null
-    if (-not (Wait-AppForeground -Package $Config.GamePackage -Seconds $Config.LauncherOpenTimeout)) {
-        Register-FlowStageTimeout -Stage Game
-        throw 'Launcher did not reopen within the configured opening timeout.'
-    }
-    $state = Wait-LauncherSessionState -Seconds $Config.LauncherOpenTimeout
-    if ($state -eq 'InGame') { return 'AlreadyInGame' }
-    if ($state -eq 'Joining') { return 'AlreadyJoining' }
-    if ($state -eq 'Blocked') { throw 'Launcher reported an account/access/kick error. Automatic rejoining was stopped.' }
-    if ($state -notin @('Home','Disconnected')) { throw 'Launcher reopened, but its game state could not be read. No link was sent.' }
-    return (Open-ServerLinkWithRetry)
-}
+
 
 function Test-EmulatorResponsive {
     param($InstanceInfo = $null,[int]$TimeoutSeconds=10)
@@ -7220,18 +6913,7 @@ function Test-EmulatorResponsive {
 
 
 
-function Protect-AppDataFile {
-    param([string]$Path)
-    $file=[IO.FileInfo]::new($Path)
-    $section=[Security.AccessControl.AccessControlSections]::Access
-    if($PSVersionTable.PSVersion.Major -ge 6){$security=[IO.FileSystemAclExtensions]::GetAccessControl($file,$section)}
-    else{$security=$file.GetAccessControl($section)}
-    $user=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-    $security.SetSecurityDescriptorSddlForm("D:P(A;;FA;;;$user)(A;;FA;;;SY)(A;;FA;;;BA)",$section)
-    
-    if($PSVersionTable.PSVersion.Major -ge 6){[IO.FileSystemAclExtensions]::SetAccessControl($file,$security)}
-    else{$file.SetAccessControl($security)}
-}
+
 
 
 
@@ -7400,28 +7082,9 @@ function Flush-ReplacementFile {
     try{$stream.Flush($true)}finally{$stream.Dispose()}
 }
 
-function Test-ReplacementDiskFile {
-    param([string]$Path,[long]$Length,[string[]]$Uuids)
-    try{return ([IO.File]::Exists($Path) -and (Get-Item -LiteralPath $Path).Length -eq $Length -and (Get-TemplateDiskDescriptor $Path).Uuid -in $Uuids)}catch{return $false}
-}
 
-function Copy-ReplacementDiskFile {
-    param([string]$Source,[string]$Target,[long]$Length,[string]$SourceUuid,[string]$TargetUuid,[string]$Parent)
-    foreach($path in @($Source,$Target)){Assert-LauncherManagedPath $path $Parent}
-    
-    
-    if(Test-ReplacementDiskFile $Target $Length @($SourceUuid,$TargetUuid)){return}
-    if(-not (Test-ReplacementDiskFile $Source $Length @($SourceUuid))){throw "Replacement source disk is missing or changed: $Source. Retrying this step with the same ID; surviving files were kept."}
-    $temporary=$Target+'.copy.tmp';Assert-LauncherManagedPath $temporary $Parent
-    $sourceLock=[IO.File]::Open($Source,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
-    try{
-        if([IO.File]::Exists($temporary)){[IO.File]::Delete($temporary)}
-        [IO.File]::Copy($Source,$temporary,$false)
-        if(-not (Test-ReplacementDiskFile $temporary $Length @($SourceUuid))){throw 'Replacement disk copy did not verify. Its source was kept.'}
-        Flush-ReplacementFile $temporary
-        if([IO.File]::Exists($Target)){[IO.File]::Replace($temporary,$Target,[NullString]::Value)}else{[IO.File]::Move($temporary,$Target)}
-    }finally{$sourceLock.Dispose()}
-}
+
+
 
 
 
@@ -7436,151 +7099,27 @@ function Assert-LauncherManagedPath {
     }
 }
 
-function Restore-ReassignedAppDataMigration {
-    param($Settings,$Journal,[int]$PreviousId)
-    $root=Get-GameAppDataRoot $Settings;$from=Join-Path $root "$PreviousId";$to=Join-Path $root "$($Journal.OldId)"
-    foreach($path in @($from,$to)){Assert-LauncherManagedPath $path $root}
-    $marker=Join-Path $from 'handoff.json'
-    if([IO.File]::Exists($marker) -and (ConvertFrom-Json ([IO.File]::ReadAllText($marker))).Token -ceq $Journal.Token){
-        if([IO.Directory]::Exists($to)){throw 'Both source and reassigned app-data folders exist. Neither was overwritten.'}
-                [IO.Directory]::Move($from,$to)
-        $path=Join-Path $to 'manifest.json';$entry=ConvertFrom-Json ([IO.File]::ReadAllText($path));$entry.OwnerId=[int]$Journal.OldId;Write-TemplateStageManifest $path $entry
-        foreach($package in $Settings.GamePackages){$accountPath=Join-Path $to "$package\account.json";$account=ConvertFrom-Json ([IO.File]::ReadAllText($accountPath));$account.emulatorId=[int]$Journal.OldId;Write-TemplateStageManifest $accountPath $account}
-        $Journal|Add-Member NoteProperty BackupDirectory $to -Force
-    }
-}
-
-
-
-function Get-ClosedInstanceVmSource {
-    param($Settings,[int]$Id,[switch]$TemplateData)
-    $vms=Join-Path $Settings.LdPlayerInstallPath 'vms';$old=Join-Path $vms "leidian$Id"
-    foreach($name in @('leidian.vbox','leidian.vbox-prev','.joiner-recovered.vbox')){
-        $path=Join-Path $old $name;Assert-LauncherManagedPath $path $vms
-        if([IO.File]::Exists($path)){return $path}
-    }
-    
-    
-    
-    Assert-MovedInstanceSourceClosed $Settings $Id
-    if($Id -eq 0){throw 'LDPlayer 0 has no VM registration file in its installation folder. Open LDPlayer 0 once to let LDPlayer generate it, then close it before using it as the template.'}
-    $template=Get-LauncherTemplateFiles $Settings
-    $xml=[xml]::new();$xml.XmlResolver=$null;$xml.PreserveWhitespace=$true;$xml.Load($template.VmFile)
-    $machine=$xml.SelectSingleNode('//*[local-name()="Machine"]');$data=$xml.SelectSingleNode('//*[local-name()="HardDisk" and @location="data.vmdk"]')
-    if(-not $machine -or $machine.name -cne 'leidian0' -or -not $data -or $data.type -cne 'Normal'){throw 'The fallback VM registration template is unsupported.'}
-    $configPath=Join-Path $vms "config\leidian$Id.config";Assert-LauncherManagedPath $configPath $vms
-    $configuration=ConvertFrom-Json ([IO.File]::ReadAllText($configPath))
-    $fromUuid=$data.uuid.Trim('{}')
-    $dataUuid=if($TemplateData){Get-TemplateTargetUuid $fromUuid 0 $Id}else{(Get-TemplateDiskDescriptor (Join-Path $old 'data.vmdk')).Uuid}
-    if($dataUuid -notmatch '^[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$'){throw 'The affected data disk has no valid host UUID; registration was not guessed.'}
-    $machine.SetAttribute('name',"leidian$Id");$machine.SetAttribute('uuid',('{'+(Get-TemplateTargetUuid $machine.uuid.Trim('{}') 0 $Id)+'}'))
-    $data.SetAttribute('uuid',"{$dataUuid}")
-    foreach($image in $xml.SelectNodes('//*[local-name()="Image"]')){if($image.uuid.Trim('{}') -ieq $fromUuid){$image.SetAttribute('uuid',"{$dataUuid}")}}
-    foreach($field in @(@('advancedSettings.cpuCount','CPU','count',1,128),@('advancedSettings.memorySize','Memory','RAMSize',64,131072))){
-        $number=0;$node=$machine.SelectSingleNode('.//*[local-name()="'+$field[1]+'"]')
-        if($node -and [int]::TryParse([string]$configuration.($field[0]),[ref]$number) -and $number -ge $field[3] -and $number -le $field[4]){$node.SetAttribute($field[2],[string]$number)}
-    }
-    $mac=([string]$configuration.'propertySettings.macAddress') -replace '[:-]',''
-    $adapter=$machine.SelectSingleNode('.//*[local-name()="Adapter" and @slot="0"]')
-    if($adapter -and $mac -match '^[a-fA-F0-9]{12}$'){$adapter.SetAttribute('MACAddress',$mac.ToUpperInvariant())}
-    $path=Join-Path $old '.joiner-recovered.vbox';$temporary=$path+'.'+[guid]::NewGuid().ToString('N')+'.tmp'
-    try{
-        [IO.File]::WriteAllText($temporary,$xml.OuterXml,[Text.UTF8Encoding]::new($false))
-        Assert-MovedInstanceSourceClosed $Settings $Id
-        [IO.File]::Move($temporary,$path)
-    }finally{if([IO.File]::Exists($temporary)){[IO.File]::Delete($temporary)}}
-    Write-FlowStatus "Runtime VM registration was absent after shutdown. Rebuilt metadata for instance $Id; its app data and original configuration were kept."
-    return $path
-}
 
 
 
 
 
-function Assert-MovedInstanceSourceClosed {
-    param($Settings,[int]$OldId)
-    
-    
-    $inventory=Get-BootInventory $Settings
-    if($inventory.ContainsKey($OldId) -and ($inventory[$OldId].ProcessId -gt 0 -or $inventory[$OldId].AndroidStarted)){throw 'The source emulator is running. Moving and installation were postponed.'}
-}
 
 
 
-function Copy-ReplacementTemplateData {
-    param($Settings,$Journal)
-    $vms=Join-Path $Settings.LdPlayerInstallPath 'vms'
-    $source=if($Journal.TemplateDataPath){[string]$Journal.TemplateDataPath}else{Join-Path $vms 'leidian0\data.vmdk'};$target=Join-Path $Journal.Stage 'payload\data.vmdk'
-    $temporary=Join-Path $Journal.Stage ('data-copy-'+$Journal.Token+'.tmp')
-    foreach($path in @($target,$temporary)){Assert-LauncherManagedPath $path $vms}
-    if(Test-ReplacementDiskFile $target $Journal.DataLength @($Journal.SourceDataUuid,$Journal.DataUuid)){return}
-    $template=Get-LauncherTemplateFiles $Settings
-    if([IO.Path]::GetFullPath($source) -ine [IO.Path]::GetFullPath($template.DataFile)){throw 'The recorded template data path does not match installed LDPlayer 0. The recovery journal and emulator files were kept.'}
-    $null=Resolve-LauncherRecoverySource -Settings $Settings -CheckClosed
-    $sourceLock=[IO.File]::Open($source,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
-    try{
-        $sourceFile=Get-Item -LiteralPath $source
-        if($sourceFile.Length -ne $Journal.DataLength -or $sourceFile.LastWriteTimeUtc.Ticks -ne $Journal.TemplateDataWriteTicks -or (Get-TemplateDiskDescriptor $source).Uuid -ine $Journal.SourceDataUuid){throw 'Template 0 data changed during recovery. Its disk and the old emulator data were kept.'}
-        
-        
-        if([IO.File]::Exists($temporary)){[IO.File]::Delete($temporary)}
-        [IO.File]::Copy($source,$temporary,$false)
-        if((Get-Item -LiteralPath $temporary).Length -ne $Journal.DataLength -or (Get-TemplateDiskDescriptor $temporary).Uuid -ine $Journal.SourceDataUuid){throw 'The copied template data disk could not be verified. The old data was kept.'}
-        Flush-ReplacementFile $temporary
-        $null=Resolve-LauncherRecoverySource -Settings $Settings -CheckClosed
-        if([IO.File]::Exists($target)){[IO.File]::Replace($temporary,$target,[NullString]::Value)}else{[IO.File]::Move($temporary,$target)}
-    }finally{$sourceLock.Dispose()}
-}
-
-function Complete-TemplateDataReplacementCleanup {
-    param($Settings,$Journal,[string]$JournalPath)
-    $vms=Join-Path $Settings.LdPlayerInstallPath 'vms'
-    if($Journal.DataSource -cne 'Template0' -or $Journal.OldId -le 0 -or $Journal.NewId -le $Journal.OldId -or $Journal.Phase -ne 'Installed'){throw 'Fresh-data cleanup does not match an installed replacement.'}
-    $oldData=Join-Path $vms "leidian$($Journal.OldId)\data.vmdk"
-    $newData=Join-Path $vms "leidian$($Journal.NewId)\data.vmdk"
-    foreach($path in @($oldData,$newData)){Assert-LauncherManagedPath $path $vms}
-    Assert-MovedInstanceSourceClosed $Settings $Journal.OldId
-    $target=Get-RestoreTargetInfo -Id $Journal.NewId
-    if($target.Name -cne "LDPlayer-$($Journal.NewId)" -or -not [IO.File]::Exists($newData) -or ($target.Running -and -not $Journal.TargetRunningVerified)){throw 'The new emulator data disk was not confirmed. The old data was not deleted.'}
-    if(-not $target.Running -and ((Get-Item -LiteralPath $newData).Length -ne $Journal.DataLength -or (Get-TemplateDiskDescriptor $newData).Uuid -ine $Journal.DataUuid)){throw 'The new emulator data disk was not confirmed. The old data was not deleted.'}
-    
-    
-    $marker=Join-Path $Settings.RestoreStateDirectory "template-accounts-$($Journal.NewId).json"
-    if([IO.File]::Exists($marker)){
-        $pending=ConvertFrom-Json ([IO.File]::ReadAllText($marker))
-        if($pending.Token -cne $Journal.Token -or $pending.TargetIndex -ne $Journal.NewId){throw 'A different copied-account cleanup already owns the new ID.'}
-    }elseif(-not $target.Running){Write-TemplateStageManifest $marker @{TargetIndex=$Journal.NewId;SourceIndex=0;Token=$Journal.Token;Packages=@($Settings.GamePackages);Cleared=@()}}
-    
-    
-    $Journal|Add-Member NoteProperty OldDataDeleted (-not [IO.File]::Exists($oldData)) -Force
-    Write-TemplateStageManifest $JournalPath $Journal
-}
 
 
 
-function Complete-CopiedInstanceSourceCleanup {
-    param($Settings,$Journal,[string]$JournalPath)
-    $vms=Join-Path $Settings.LdPlayerInstallPath 'vms'
-    $old=Join-Path $vms "leidian$($Journal.OldId)";$target=Join-Path $vms "leidian$($Journal.NewId)"
-    $oldConfig=Join-Path $vms "config\leidian$($Journal.OldId).config"
-    if($Journal.OldId -le 0 -or $Journal.NewId -le $Journal.OldId){throw 'Source cleanup has no verified replacement ownership record.'}
-    foreach($path in @($old,$target,$oldConfig)){Assert-LauncherManagedPath $path $vms}
-    Assert-MovedInstanceSourceClosed $Settings $Journal.OldId
-    $current=Get-RestoreTargetInfo -Id $Journal.NewId
-    if($current.Name -cne "LDPlayer-$($Journal.NewId)" -or ($current.Running -and -not $Journal.TargetRunningVerified)){throw 'The replacement ownership must be verified before source cleanup.'}
-    if(-not $current.Running){
-    $vm=Join-Path $target 'leidian.vbox';$newConfig=Join-Path $vms "config\leidian$($Journal.NewId).config"
-    foreach($path in @($vm,$newConfig)){Assert-LauncherManagedPath $path $vms}
-    if(-not [IO.File]::Exists($vm) -or -not [IO.File]::Exists($newConfig) -or [IO.File]::ReadAllText($vm) -cne $Journal.PreparedVmText -or [IO.File]::ReadAllText($newConfig) -cne $Journal.PreparedConfigText){throw 'The replacement VM/config could not be verified. The old emulator was kept.'}
-    foreach($disk in @(@('data.vmdk',$Journal.DataLength,$Journal.DataUuid),@('sdcard.vmdk',$Journal.SdLength,$Journal.SdUuid))){
-        $path=Join-Path $target $disk[0]
-        if(-not [IO.File]::Exists($path) -or (Get-Item -LiteralPath $path).Length -ne $disk[1] -or (Get-TemplateDiskDescriptor $path).Uuid -ine $disk[2]){throw 'The replacement disk could not be verified. The old emulator was kept.'}
-    }
-    $xml=[xml]::new();$xml.XmlResolver=$null;$xml.Load((Join-Path $target 'leidian.vbox'))
-    if($xml.SelectSingleNode('//*[local-name()="Machine"]').name -cne "leidian$($Journal.NewId)" -or -not [IO.File]::Exists((Join-Path $vms "config\leidian$($Journal.NewId).config"))){throw 'The replacement registration is incomplete. The old emulator was kept.'}
-    }
-    Remove-ReplacedInstanceNative $Settings $Journal $JournalPath
-}
+
+
+
+
+
+
+
+
+
+
 
 
 
@@ -7808,102 +7347,14 @@ function Write-TemplateStageManifest {
 
 
 
-function Remove-TemplateStageDirectory {
-    param([string]$Path,[string]$TargetDirectory)
-    $full=[IO.Path]::GetFullPath($Path);$parent=[IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($TargetDirectory)).TrimEnd('\')+'\'
-    $index=[IO.Path]::GetFileName($TargetDirectory) -replace '^leidian',''
-    if(-not $full.StartsWith($parent,[StringComparison]::OrdinalIgnoreCase) -or [IO.Path]::GetDirectoryName($full).TrimEnd('\') -ine $parent.TrimEnd('\') -or [IO.Path]::GetFileName($full) -notmatch ('^\.codex-template-'+[regex]::Escape($index)+'-[0-9a-f]{32}$')){throw 'Refusing cleanup outside the exact template staging directory.'}
-    if(Test-Path -LiteralPath $full){if((Get-Item -LiteralPath $full).Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Refusing redirected staging-directory cleanup.'};[IO.Directory]::Delete($full,$true)}
-}
 
 
-function Get-TemplateDiskPlan {
-    param([string]$InstallPath,[int]$SourceIndex,[int]$TargetIndex,[string]$TargetName)
-    if($SourceIndex -lt 0 -or $TargetIndex -lt 0 -or $SourceIndex -eq $TargetIndex){throw 'The template cannot replace its own data disk.'}
-    $vms=Join-Path ([IO.Path]::GetFullPath($InstallPath)) 'vms'
-    $source=Join-Path $vms ('leidian'+$SourceIndex);$target=Join-Path $vms ('leidian'+$TargetIndex)
-    foreach($path in @($vms,$source,$target)){
-        if(-not (Test-Path -LiteralPath $path -PathType Container) -or ((Get-Item -LiteralPath $path).Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'An expected instance directory is missing or redirected. No disk was replaced.'}
-    }
-    $sourceDisk=Join-Path $source 'data.vmdk';$targetDisk=Join-Path $target 'data.vmdk'
-    $descriptor=Get-TemplateDiskDescriptor $sourceDisk
-    $targetUuid='';$vmPath=Join-Path $target 'leidian.vbox'
-    if(Test-Path -LiteralPath $vmPath){
-        $vm=[xml]::new();$vm.Load($vmPath)
-        $disk=$vm.SelectSingleNode('//*[local-name()="HardDisk" and @location="data.vmdk"]')
-        if(-not $disk -or $disk.type -cne 'Normal'){throw 'Target data-disk registration is unsupported; its settings were kept unchanged.'}
-        $targetUuid=$disk.uuid.Trim('{}')
-    }elseif(Test-Path -LiteralPath $targetDisk){
-        try{$targetUuid=(Get-TemplateDiskDescriptor $targetDisk).Uuid}catch{}
-    }
-    if(-not $targetUuid){$targetUuid=Get-TemplateTargetUuid $descriptor.Uuid $SourceIndex $TargetIndex}
-    if($targetUuid -notmatch '^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$'){throw 'Target disk identity could not be verified.'}
-    foreach($path in @($sourceDisk,$targetDisk)){
-        if((Test-Path -LiteralPath $path) -and ((Get-Item -LiteralPath $path).Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'Data-disk replacement does not follow redirected files.'}
-    }
-    return [pscustomobject]@{SourceIndex=$SourceIndex;TargetIndex=$TargetIndex;SourceDirectory=$source;TargetDirectory=$target;SourceDisk=$sourceDisk;TargetDisk=$targetDisk;TargetConfig=(Join-Path $vms ('config\leidian'+$TargetIndex+'.config'));TargetName=$TargetName;DataUuid=$targetUuid}
-}
 
-function New-TemplateDiskStage {
-    param($Plan)
-    $token=[guid]::NewGuid().ToString('N')
-    $stage=Join-Path ([IO.Path]::GetDirectoryName($Plan.TargetDirectory)) ('.codex-template-'+$Plan.TargetIndex+'-'+$token)
-    $ready=$false;$sourceLock=$null
-    try{
-        $sourceLock=[IO.File]::Open($Plan.SourceDisk,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
-        $null=New-Item -ItemType Directory -Path $stage
-        $stagedDisk=Join-Path $stage 'data.vmdk'
-        [IO.File]::Copy($Plan.SourceDisk,$stagedDisk,$false)
-        if((Get-Item -LiteralPath $stagedDisk).Length -ne $sourceLock.Length){throw 'Prepared data-disk length differs from the template.'}
-        
-        Set-TemplateDiskHostUuid $stagedDisk $Plan.DataUuid
-        $manifest=[ordered]@{Kind='DataDisk';SourceIndex=$Plan.SourceIndex;TargetIndex=$Plan.TargetIndex;TargetName=$Plan.TargetName;Token=$token;Phase='Prepared';SourceDirectory=$Plan.SourceDirectory;TargetDirectory=$Plan.TargetDirectory;TargetConfig=$Plan.TargetConfig;SourceDataWriteTicks=(Get-Item -LiteralPath $Plan.SourceDisk).LastWriteTimeUtc.Ticks;DataLength=$sourceLock.Length;DataUuid=$Plan.DataUuid;DiskHash=(Get-FileHash -LiteralPath $stagedDisk -Algorithm SHA256).Hash}
-        Write-TemplateStageManifest (Join-Path $stage 'transaction.json') $manifest
-        $ready=$true
-        return [pscustomobject]@{Directory=$stage;Manifest=$manifest}
-    }finally{
-        if($sourceLock){$sourceLock.Dispose()}
-        if(-not $ready){Remove-TemplateStageDirectory $stage $Plan.TargetDirectory}
-    }
-}
 
-function Complete-TemplateDiskStage {
-    param($Stage,[scriptblock]$BeforeCommit,[scriptblock]$MarkAccountsPending)
-    $manifest=$Stage.Manifest
-    $targetRoot=[IO.Path]::GetFullPath($manifest.TargetDirectory)
-    $vms=[IO.Path]::GetDirectoryName($targetRoot)
-    $stageRoot=[IO.Path]::GetFullPath($Stage.Directory)
-    if($manifest.Kind -cne 'DataDisk' -or $manifest.SourceIndex -eq $manifest.TargetIndex -or
-       $targetRoot -ine (Join-Path $vms ('leidian'+$manifest.TargetIndex)) -or
-       [IO.Path]::GetFullPath($manifest.SourceDirectory) -ine (Join-Path $vms ('leidian'+$manifest.SourceIndex)) -or
-       [IO.Path]::GetDirectoryName($stageRoot) -ine $vms -or $manifest.Token -notmatch '^[0-9a-f]{32}$' -or
-       [IO.Path]::GetFileName($stageRoot) -cne ('.codex-template-'+$manifest.TargetIndex+'-'+$manifest.Token)){
-        throw 'Data-disk transaction paths do not match the exact source and target.'
-    }
-    foreach($path in @($vms,$stageRoot,$targetRoot,$manifest.SourceDirectory)){
-        if(-not (Test-Path -LiteralPath $path -PathType Container) -or ((Get-Item -LiteralPath $path).Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'A data-disk transaction directory is missing or redirected.'}
-    }
-    $targetDisk=Join-Path $targetRoot 'data.vmdk';$stagedDisk=Join-Path $stageRoot 'data.vmdk';$journal=Join-Path $stageRoot 'transaction.json'
-    foreach($path in @($targetDisk,$stagedDisk)){
-        if((Test-Path -LiteralPath $path) -and ((Get-Item -LiteralPath $path).Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'Data-disk replacement does not follow redirected files.'}
-    }
-    $null=& $BeforeCommit $manifest
-    if(-not (Test-Path -LiteralPath $stagedDisk)){
-        
-        
-        if($manifest.Phase -notin @('Replacing','Completed') -or -not (Test-Path -LiteralPath $targetDisk) -or
-           (Get-FileHash -LiteralPath $targetDisk -Algorithm SHA256).Hash -cne $manifest.DiskHash){throw 'The prepared disk is missing and its completed replacement could not be verified.'}
-    }else{
-        if($manifest.Phase -notin @('Prepared','Replacing') -or (Get-Item -LiteralPath $stagedDisk).Length -ne $manifest.DataLength -or
-           (Get-TemplateDiskDescriptor $stagedDisk).Uuid -ine $manifest.DataUuid){throw 'The prepared data disk could not be verified.'}
-        $null=& $MarkAccountsPending $manifest
-        $manifest.Phase='Replacing';Write-TemplateStageManifest $journal $manifest
-        if(Test-Path -LiteralPath $targetDisk){[IO.File]::Replace($stagedDisk,$targetDisk,[NullString]::Value)}
-        else{[IO.File]::Move($stagedDisk,$targetDisk)}
-    }
-    if((Get-Item -LiteralPath $targetDisk).Length -ne $manifest.DataLength -or (Get-TemplateDiskDescriptor $targetDisk).Uuid -ine $manifest.DataUuid){throw 'The replacement data disk could not be verified.'}
-    $manifest.Phase='Completed';Write-TemplateStageManifest $journal $manifest
-}
+
+
+
+
 
 function Resolve-LauncherRecoverySource {
     param($Settings,[string]$Directory,[switch]$CheckClosed)
@@ -7918,30 +7369,6 @@ function Get-LauncherTemplateFiles {
     return $status.Template
 }
 
-function Get-PendingTemplateStage {
-    $vms=Join-Path ([IO.Path]::GetFullPath($Config.LdPlayerInstallPath)) 'vms'
-    $stages=@(Get-ChildItem -LiteralPath $vms -Directory -Filter ('.codex-template-'+$InstanceIndex+'-*'))
-    if($stages.Count -gt 1){throw 'Multiple unfinished disk copies exist for this target. Waiting without replacing anything.'}
-    if(-not $stages.Count){return $null}
-    $stagePath=$stages[0].FullName;$journal=Join-Path $stagePath 'transaction.json'
-    if(-not (Test-Path -LiteralPath $journal)){throw 'An unfinished disk preparation needs inspection. The target disk was kept unchanged.'}
-    $manifest=ConvertFrom-Json ([IO.File]::ReadAllText($journal))
-    if($manifest.Kind -cne 'DataDisk'){throw 'An unfinished whole-data replacement belongs to the earlier version. Disk-only recovery will not execute it.'}
-    if($manifest.SourceIndex -ne $Config.RecoveryTemplateId -or $manifest.TargetIndex -ne $InstanceIndex -or $manifest.SourceIndex -eq $manifest.TargetIndex -or
-       [IO.Path]::GetFullPath($manifest.SourceDirectory) -ine (Join-Path $vms ('leidian'+$Config.RecoveryTemplateId)) -or
-       [IO.Path]::GetFullPath($manifest.TargetDirectory) -ine (Join-Path $vms ('leidian'+$InstanceIndex)) -or
-       [IO.Path]::GetFullPath($manifest.TargetConfig) -ine (Join-Path $vms ('config\leidian'+$InstanceIndex+'.config')) -or
-       $manifest.Token -notmatch '^[0-9a-f]{32}$' -or $stages[0].Name -cne ('.codex-template-'+$InstanceIndex+'-'+$manifest.Token) -or
-       $manifest.DiskHash -notmatch '^[0-9a-fA-F]{64}$' -or $manifest.Phase -notin @('Prepared','Replacing','Completed')){throw 'Prepared disk transaction does not match this exact target. Nothing was replaced.'}
-    foreach($path in @($stagePath,$manifest.SourceDirectory,$manifest.TargetDirectory)){
-        if((Get-Item -LiteralPath $path).Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Redirected disk transaction directories are unsupported.'}
-    }
-    return [pscustomobject]@{Directory=$stagePath;Manifest=$manifest}
-}
-
-function Get-TemplateAccountResetPath {
-    return Join-Path $Config.RestoreStateDirectory ('template-accounts-'+$InstanceIndex+'.json')
-}
 
 
 
@@ -7949,20 +7376,10 @@ function Get-TemplateAccountResetPath {
 
 
 
-function Resolve-LauncherRestoreBackup {
-    param($Settings,[string]$Directory)
-    $directory=[IO.Path]::GetFullPath($Directory)
-    $files=@(Get-ChildItem -LiteralPath $directory -Filter '*.ldbk' -File | Sort-Object Name)
-    if($Settings.RestoreBackupFile){
-        $name=[string]$Settings.RestoreBackupFile
-        if([IO.Path]::GetFileName($name) -cne $name -or [IO.Path]::GetExtension($name) -ine '.ldbk'){throw 'RestoreBackupFile must be the name of an .ldbk file beside this tool.'}
-        $files=@($files|Where-Object{$_.Name -ieq $name})
-    }
-    if($files.Count -eq 0){throw 'No restore backup found. Put a nonempty .ldbk file beside the tool before starting.'}
-    if($files.Count -gt 1){throw 'Several .ldbk backups were found. Select RestoreBackupFile in Settings before starting.'}
-    if($files[0].Length -le 0){throw 'The selected .ldbk backup is empty.'}
-    return $files[0].FullName
-}
+
+
+
+
 
 function Set-EmulatorRestoreRequired {
     param([string]$Reason)
@@ -7992,85 +7409,11 @@ function Reset-FlowStageTimeout {
     $script:FlowTimeoutCounts.Remove($key)
 }
 
-function Get-AndroidPackageInventory {
-    param([datetime]$Deadline)
-    $command='shell sh -c ''echo LAUNCHER_PM_BEGIN; echo LAUNCHER_PM_BOOT:$(getprop sys.boot_completed); pm list packages; r=$?; echo LAUNCHER_PM_STATUS:$r; echo LAUNCHER_PM_END'''
-    $reply=(Invoke-Android $command -TimeoutSeconds (Get-CommandBudget $Deadline)) -join "`n"
-    $lines=@($reply -split '\r?\n'|ForEach-Object{$_.Trim()}|Where-Object{$_})
-    $begin=@($lines|Where-Object{$_ -ceq 'LAUNCHER_PM_BEGIN'});$end=@($lines|Where-Object{$_ -ceq 'LAUNCHER_PM_END'})
-    if($begin.Count -ne 1 -or $end.Count -ne 1){return $null}
-    $first=[array]::IndexOf($lines,'LAUNCHER_PM_BEGIN');$last=[array]::IndexOf($lines,'LAUNCHER_PM_END')
-    if($last -le $first+3){return $null}
-    $body=@($lines[($first+1)..($last-1)])
-    if($body[0] -cne 'LAUNCHER_PM_BOOT:1' -or $body[-1] -cne 'LAUNCHER_PM_STATUS:0'){return $null}
-    $installed=[Collections.Hashtable]::new([StringComparer]::Ordinal)
-    foreach($line in $body[1..($body.Count-2)]){
-        if($line -cmatch '^package:([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)*)$'){$installed[$Matches[1]]=$true}
-        else{return $null}
-    }
-    if(-not $installed.Count){return $null}
-    return [pscustomobject]@{Installed=$installed}
-}
 
-function Get-RequiredPackagePathsBatch {
-    param([string[]]$Packages,[datetime]$Deadline)
-    $parts=@('echo LAUNCHER_PATH_BEGIN','echo LAUNCHER_PATH_BOOT:$(getprop sys.boot_completed)')
-    foreach($package in $Packages){
-        if($package -notmatch '^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$'){throw 'Invalid required package name.'}
-    }
-    
-    
-    $parts+='for p in '+($Packages -join ' ')+'; do echo LAUNCHER_APP_BEGIN:$p; pm path $p; r=$?; echo LAUNCHER_APP_END:$p:$r; done'
-    $parts+='echo LAUNCHER_PATH_END'
-    $command="shell sh -c '"+($parts -join '; ')+"'"
-    $reply=(Invoke-Android $command -TimeoutSeconds (Get-CommandBudget $Deadline)) -join "`n"
-    $lines=@($reply -split '\r?\n'|ForEach-Object{$_.Trim()}|Where-Object{$_})
-    $script:LastPackageReplySummary='lines='+$lines.Count+'; begin='+@($lines|Where-Object{$_ -ceq 'LAUNCHER_PATH_BEGIN'}).Count+'; end='+@($lines|Where-Object{$_ -ceq 'LAUNCHER_PATH_END'}).Count+'; boot='+(@($lines|Where-Object{$_ -like 'LAUNCHER_PATH_BOOT:*'}) -join ',')
-    if(@($lines|Where-Object{$_ -ceq 'LAUNCHER_PATH_BEGIN'}).Count -ne 1 -or @($lines|Where-Object{$_ -ceq 'LAUNCHER_PATH_END'}).Count -ne 1){return $null}
-    $first=[array]::IndexOf($lines,'LAUNCHER_PATH_BEGIN');$last=[array]::IndexOf($lines,'LAUNCHER_PATH_END')
-    if($last -le $first+1 -or $lines[$first+1] -cnotmatch '^LAUNCHER_PATH_BOOT:(?:0|1)?$'){return $null}
-    $bootReady=$lines[$first+1] -ceq 'LAUNCHER_PATH_BOOT:1'
-    $cursor=$first+2;$missing=New-Object 'System.Collections.Generic.List[string]'
-    foreach($package in $Packages){
-        if($cursor -ge $last -or $lines[$cursor] -cne ('LAUNCHER_APP_BEGIN:'+$package)){return $null}
-        $cursor++;$pathCount=0
-        while($cursor -lt $last -and $lines[$cursor] -cmatch '^package:/.*\.apk$'){$pathCount++;$cursor++}
-        $endPattern='^LAUNCHER_APP_END:'+ [regex]::Escape($package) + ':([01])$'
-        if($cursor -ge $last -or $lines[$cursor] -cnotmatch $endPattern){return $null}
-        $exitCode=[int]$Matches[1]
-        if($pathCount -gt 0 -and $exitCode -ne 0){return $null}
-        if($pathCount -eq 0){$missing.Add($package)}
-        $cursor++
-    }
-    if($cursor -ne $last){return $null}
-    
-    
-    if($missing.Count -gt 0 -and -not $bootReady){return $null}
-    return [pscustomobject]@{Missing=$missing.ToArray();BootCompleted=$bootReady}
-}
 
-function Get-RequiredPackagePaths {
-    param([string[]]$Packages,[datetime]$Deadline)
-    $script:LastPackageCheckDetail=''
-    $result=Get-RequiredPackagePathsBatch -Packages $Packages -Deadline $Deadline
-    if($null -ne $result){return $result}
-    Write-FlowStatus ('Incomplete batch package reply ('+$script:LastPackageReplySummary+'). Checking each required APK path directly; no missing app was assumed.')
-    foreach($package in $Packages){
-        if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped during package verification.')}
-        try{
-            $reply=(Invoke-Android ('shell pm path '+$package) -TimeoutSeconds (Get-CommandBudget $Deadline)) -join "`n"
-            $lines=@($reply -split '\r?\n'|ForEach-Object{$_.Trim()}|Where-Object{$_})
-            if(-not $lines.Count -or @($lines|Where-Object{$_ -cnotmatch '^package:/[^\r\n]+[.]apk$'}).Count){
-                $script:LastPackageCheckDetail="Direct APK-path query for $package did not return a complete positive response. No missing app was assumed."
-                return $null
-            }
-        }catch [System.Management.Automation.PipelineStoppedException]{throw}
-        catch [OperationCanceledException]{throw}
-        catch{$script:LastPackageCheckDetail='Direct package response unavailable: '+$_.Exception.Message;return $null}
-    }
-    Write-FlowStatus 'All required apps were confirmed by their direct APK paths.'
-    return [pscustomobject]@{Missing=@();BootCompleted=$null}
-}
+
+
+
 
 function Reset-PackageCheckRecovery {
     $script:PackageCheckFailureCount=0
@@ -8085,52 +7428,13 @@ function New-PackageCheckRestartError {
     return $failure
 }
 
-function Register-PackageCheckFailure {
-    $limit=2;if($Config.PackageCheckFailuresBeforeRestart){$limit=[int]$Config.PackageCheckFailuresBeforeRestart}
-    $script:PackageCheckFailureCount=1+[int]$script:PackageCheckFailureCount
-    Write-FlowStatus "Installed-package verification did not pass ($($script:PackageCheckFailureCount)/$limit)."
-    if($script:PackageCheckFailureCount -lt $limit){return}
-    $script:PackageCheckFailureCount=0
-    $script:RequiredAppsCheckedKey=$null
-    $script:PackageCheckRestartPending=$false;$script:PendingDataReplacement=$true
-    Write-FlowStatus 'Package checks reached their limit. Queuing data replacement.'
-    throw (New-PackageCheckRestartError)
-}
+
 
 function Confirm-EmulatorStartupAdb {param([int]$BootIdentity) Confirm-NoRootAdb -BootIdentity $BootIdentity}
 
-function Invoke-PackageCheckRecovery {
-    param($Failure)
-    Write-FlowStatus ('Package check unavailable: '+$Failure.Message)
-    try{
-        if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped before package-check recovery.')}
-        $script:PendingDataReplacement=$true
-        Invoke-DataReplacement
-    }
-    catch [System.Management.Automation.PipelineStoppedException]{throw}
-    catch [OperationCanceledException]{throw}
-    catch{if($_.Exception.Data['RestoreRequired']){throw};Write-FlowStatus ('Package-check recovery will retry without opening game apps: '+$_.Exception.Message)}
-    Write-FlowStatus 'Waiting for Android package verification. No game app will be opened or restarted during this wait.'
-    return 'WaitingForPackages'
-}
 
-function Get-RestoreTargetInfo {
-    param([int]$Id,[switch]$AllowMissing)
-    $listing=Invoke-Ld -Arguments @('list2')
-    foreach($line in ($listing -split '\r?\n')){
-        if($line.Trim() -match '^(\d+),(.*?),(-?\d+),(-?\d+),([01]),(-?\d+),(-?\d+)(?:,(\d+),(\d+),(\d+))?$' -and [int]$Matches[1] -eq $Id){
-            return [pscustomobject]@{Id=$Id;Name=$Matches[2];Running=($Matches[5] -eq '1' -or [long]$Matches[3] -gt 0 -or [long]$Matches[4] -gt 0 -or [int]$Matches[6] -gt 0 -or [int]$Matches[7] -gt 0)}
-        }
-    }
-    if($AllowMissing){
-        
-        foreach($line in ($listing -split '\r?\n')){
-            if($line.Trim() -match '^(\d+),(.*?),(-?\d+),(-?\d+),([01]),(-?\d+),(-?\d+)(?:,(\d+),(\d+),(\d+))?$' -and [int]$Matches[1] -eq $Config.RecoveryTemplateId){return $null}
-        }
-        throw 'Instance inventory could not confirm the template. No target was assumed missing.'
-    }
-    throw "LDPlayer $Id is missing from the instance inventory. No other instance will be replaced."
-}
+
+
 
 function Test-RestoreProcessAlive {
     param([int]$ProcessId,[long]$StartTicks=0)
@@ -8227,32 +7531,7 @@ function Exit-EmulatorRestoreSlot {
     $script:RestoreQueuePath=$null;$script:RestoreQueueRecord=$null
 }
 
-function Invoke-LdPlayerRestoreCommand {
-    param([string]$BackupPath)
-    $sourceLock=[IO.File]::Open($BackupPath,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
-    $process=$null
-    try{
-        $info=New-Object Diagnostics.ProcessStartInfo
-        $info.FileName=$Config.LdConsolePath
-        $info.Arguments=(@('restore','--index',"$InstanceIndex",'--file',$BackupPath)|ForEach-Object{ConvertTo-NativeArgument $_}) -join ' '
-        $info.WorkingDirectory=$Config.LdPlayerInstallPath;$info.UseShellExecute=$false;$info.CreateNoWindow=$true
-        $info.RedirectStandardOutput=$true;$info.RedirectStandardError=$true
-        $script:RestoreQueueRecord.Phase='Restoring'
-        Write-RestoreQueueRecord -Path $script:RestoreQueuePath -Record $script:RestoreQueueRecord
-        $process=New-Object Diagnostics.Process;$process.StartInfo=$info
-        if(-not $process.Start()){throw 'The LDPlayer restore command did not start.'}
-        $script:RestoreQueueRecord.NativePid=$process.Id;$script:RestoreQueueRecord.NativeStartTicks=$process.StartTime.ToUniversalTime().Ticks
-        Write-RestoreQueueRecord -Path $script:RestoreQueuePath -Record $script:RestoreQueueRecord
-        $stdout=$process.StandardOutput.ReadToEndAsync();$stderr=$process.StandardError.ReadToEndAsync()
-        
-        while(-not $process.WaitForExit(1000)){}
-        $output=$stdout.GetAwaiter().GetResult();$errorText=$stderr.GetAwaiter().GetResult()
-        if($output.Trim()){Write-FlowStatus ($output.Trim())}
-        if($process.ExitCode -ne 0 -or $errorText.Trim() -or ($output+"`n"+$errorText) -match '(?im)^\s*(error\b|failed\b|failure\b|fatal\b|exception\b|invalid\b|cannot\b|can\x27t\b|not supported\b|restore\s+(failed|error)\b|(-1|-2)\s*$|错误|失败|失敗)'){
-            throw 'LDPlayer reported a restore failure. The instance will stay in the recovery loop.'
-        }
-    }finally{if($process){$process.Dispose()};$sourceLock.Dispose()}
-}
+
 
 function Invoke-PendingEmulatorRestore {if($script:PendingEmulatorRestore){$script:PendingRecoveryReason=[string]$script:PendingEmulatorRestore;Invoke-DataReplacement}}
 function Get-ActiveRestoreInstanceIds {
@@ -8373,46 +7652,13 @@ function Test-FlowStopRequested {
 
 
 
-function Wait-NextGameCheck {
-    param([long]$PreviousPassStarted)
-    $delay = [double]$Config.GameCheckInterval
-    if ($PreviousPassStarted -gt 0) {
-        $elapsed = ([Diagnostics.Stopwatch]::GetTimestamp() - $PreviousPassStarted) / [double][Diagnostics.Stopwatch]::Frequency
-        $delay = [math]::Max(1, $Config.GameCheckInterval - $elapsed)
-    }
-    Start-Sleep -Milliseconds ([int][math]::Ceiling($delay * 1000))
-    return [Diagnostics.Stopwatch]::GetTimestamp()
-}
 
 
 
 
 
-function Wait-LauncherInGame {
-    Write-FlowStatus "Waiting for the join marker (up to $($Config.GameJoinTimeout)s)..."
-    $deadline=[datetime]::UtcNow.AddSeconds($Config.GameJoinTimeout);$disconnectReads=0;$readWarning=$false
-    while([datetime]::UtcNow -lt $deadline){
-        try{$state=Get-LauncherSetupSessionState -Deadline $deadline}
-        catch [System.Management.Automation.PipelineStoppedException]{throw}
-        catch [OperationCanceledException]{throw}
-        catch{
-            if(-not $_.Exception.Data['GameStatusReadFailed']){throw}
-            if(-not $readWarning){Write-FlowStatus 'Waiting for readable game status within the existing join timeout.';$readWarning=$true}
-            $remaining=($deadline-[datetime]::UtcNow).TotalSeconds
-            if($remaining -gt 0){Wait-FlowPause ([int][math]::Min([math]::Max(1,$Config.PollInterval),[math]::Ceiling($remaining)))}
-            continue
-        }
-        if($state -eq 'InGame'){Reset-FlowStageTimeout -Stage Game;Reset-JoinedAppCrashCount;Write-FlowStatus 'Game readiness confirmed, including the configured loading-completion marker.';return}
-        if($state -eq 'Minimized'){Restore-GameAppWindow -Deadline $deadline;continue}
-        if($state -eq 'Crashed'){throw (New-AppCrashError $Config.GamePackage)}
-        if($state -eq 'Closed'){throw 'Android confirmed the game app closed while joining.'}
-        if($state -eq 'Blocked'){throw 'The game reported an account/access/kick error.'}
-        if($state -eq 'Disconnected'){$disconnectReads++}else{$disconnectReads=0}
-        if($disconnectReads -ge 2){throw 'The game disconnected while joining.'}
-        Wait-FlowPause ([math]::Max(1,$Config.PollInterval))
-    }
-    throw [TimeoutException]::new("Game entry was not confirmed within $($Config.GameJoinTimeout) seconds. Restarting the affected app if Android responds.")
-}
+
+
 
 function Request-MonitorQuickRecovery {
     param([string]$Package=$Config.GamePackage,$Failure,[switch]$HealthOnly,[switch]$EmulatorOnly,[switch]$EmulatorUnresponsive)
@@ -8553,317 +7799,34 @@ function Invoke-ResilientEmulatorFlow {
     }finally{$script:HybridCapture=$null;$Config=$base}
 }
 
-function Initialize-RepairNotificationReader {
-    if (-not ('LauncherLdRepairUi' -as [type])) {
-        Add-Type -TypeDefinition @'
-using System;
-using System.Collections.Generic;
-using System.Runtime.InteropServices;
-using System.Text;
-public sealed class LauncherLdRepairWindow {
-    public IntPtr Handle;
-    public int ProcessId;
-    public string Title;
-    public string Text;
-    public string ClassName;
-}
-public static class LauncherLdRepairUi {
-    private delegate bool EnumProc(IntPtr window, IntPtr data);
-    [DllImport("user32.dll")] private static extern bool EnumWindows(EnumProc callback, IntPtr data);
-    [DllImport("user32.dll")] private static extern bool EnumChildWindows(IntPtr parent, EnumProc callback, IntPtr data);
-    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
-    [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr window);
-    [DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern int GetWindowText(IntPtr window, StringBuilder text, int size);
-    [DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern int GetClassName(IntPtr window, StringBuilder text, int size);
-    [DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern IntPtr SendMessageTimeout(IntPtr window, uint message, IntPtr size, StringBuilder text, uint flags, uint timeout, out IntPtr result);
-    [DllImport("user32.dll", SetLastError=true)] private static extern bool PostMessage(IntPtr window, uint message, IntPtr a, IntPtr b);
-    public static LauncherLdRepairWindow[] Find(int processId) {
-        var found = new List<LauncherLdRepairWindow>();
-        EnumWindows(delegate(IntPtr window, IntPtr unused) {
-            uint pid; GetWindowThreadProcessId(window, out pid);
-            if ((processId > 0 && pid != processId) || !IsWindowVisible(window)) return true;
-            var title = new StringBuilder(512); GetWindowText(window, title, title.Capacity);
-            if (!String.Equals(title.ToString().Trim(), "LDRepairer", StringComparison.OrdinalIgnoreCase)) return true;
-            var labels = new List<string>();
-            EnumChildWindows(window, delegate(IntPtr child, IntPtr ignored) {
-                var label = new StringBuilder(4096); IntPtr result;
-                SendMessageTimeout(child, 0x000D, new IntPtr(label.Capacity), label, 0x0002, 150, out result);
-                if (label.Length > 0) labels.Add(label.ToString());
-                return true;
-            }, IntPtr.Zero);
-            var className = new StringBuilder(512); GetClassName(window, className, className.Capacity);
-            found.Add(new LauncherLdRepairWindow { Handle=window, ProcessId=(int)pid, Title=title.ToString(), Text=String.Join(" ", labels.ToArray()), ClassName=className.ToString() });
-            return true;
-        }, IntPtr.Zero);
-        return found.ToArray();
-    }
-    public static bool Close(IntPtr window, int expectedProcessId) {
-        uint pid; GetWindowThreadProcessId(window, out pid);
-        var title = new StringBuilder(512); GetWindowText(window, title, title.Capacity);
-        if (pid != expectedProcessId || !String.Equals(title.ToString().Trim(), "LDRepairer", StringComparison.OrdinalIgnoreCase)) return false;
-        bool posted = PostMessage(window, 0x0112, new IntPtr(0xF060), IntPtr.Zero);
-        GetWindowThreadProcessId(window, out pid);
-        if (pid == expectedProcessId) posted = PostMessage(window, 0x0010, IntPtr.Zero, IntPtr.Zero) || posted;
-        return posted;
-    }
-    public static bool StillOpen(IntPtr window, int expectedProcessId) {
-        uint pid; GetWindowThreadProcessId(window, out pid);
-        return pid == expectedProcessId && IsWindowVisible(window);
-    }
-}
-'@
-    }
-}
 
-function Get-RepairCompletionMessage {
-    param([string]$Text)
-    $textLine=$Text -replace '\s+',' '
-    if ($textLine -match '(?i)\bThe fix was complete(?:[.,]?\s*please try again[.]?)?(?:\s*Contact us if the fix failed[.]?)?') { return $Matches[0] }
-    return ''
-}
 
-function Get-RepairCandidateWindows {
-    param([int]$RepairerProcessId)
-    return [LauncherLdRepairUi]::Find($RepairerProcessId)
-}
 
-function Get-RepairNotificationOwners {
-    param([string]$FilePath)
-    $directory=[IO.Path]::GetDirectoryName($FilePath)
-    foreach ($window in @(Get-RepairCandidateWindows -RepairerProcessId 0)) {
-        try {
-            $owner=Get-Process -Id $window.ProcessId -ErrorAction Stop
-            
-            if ([IO.Path]::GetDirectoryName($owner.Path) -ieq $directory -and
-                [IO.Path]::GetFileName($owner.Path) -in @('dnrepairer.exe','dnplayer.exe','ldplayer.exe','ldmultiplayer.exe','dnmultiplayer.exe','dnmultiplayerex.exe')) { $owner }
-        } catch { }
-    }
-}
 
-function Get-RepairNotificationWindows {
-    param([int]$RepairerProcessId)
-    if ($null -eq $script:RepairNotificationFirstSeen) { $script:RepairNotificationFirstSeen=@{} }
-    foreach ($window in @(Get-RepairCandidateWindows -RepairerProcessId $RepairerProcessId)) {
-        $message=Get-RepairCompletionMessage -Text $window.Text
-        if (-not $message) {
-            
-            
-            $unrecognized=$window.Text -replace '(?i)\b(LDRepairer|Restart|Close)\b|[x\u00d7\u2715\u2716]',''
-            if ($unrecognized.Trim()) { continue }
-            $key="$($window.ProcessId):$($window.Handle)"
-            if (-not $script:RepairNotificationFirstSeen.ContainsKey($key)) {
-                $script:RepairNotificationFirstSeen[$key]=[datetime]::UtcNow
-                continue
-            }
-            if (([datetime]::UtcNow-$script:RepairNotificationFirstSeen[$key]).TotalSeconds -lt 0.5) { continue }
-            $message="LDRepairer notification detected (body text is unavailable; window class: $($window.ClassName)). Closing the notification."
-        }
-        if ($message) { [pscustomobject]@{Handle=$window.Handle;ProcessId=$RepairerProcessId;Message=$message} }
-    }
-}
 
-function Close-RepairNotificationWindow {
-    param($Window)
-    if (-not [LauncherLdRepairUi]::Close($Window.Handle,$Window.ProcessId)) { throw 'The repair completion window could not be closed yet.' }
-}
 
-function Test-RepairNotificationWindowOpen {
-    param($Window)
-    return [LauncherLdRepairUi]::StillOpen($Window.Handle,$Window.ProcessId)
-}
 
-function Get-RunningLdRepairers {
-    param([string]$FilePath)
-    foreach ($item in @(Get-Process -Name 'dnrepairer' -ErrorAction SilentlyContinue)) {
-        try { if ($item.Path -ieq $FilePath) { $item } } catch { }
-    }
-}
 
-function Invoke-RepairNotificationWorker {
-    param([string]$FilePath,[int]$Id,[string]$LogPath,[bool]$WaitOnly)
-    Initialize-RepairNotificationReader
-    $process=$null
-    $announced=@{}
-    $closeRequested=@{}
-    $closeAttempts=@{}
-    $script:RepairNotificationFirstSeen=@{}
-    $idleSince=$null
-    try {
-        if (-not $WaitOnly) {
-            
-            
-            $info=New-Object Diagnostics.ProcessStartInfo
-            $info.FileName=$FilePath
-            $info.Arguments="cmd=fixError|playerid=$Id|errorcode=10|subcode=0|reportid={$([guid]::NewGuid())}|vtstate=2"
-            $info.WorkingDirectory=[IO.Path]::GetDirectoryName($FilePath)
-            $info.UseShellExecute=$false
-            $info.CreateNoWindow=$true
-            $info.EnvironmentVariables['QT_ACCESSIBILITY']='1'
-            $process=New-Object Diagnostics.Process
-            $process.StartInfo=$info
-            if (-not $process.Start()) { throw "LDPlayer repair could not start for instance $Id." }
-        }
-        do {
-            $running=@(@(Get-RunningLdRepairers -FilePath $FilePath)+@(Get-RepairNotificationOwners -FilePath $FilePath) | Sort-Object Id -Unique)
-            foreach ($repairer in $running) {
-                foreach ($window in @(Get-RepairNotificationWindows -RepairerProcessId $repairer.Id)) {
-                    $key="$($window.ProcessId):$($window.Handle)"
-                    if (-not $announced.ContainsKey($key)) {
-                        [IO.File]::AppendAllText($LogPath,"LDRepairer: $($window.Message)`r`n",[Text.Encoding]::UTF8)
-                        $announced[$key]=$true
-                    }
-                    
-                    $closeRequested[$key]=$window
-                    $closeAttempts[$key]=1+[int]$closeAttempts[$key]
-                    try { Close-RepairNotificationWindow -Window $window }
-                    catch {
-                        if (-not $announced.ContainsKey('error:'+$key)) {
-                            [IO.File]::AppendAllText($LogPath,"LDRepairer: Could not close the notification yet. Retrying. $($_.Exception.Message)`r`n",[Text.Encoding]::UTF8)
-                            $announced['error:'+$key]=$true
-                        }
-                    }
-                    if ($closeAttempts[$key] -eq 5 -and (Test-RepairNotificationWindowOpen -Window $window)) {
-                        [IO.File]::AppendAllText($LogPath,"LDRepairer: Notification is still visible after five Close requests. Retrying; PID $($window.ProcessId), window $($window.Handle).`r`n",[Text.Encoding]::UTF8)
-                    }
-                }
-            }
-            foreach ($key in @($closeRequested.Keys)) {
-                if (-not (Test-RepairNotificationWindowOpen -Window $closeRequested[$key])) {
-                    [IO.File]::AppendAllText($LogPath,"LDRepairer: Notification closed.`r`n",[Text.Encoding]::UTF8)
-                    $closeRequested.Remove($key)
-                }
-            }
-            if (($process -and -not $process.HasExited) -or $running.Count -gt 0) { $idleSince=$null }
-            elseif ($null -eq $idleSince) { $idleSince=[datetime]::UtcNow }
-            if ($process -and -not $process.HasExited) { $null=$process.WaitForExit(500) }
-            else { Start-Sleep -Milliseconds 500 }
-        } while ($null -eq $idleSince -or ([datetime]::UtcNow-$idleSince).TotalSeconds -lt 0.5)
-        if ($process -and $process.ExitCode -ne 0) { throw "LDPlayer repair for instance $Id exited with code $($process.ExitCode)." }
-    }
-    finally { if ($process) { $process.Dispose() } }
-}
 
-function Write-RepairWorkerMessages {
-    param([string]$LogPath,[ref]$PrintedLines)
-    try { $contents=[IO.File]::ReadAllText($LogPath) } catch { return }
-    
-    $lines=@($contents -split '\r?\n')
-    for ($i=$PrintedLines.Value; $i -lt $lines.Count-1; $i++) {
-        Write-Host $lines[$i]
-        $PrintedLines.Value=$i+1
-    }
-}
 
-function Invoke-NativeLdPlayerRepair {
-    param([string]$FilePath,[int]$Id,[switch]$WaitOnly)
-    $directory=Join-Path ([IO.Path]::GetTempPath()) ('launcher-ldrepair-'+[guid]::NewGuid().ToString('N'))
-    $null=New-Item -ItemType Directory -Path $directory
-    $helperPath=Join-Path $directory 'repair-worker.ps1'
-    $logPath=Join-Path $directory 'notification.txt'
-    $names=@('Initialize-RepairNotificationReader','Get-RepairCompletionMessage','Get-RepairCandidateWindows','Get-RepairNotificationOwners','Get-RepairNotificationWindows','Close-RepairNotificationWindow','Test-RepairNotificationWindowOpen','Get-RunningLdRepairers','Invoke-RepairNotificationWorker')
-    $definitions=foreach ($name in $names) { 'function '+$name+" {`r`n"+(Get-Command $name -CommandType Function).Definition+"`r`n}" }
-    $settings=@{FilePath=$FilePath;Id=$Id;LogPath=$logPath;WaitOnly=[bool]$WaitOnly} | ConvertTo-Json -Compress
-    $helper='$ErrorActionPreference=''Stop'''+"`r`n"+($definitions -join "`r`n")+"`r`n"+'$settings=ConvertFrom-Json '+"'"+$settings.Replace("'","''")+"'`r`n"
-    $helper+=@'
-try {
-    Invoke-RepairNotificationWorker -FilePath $settings.FilePath -Id $settings.Id -LogPath $settings.LogPath -WaitOnly $settings.WaitOnly
-    exit 0
-} catch {
-    [IO.File]::AppendAllText($settings.LogPath,('Repair stopped: '+$_.Exception.Message+"`r`n"),[Text.Encoding]::UTF8)
-    exit 1
-}
-'@
-    [IO.File]::WriteAllText($helperPath,$helper,[Text.Encoding]::UTF8)
-    [IO.File]::WriteAllText($logPath,'',[Text.Encoding]::UTF8)
-    $command="& ([scriptblock]::Create([IO.File]::ReadAllText('"+$helperPath.Replace("'","''")+"')))"
-    $info=New-Object Diagnostics.ProcessStartInfo
-    $info.FileName=Get-LauncherPowerShellPath
-    $info.Arguments='-NoProfile -STA -WindowStyle Hidden -EncodedCommand '+[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
-    $info.WorkingDirectory=[IO.Path]::GetDirectoryName($FilePath)
-    
-    $info.UseShellExecute=$true
-    $info.Verb='runas'
-    $info.WindowStyle=[Diagnostics.ProcessWindowStyle]::Hidden
-    $process=New-Object Diagnostics.Process
-    $process.StartInfo=$info
-    $started=$false
-    $printed=0
-    try {
-        try { $started=$process.Start() }
-        catch { throw [InvalidOperationException]::new("Allow the Windows administrator prompt for LDPlayer repair. The main loop has not started. $($_.Exception.Message)",$_.Exception) }
-        if (-not $started) { throw 'LDPlayer repair worker could not start. The main loop has not started.' }
-        while (-not $process.WaitForExit(1000)) { Write-RepairWorkerMessages -LogPath $logPath -PrintedLines ([ref]$printed) }
-        Write-RepairWorkerMessages -LogPath $logPath -PrintedLines ([ref]$printed)
-        if ($process.ExitCode -ne 0) { throw 'LDPlayer repair did not finish successfully. The main loop has not started. See the repair message above.' }
-    }
-    finally {
-        if (-not $started -or $process.HasExited) {
-            Remove-Item -LiteralPath $helperPath,$logPath -Force -ErrorAction SilentlyContinue
-            Remove-Item -LiteralPath $directory -ErrorAction SilentlyContinue
-        }
-        $process.Dispose()
-    }
-}
 
-function Wait-ForLdPlayerRepairers {
-    if (Get-Process -Name 'dnrepairer' -ErrorAction SilentlyContinue) {
-        Write-Host 'Waiting for the existing LDPlayer repairer and closing its completion notification...'
-        Invoke-NativeLdPlayerRepair -FilePath (Join-Path $Config.LdPlayerInstallPath 'dnrepairer.exe') -Id -1 -WaitOnly
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 function Invoke-StartupRepairPolicy {if($Config.LauncherVpnOnly){Write-Host 'VPN only: connect PIA; reopen closed emulators; retry VPN until connected.';return};Write-Host 'Offline backups ready. Root OFF; Roblox endpoint and join marker enabled.'}
 
-function Repair-AllInstancesBeforeMainLoop {
-    if(@(Get-PendingDataReplacements $Config).Count){Write-Host 'An data replacement is pending. Skipping startup repair until its registration is completed.';return}
-    $inventory=Get-BootInventory -Settings $Config
-    if (@($inventory.Values | Where-Object {$_.ProcessId -gt 0}).Count -gt 0) {
-        Write-Host 'An LDPlayer instance is already running. Skipping startup repair and continuing to the main loop.'
-        return
-    }
-    $ids=@($inventory.Keys | Where-Object {$Config.ExcludedLdPlayerIds -notcontains [int]$_} | Sort-Object)
-    if($Config.RecoveryMode -eq 'Template'){
-        $ids=@($ids|Where-Object{
-            $InstanceIndex=[int]$_
-            -not (Get-PendingTemplateStage)
-        })
-    }
-    if ($ids.Count -eq 0) { Write-Host 'No included LDPlayer instances need startup repair.'; return }
-    $repairPath=Join-Path $Config.LdPlayerInstallPath 'dnrepairer.exe'
-    if (-not (Test-Path -LiteralPath $repairPath -PathType Leaf)) { throw "LDPlayer repair tool is missing: $repairPath" }
-    $repairFile=Get-Item -LiteralPath $repairPath
-    if ($repairFile.VersionInfo.FileVersion -ne '9.5.19.0') { throw 'The recorded repair command is verified for LDPlayer 9.5.19.0. The installed repair tool is another version.' }
-    if ((Get-AuthenticodeSignature -LiteralPath $repairPath).Status -ne 'Valid') { throw 'The LDPlayer repair tool signature could not be verified.' }
-    Write-Host "Startup repair will process $($ids.Count) included instances in ID order."
-    Wait-ForLdPlayerRepairers
-    foreach ($id in $ids) {
-        if (Test-FlowStopRequested) {Write-Host 'Stop requested. Skipping the remaining startup repairs.';return}
-        
-        
-        $inventory=Get-BootInventory -Settings $Config
-        if (@($inventory.Values | Where-Object {$_.ProcessId -gt 0}).Count -gt 0) {
-            Write-Host 'An LDPlayer instance started during preflight. Skipping the remaining startup repairs.'
-            return
-        }
-        Write-Host "Running LDPlayer repair for instance $id..."
-        Invoke-NativeLdPlayerRepair -FilePath $repairPath -Id $id
-        
-        
-        Start-Sleep -Seconds ([math]::Max(1,$Config.InstanceRelaunchDelay))
-        Invoke-Ld -Arguments @('quit','--index',"$id") | Out-Null
-        $deadline=[datetime]::UtcNow.AddSeconds($Config.LdPlayerOpenTimeout)
-        do {
-            $inventory=Get-BootInventory -Settings $Config
-            if (-not $inventory.ContainsKey([int]$id) -or $inventory[[int]$id].ProcessId -le 0) { break }
-            Start-Sleep -Seconds ([math]::Max(1,$Config.PollInterval))
-        } while ([datetime]::UtcNow -lt $deadline)
-        if ($inventory.ContainsKey([int]$id) -and $inventory[[int]$id].ProcessId -gt 0) { throw "LDPlayer $id did not finish closing after repair. The main loop has not started." }
-        Write-Host "LDPlayer repair process finished for instance $id."
-    }
-    Wait-ForLdPlayerRepairers
-    Write-Host 'Startup repair processes have all finished. Starting the main loop.'
-}
+
 
 function Assert-PoolSetupTurn {
     if($script:PoolRole -and (Test-FlowStopRequested)){throw [OperationCanceledException]::new('Tool stopped before the next setup operation.')}
@@ -8906,7 +7869,7 @@ function Invoke-PoolInstanceTurn {
         }
         if($Role -eq 'Monitor' -and (Test-EmulatorPoolReplacementQueued $Record)){Assert-PoolSetupTurn}
         $status=Invoke-WorkerWithDataReplacement
-        if($status -in @('WaitingForData','Monitoring','Retired')){return [string]$status}
+        if($status -in @('WaitingForData','Monitoring')){return [string]$status}
         return 'Monitoring'
     }catch [OperationCanceledException]{
         if($Role -eq 'Monitor' -and $_.Exception.Data['LdCommandTimedOut']){
@@ -9002,7 +7965,7 @@ function Complete-EmulatorPoolTurn {
         $values=@($Worker.Task.EndInvoke($Worker.Handle))
         Write-EmulatorPoolTurnMessages $Worker
         if(-not $Worker.ErrorSeen){
-            $statuses=@($values|ForEach-Object{[string]$_}|Where-Object{$_ -in @('NeedsSetup','Monitoring','WaitingForData','Retired')})
+            $statuses=@($values|ForEach-Object{[string]$_}|Where-Object{$_ -in @('NeedsSetup','Monitoring','WaitingForData')})
             if($statuses.Count){$status=$statuses[-1]}
             elseif(-not $Worker.StopReason -and -not (Test-FlowStopRequested)){Write-Host "[LDPlayer $($record.Id)] Worker returned no completed turn; setup will retry."}
         }
@@ -9010,7 +7973,7 @@ function Complete-EmulatorPoolTurn {
         if(-not $Worker.StopReason -and -not (Test-FlowStopRequested)){Write-Host ("[LDPlayer $($record.Id)] Worker turn will retry: "+$_.Exception.Message)}
     }finally{
         $record.Status=$status;$record.BusyRole=''
-        if($status -in @('Monitoring','Retired')){$record.StartupReplacementPriority=$false}
+        if($status -in @('Monitoring')){$record.StartupReplacementPriority=$false}
         $delay=[math]::Max(1,[int]$Settings.GameCheckInterval)
         if($status -eq 'NeedsSetup'){$delay=[math]::Max(1,[int]$Settings.RetryDelay)}
         $record.NextCheckAt=[datetime]::UtcNow.AddSeconds($delay)
@@ -9019,7 +7982,7 @@ function Complete-EmulatorPoolTurn {
     return $true
 }
 
-function Sync-EmulatorPoolReplacementRecords {param($Settings,$Records,$Scheduler)}
+
 
 function Sync-EmulatorPoolCapacity {
     param($Workers,[int]$Capacity,[string]$Definitions)
@@ -9047,7 +8010,7 @@ function Sync-EmulatorPoolCapacity {
     }
 }
 
-function Get-EmulatorReplacementStatus {param($Settings,$Records,$State)return @()}
+
 
 function Set-EmulatorLiveObservation {
     param([string]$EmulatorState,[string]$AppState,[string]$Package=$Config.GamePackage,[switch]$ResetApps)
@@ -9115,13 +8078,12 @@ function Publish-EmulatorWorkerStatus {
         $id=if(-not $Stopped -and $worker.Task -and $worker.Record){[int]$worker.Record.Id}else{$null}
         @{Role=[string]$worker.Role;Number=[int]$worker.Number;InstanceId=$id;Retiring=[bool]$worker.Retiring}
     })
-    $replacements=@()
-    try{if(-not $Stopped){$replacements=@(Get-EmulatorReplacementStatus $Settings $Records $State)}}
-    catch{} 
+    
+     
     $emulators=@()
-    try{$emulators=@(foreach($record in @($Records|Where-Object{$_.Status -ne 'Retired'}|Sort-Object {[int]$_.Id})){Get-EmulatorLiveStatusModel $record -Stopped:$Stopped})}
+    try{$emulators=@(foreach($record in @($Records|Sort-Object {[int]$_.Id})){Get-EmulatorLiveStatusModel $record -Stopped:$Stopped})}
     catch{} 
-    $document=@{Version=1;Workers=$models;Replacements=$replacements;Emulators=$emulators;Endpoint=(Get-LauncherEndpointSnapshot)}
+    $document=@{Version=1;Workers=$models;Emulators=$emulators;Endpoint=(Get-LauncherEndpointSnapshot)}
     $fingerprint=ConvertTo-Json -InputObject $document -Depth 5 -Compress
     if($State.Fingerprint -ceq $fingerprint){return}
     try{
@@ -9159,13 +8121,7 @@ function Invoke-FixedEmulatorWorkerPool {
         Write-Host "Monitoring $($records.Count) emulators. Setup workers follow the loading limit."
         while($true){
             foreach($worker in $workers){Write-EmulatorPoolTurnMessages $worker;$null=Complete-EmulatorPoolTurn $worker $Settings}
-            foreach($record in @($records|Where-Object{$_.Status -eq 'Retired' -and -not $_.BusyRole})){
-                $id=[int]$record.Id;$null=$records.Remove($record)
-                $Settings.LdPlayerIds=@($Settings.LdPlayerIds|Where-Object{$_ -ne $id})
-                $Settings.ExcludedLdPlayerIds=@(@($Settings.ExcludedLdPlayerIds)+@($id)|Sort-Object -Unique)
-                $scheduler.Active.Remove($id);$scheduler.InitialPending=@($scheduler.InitialPending|Where-Object{$_ -ne $id})
-                Write-Host "Removed obsolete LDPlayer $id from the worker pool after its replacement chain was finalized."
-            }
+            
             if(Test-FlowStopRequested){
                 $activeRestoreIds=@()
                 try{$activeRestoreIds=@(Get-ActiveRestoreInstanceIds)}catch{Write-Host 'Waiting to verify active data replacements before stopping...';Start-Sleep -Milliseconds 500;continue}
@@ -9177,11 +8133,7 @@ function Invoke-FixedEmulatorWorkerPool {
                 if(@($workers|Where-Object{$_.Task -and -not $_.Handle.IsCompleted}).Count -eq 0){break}
                 Start-Sleep -Milliseconds 200;continue
             }
-            try{
-                Sync-EmulatorPoolReplacementRecords $Settings $records.ToArray()
-            }catch [System.Management.Automation.PipelineStoppedException]{throw}
-            catch [OperationCanceledException]{throw}
-            catch{Write-Host ('Replacement worker handoff will retry: '+$_.Exception.Message)}
+            
             try{Update-EmulatorWindowLayout -Settings $Settings -State $layoutState}catch{Write-Host ('Automatic arrangement did not finish. Use Arrange windows to retry. '+$_.Exception.Message)}
             Sync-EmulatorPoolReplacementPriority $records $scheduler
             try{Update-BootScheduler -Scheduler $scheduler -AliveIds @($records|ForEach-Object{[int]$_.Id})}
@@ -9699,7 +8651,7 @@ function Start-LauncherUiWindowArrangement {
         $groupPath=Join-Path $Ui.RunDirectory 'server-group.json';if(-not [IO.File]::Exists($groupPath)){throw 'Wait for the selected group to finish initializing before arranging windows.'}
         $group=ConvertFrom-Json ([IO.File]::ReadAllText($groupPath));$settings.LauncherServerGroup=[int]$group.Number;$settings.LauncherGroupIds=@($group.Ids);$settings.LauncherGroupOrigins=@($group.Origins)
     }
-    $names=@('Get-LauncherBatchNativeListing','Get-LauncherWindowListing','Invoke-LauncherWindowArrangement','Get-LauncherRunPaths','ConvertTo-NativeArgument','Test-StatusCheckCommand','Wait-StatusCheckSlot','Start-LauncherProcess','Invoke-Ld','New-LdCommandTimeoutError','Clear-ProcessCheckCache','Initialize-EmulatorWindowLayoutNative','Get-EmulatorWindowInventory','Get-EmulatorHostWindowGeometry','Get-EmulatorWindowWorkArea','Get-EmulatorWindowLayoutPlan','Get-LauncherGroupWindowLayoutPlan','Test-LauncherServerGroupId','Get-LauncherRecoveryPaths','Get-LauncherConfigRoot','Set-EmulatorHostWindowPlacement','Update-EmulatorWindowLayout')
+    $names=@('Read-LauncherLiveWindowColumns','Get-LauncherBatchNativeListing','Get-LauncherWindowListing','Invoke-LauncherWindowArrangement','Get-LauncherRunPaths','ConvertTo-NativeArgument','Test-StatusCheckCommand','Wait-StatusCheckSlot','Start-LauncherProcess','Invoke-Ld','New-LdCommandTimeoutError','Clear-ProcessCheckCache','Initialize-EmulatorWindowLayoutNative','Get-EmulatorWindowInventory','Get-EmulatorHostWindowGeometry','Get-EmulatorWindowWorkArea','Get-EmulatorWindowLayoutPlan','Test-LauncherServerGroupId','Get-LauncherRecoveryPaths','Get-LauncherConfigRoot','Set-EmulatorHostWindowPlacement','Update-EmulatorWindowLayout')
     $definitions=foreach($name in $names){'function '+$name+" {`r`n"+(Get-Command $name -CommandType Function).Definition+"`r`n}"}
     $worker=[Management.Automation.PowerShell]::Create()
     try{
@@ -9746,7 +8698,7 @@ function Clear-LauncherRunState {
 
 function Read-LauncherUiSettings {
     $values=Read-LauncherUiConfig $Ui.ConfigPath
-    if($Ui.InstancesPerRow){$columns=10;if(-not [int]::TryParse([string]$values.InstancesPerRow,[ref]$columns) -or $columns -lt 1 -or $columns -gt 50){throw 'Instances per row must be a whole number from 1 to 50.'};$Ui.InstancesPerRow.Value=$columns}
+    if($Ui.InstancesPerRow){$columns=10;if(-not [int]::TryParse([string]$values.InstancesPerRow,[ref]$columns) -or $columns -lt 1 -or $columns -gt 50){throw 'Instances per row must be a whole number from 1 to 50.'};$Ui.LoadingWindowColumns=$true;try{$Ui.InstancesPerRow.Value=$columns}finally{$Ui.LoadingWindowColumns=$false}}
     Update-LauncherPiaGroupChoices -ReloadSelection
     Restore-LauncherLaunchChoices
     if(-not $values.Contains('UniversalAdbInterval')){$values['UniversalAdbInterval']='2'}
@@ -10075,47 +9027,9 @@ function Assert-LauncherResetClosed {
     return $inventory
 }
 
-function Wait-LauncherResetEmulatorsClosed {
-    $null=Invoke-LauncherResetNative @('quitall') -TimeoutSeconds 30
-    $deadline=[datetime]::UtcNow.AddSeconds(120);$stopped=0;$inventory=@{}
-    while($stopped -lt 2){
-        Assert-LauncherResetContinue
-        $inventory=Get-LauncherResetInventory
-        if(@($inventory.Values|Where-Object{$_.Running}).Count){$stopped=0}else{$stopped++}
-        if([datetime]::UtcNow -ge $deadline){throw 'An emulator did not finish closing. No more reset files will be changed.'}
-        if($stopped -lt 2){Start-Sleep -Seconds 1}
-    }
-    return $inventory
-}
 
-function Get-LauncherResetInstanceFiles {
-    $install=$Config.LdPlayerInstallPath;$vms=Join-Path $install 'vms'
-    Assert-LauncherManagedPath $vms $install
-    $items=New-Object 'System.Collections.Generic.List[string]'
-    if([IO.Directory]::Exists($vms)){
-        foreach($item in @(Get-ChildItem -LiteralPath $vms -Force)){
-            if($item.PSIsContainer -and $item.Name -match '^leidian\d+$'){$items.Add($item.FullName)}
-        }
-        $configDirectory=Join-Path $vms 'config'
-        Assert-LauncherManagedPath $configDirectory $vms
-        if([IO.Directory]::Exists($configDirectory)){
-            foreach($item in @(Get-ChildItem -LiteralPath $configDirectory -Force -File)){
-                if($item.Name -match '^leidian\d+[.]config(?:[.]bak)?$'){$items.Add($item.FullName)}
-            }
-        }
-    }
-    foreach($path in $items){
-        Assert-LauncherManagedPath $path $vms
-        if($Config.RestoreBackupPath.StartsWith($path.TrimEnd('\')+'\',[StringComparison]::OrdinalIgnoreCase)){throw 'The reset backup must be outside the emulator files being deleted.'}
-        if([IO.Directory]::Exists($path)){
-            
-            foreach($child in @(Get-ChildItem -LiteralPath $path -Force -Recurse)){
-                if($child.Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Reset does not delete redirected emulator files.'}
-            }
-        }
-    }
-    return $items.ToArray()
-}
+
+
 
 function Test-LauncherResetBackup {
     $template=Get-LauncherResetTemplateFiles $Config
@@ -10291,70 +9205,9 @@ function Clear-LauncherResetState {
     Clear-LauncherRecoveryQueues
 }
 
-function Initialize-LauncherResetTemplateRegistration {
-    
-    
-    if(@(Get-LauncherResetInstanceFiles).Count){throw 'Old emulator files remain. Template creation was postponed.'}
-    for($attempt=1;$attempt -le 4;$attempt++){
-        Assert-LauncherResetContinue
-        $inventory=Assert-LauncherResetClosed
-        $remaining=@($inventory.Keys|Where-Object{[int]$_ -ne 0}|Sort-Object -Descending)
-        if(-not $remaining.Count){break}
-        Write-Host "Waiting for old emulator registrations to clear (IDs: $($remaining -join ','); attempt $attempt/4)..."
-        if($attempt -eq 4){throw ('Old emulator registrations still remain: '+($remaining -join ',')+'. Reset has not added any new instances. Close LDMultiplayer and retry Reset emulators.')}
-        foreach($id in $remaining){
-            Assert-LauncherResetContinue;$null=Assert-LauncherResetClosed
-            $null=Invoke-LauncherResetNative @('remove','--index',"$id")
-        }
-        Start-Sleep -Milliseconds 500
-    }
-    $inventory=Assert-LauncherResetClosed
-    if($inventory.Count -eq 1 -and $inventory.ContainsKey(0)){
-        Write-Host 'LDPlayer retained its closed default registration (ID 0). Reusing it for the template restore.'
-    }elseif($inventory.Count -eq 0){
-        $null=Invoke-LauncherResetNative @('add','--name','LDPlayer-0')
-    }else{throw 'The template registration changed during reset. No backup was restored.'}
-    $deadline=[datetime]::UtcNow.AddSeconds(10)
-    do{
-        Assert-LauncherResetContinue
-        $inventory=Assert-LauncherResetClosed
-        if($inventory.Count -eq 1 -and $inventory.ContainsKey(0)){return}
-        if(@($inventory.Keys|Where-Object{[int]$_ -ne 0}).Count){throw ('Unexpected instance IDs appeared while creating template 0: '+(($inventory.Keys|Sort-Object) -join ',')+'. Reset stopped before restoring another ID.')}
-        Start-Sleep -Milliseconds 500
-    }while([datetime]::UtcNow -lt $deadline)
-    throw 'Template 0 registration did not become available. Reset stopped before restoring a backup.'
-}
 
-function Remove-LauncherNativeResetInstance {
-    param([int]$Id)
-    Assert-LauncherResetContinue
-    $inventory=Assert-LauncherResetClosed
-    if(-not $inventory.ContainsKey($Id)){return}
-    Write-Host "Deleting LDPlayer $Id using LDPlayer's built-in delete command..."
-    $nativeFailure=$null
-    try{$null=Invoke-LauncherResetNative @('remove','--index',"$Id")}
-    catch{$nativeFailure=$_.Exception}
-    $deadline=[datetime]::UtcNow.AddSeconds(30)
-    do{
-        Assert-LauncherResetContinue
-        $inventory=Assert-LauncherResetClosed
-        if(-not $inventory.ContainsKey($Id)){
-            Write-Host "LDPlayer $Id was deleted by LDPlayer."
-            return
-        }
-        
-        
-        if($Id -eq 0){
-            Write-Host 'LDPlayer retained its closed default instance 0 after the built-in delete request. Its template files will be refreshed.'
-            return
-        }
-        if($nativeFailure -or [datetime]::UtcNow -ge $deadline){
-            if($nativeFailure){throw $nativeFailure}
-            throw "LDPlayer did not delete instance $Id. Reset stopped before deleting remaining files or creating new instances."
-        }
-        Start-Sleep -Milliseconds 500
-    }while($true)
-}
+
+
 
 function Get-LauncherResetTemplateFiles {
     param($Settings=$Config)
@@ -10593,13 +9446,8 @@ function Update-LauncherUiWorkerStatus {
             $name+': '+$value
         })
         $text='Workers: '+($items -join '  |  ')
-        $replacements=@(foreach($replacement in $status.Replacements){
-            $state=if($replacement.Queued){'waiting for a loading slot'}elseif($replacement.Retrying){'retrying: '+$replacement.Step}else{$replacement.Step}
-            if($replacement.Retrying -and -not $replacement.Queued -and $replacement.Reason){$reason=([string]$replacement.Reason -replace '[\r\n]+',' ');if($reason.Length -gt 120){$reason=$reason.Substring(0,117)+'...'};$state+='; '+$reason}
-            $ids=if(@($replacement.Chain).Count -gt 2){$replacement.Chain -join " $([char]0x2192) "}else{"$($replacement.FromId) $([char]0x2192) $($replacement.ToId)"}
-            "$ids ($state)"
-        })
-        if($replacements.Count){$text='Data replacement: '+($replacements -join '  |  ')+"`r`n"+$text}
+        
+        
         $policyPath=Join-Path $Record.RunDirectory 'loading-policy.json'
         if([IO.File]::Exists($policyPath)){
             try{
