@@ -744,7 +744,7 @@ function Get-LauncherSupportedConfigValues {
     $values=@{
         ExcludedLdPlayerIds = ''; LdPlayerInstallPath = 'C:\LDPlayer\LDPlayer9'; LdConsolePath = ''; LogSnapshotLdPlayerId = ''
         GamePackages = ''; GamePackage = 'local.deltalite.a'; LauncherPackage = ''; ServerLink = ''; EmulatorsPerServerLink = '5'
-        LdPlayerOpenTimeout = '120'; LauncherOpenTimeout = '60'; GameJoinTimeout = '120'; GameHomeTimeout = '60'; AppStateRecoveryTimeout = '10'; GameReadyLogMarker = ''
+        LdPlayerOpenTimeout = '120'; LauncherOpenTimeout = '60'; GameJoinTimeout = '120'; GameHomeTimeout = '60'; AppStateRecoveryTimeout = '30'; GameReadyLogMarker = ''
         UniversalAdbInterval = '2'; CommandTimeout = '30'; PollInterval = '1'; MinCheckDelay = '1'; RetryDelay = '2'
         InstanceLaunchDelay = '5'; InstanceRelaunchDelay = '10'
         MaxLoadingInstances = '5'; InstancesPerRow = '10'; LoadingInstanceThreshold = '10'; MaxLoadingInstancesAboveThreshold = '3'
@@ -2760,7 +2760,7 @@ function Get-LauncherDefaultConfigValues {
         'RecoveryTemplateId'='0'
         'PackageCheckRetryDelay'='10'
         'MaxReplacingInstances'='1'
-        'AppStateRecoveryTimeout'='15'
+        'AppStateRecoveryTimeout'='30'
         'AppAttemptFailureLimit'='2'
         'InstancesPerRow'='10'
         'ResetInstanceCount'='20'
@@ -4155,7 +4155,7 @@ function Assert-HybridRecoveryPrecedence {
 function Confirm-HybridUnavailableAppState {
     param([string]$State,[string]$Package,$App,[string]$Detail='')
     $App.Ready=$false
-    $timeout=10;if($Config.AppStateRecoveryTimeout){$timeout=[int]$Config.AppStateRecoveryTimeout}
+    $timeout=30;if($Config.AppStateRecoveryTimeout){$timeout=[int]$Config.AppStateRecoveryTimeout}
     $sample=if($script:HybridPresenceSamples){$script:HybridPresenceSamples[$Package]}else{$null}
     $reason=if($Detail){' '+$Detail}elseif($State -eq 'Unknown' -and $sample -and -not $sample.Available){' '+$sample.Error}else{''}
     $label=if($State -eq 'Minimized'){'Hidden'}else{$State}
@@ -5348,7 +5348,7 @@ function Read-FlowConfig {
     $values = @{
         ExcludedLdPlayerIds = ''; LdPlayerInstallPath = 'C:\LDPlayer\LDPlayer9'; LdConsolePath = ''; LogSnapshotLdPlayerId = ''
         GamePackages = ''; GamePackage = 'local.deltalite.a'; LauncherPackage = ''; ServerLink = ''; EmulatorsPerServerLink = '5'
-        LdPlayerOpenTimeout = '120'; LauncherOpenTimeout = '60'; GameJoinTimeout = '120'; GameHomeTimeout = '60'; AppStateRecoveryTimeout = '10'; GameReadyLogMarker = ''
+        LdPlayerOpenTimeout = '120'; LauncherOpenTimeout = '60'; GameJoinTimeout = '120'; GameHomeTimeout = '60'; AppStateRecoveryTimeout = '30'; GameReadyLogMarker = ''
         UniversalAdbInterval = '2'; CommandTimeout = '30'; PollInterval = '1'; MinCheckDelay = '1'; RetryDelay = '2'
         InstanceLaunchDelay = '5'; InstanceRelaunchDelay = '10'
         MaxLoadingInstances = '5'; InstancesPerRow = '10'; LoadingInstanceThreshold = '10'; MaxLoadingInstancesAboveThreshold = '3'
@@ -9752,7 +9752,7 @@ function Read-LauncherUiSettings {
     if(-not $values.Contains('UniversalAdbInterval')){$values['UniversalAdbInterval']='2'}
     if(-not $values.Contains('RobloxEndpointProxy')){$values['RobloxEndpointProxy']=''}
     if(-not $values.Contains('AppAttemptFailureLimit')){$values['AppAttemptFailureLimit']='2'}
-    if(-not $values.Contains('AppStateRecoveryTimeout')){$values['AppStateRecoveryTimeout']='10'}
+    if(-not $values.Contains('AppStateRecoveryTimeout')){$values['AppStateRecoveryTimeout']='30'}
     if(-not $values.Contains('ResetInstanceCount')){$values['ResetInstanceCount']='20'}
     if(-not $values.Contains('InstancesPerRow')){$values['InstancesPerRow']='10'}
     foreach($key in @('PackageCheckFailuresBeforeRestart','PackageCheckRecoveryCyclesBeforeRestore','AppCrashLimit')){if(-not $values.Contains($key)){$values[$key]='2'}}
