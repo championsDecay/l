@@ -1189,6 +1189,28 @@ function Initialize-LauncherPiaColorsNative {if('LauncherPiaColorPixels' -as [ty
 using System;
 using System.Runtime.InteropServices;
 public static class LauncherPiaColorPixels {
+ [DllImport("user32.dll")]static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+ [DllImport("shcore.dll")]static extern int GetProcessDpiAwareness(IntPtr process,out int awareness);
+ [DllImport("user32.dll")]static extern IntPtr MonitorFromWindow(IntPtr window,uint flags);
+ [StructLayout(LayoutKind.Sequential,CharSet=CharSet.Unicode)]struct MonitorInfo{public int Size;public WindowRect Monitor,Work;public uint Flags;[MarshalAs(UnmanagedType.ByValTStr,SizeConst=32)]public string Device;}
+ [StructLayout(LayoutKind.Explicit,Size=220)]struct DisplayMode{[FieldOffset(68)]public ushort Size;[FieldOffset(172)]public uint Width;[FieldOffset(176)]public uint Height;}
+ [DllImport("user32.dll",CharSet=CharSet.Unicode)]static extern bool GetMonitorInfo(IntPtr monitor,ref MonitorInfo info);
+ [DllImport("user32.dll",CharSet=CharSet.Unicode)]static extern bool EnumDisplaySettings(string device,int mode,ref DisplayMode info);
+ sealed class CapturePixels:IDisposable{
+  IntPtr previous;public bool Physical;
+  public CapturePixels(){try{previous=SetThreadDpiAwarenessContext(new IntPtr(-4));if(previous==IntPtr.Zero)previous=SetThreadDpiAwarenessContext(new IntPtr(-3));Physical=previous!=IntPtr.Zero;}catch(EntryPointNotFoundException){}catch(DllNotFoundException){}}
+  public void Dispose(){if(previous!=IntPtr.Zero)SetThreadDpiAwarenessContext(previous);}
+ }
+ static double LegacyCaptureScale(IntPtr window){
+  try{
+   int awareness;if(GetProcessDpiAwareness(new IntPtr(-1),out awareness)!=0||awareness!=0)return 1;
+   var info=new MonitorInfo();info.Size=Marshal.SizeOf(typeof(MonitorInfo));if(!GetMonitorInfo(MonitorFromWindow(window,2),ref info))return 1;
+   var mode=new DisplayMode();mode.Size=(ushort)Marshal.SizeOf(typeof(DisplayMode));if(!EnumDisplaySettings(info.Device,-1,ref mode)||info.Monitor.Right<=info.Monitor.Left||info.Monitor.Bottom<=info.Monitor.Top)return 1;
+   double x=mode.Width/(double)(info.Monitor.Right-info.Monitor.Left),y=mode.Height/(double)(info.Monitor.Bottom-info.Monitor.Top);
+   if(x>=1&&x<=5&&Math.Abs(x-y)<0.08)return x;
+  }catch(EntryPointNotFoundException){}catch(DllNotFoundException){}
+  return 1;
+ }
  [StructLayout(LayoutKind.Sequential)]struct Point{public int X,Y;}
  [DllImport("user32.dll")]static extern bool IsWindowVisible(IntPtr h);
  [DllImport("user32.dll")]static extern bool IsIconic(IntPtr h);
@@ -1217,10 +1239,10 @@ public static class LauncherPiaColorPixels {
  public sealed class Result{public string Color="Unknown",Detail="";public bool Visible;public int Width,Height,PowerX=-1,PowerY=-1,BarProbesMatched,BarProbesTotal,BackgroundProbesMatched,BackgroundProbesTotal;}
  static bool OwnsWindow(IntPtr handle,int pid){uint owner;return pid>0&&IsWindow(handle)&&GetWindowThreadProcessId(handle,out owner)!=0&&owner==(uint)pid;}
  static bool OwnsRenderer(IntPtr main,IntPtr renderer,int pid){return OwnsWindow(main,pid)&&IsWindow(renderer)&&(GetAncestor(renderer,2)==main||GetAncestor(renderer,3)==main);}
- static System.Drawing.Bitmap PrintClient(IntPtr window){
+ static System.Drawing.Bitmap PrintClient(IntPtr window,double pixelScale){
   WindowRect r;if(!GetClientRect(window,out r))throw new System.IO.IOException("Window client dimensions are unavailable.");
-  int width=r.Right-r.Left,height=r.Bottom-r.Top;
-  if(width<32||height<32||(long)width*height>16777216)throw new System.IO.IOException("Window client dimensions are invalid ("+width+"x"+height+").");
+  int width=(int)Math.Round((r.Right-r.Left)*pixelScale),height=(int)Math.Round((r.Bottom-r.Top)*pixelScale);
+  if(width<8||height<8||(long)width*height>16777216)throw new System.IO.IOException("Window client dimensions are invalid ("+width+"x"+height+").");
   var bitmap=new System.Drawing.Bitmap(width,height,System.Drawing.Imaging.PixelFormat.Format32bppArgb);
   try{
    using(var graphics=System.Drawing.Graphics.FromImage(bitmap)){
@@ -1232,9 +1254,13 @@ public static class LauncherPiaColorPixels {
   }catch{bitmap.Dispose();throw;}
  }
  static Result InspectWindowBitmap(System.Drawing.Bitmap bitmap,int left,int top,int width,int height,int androidWidth,int androidHeight,string detail){
-  if(width<32||height<32||left<0||top<0||left+width>bitmap.Width||top+height>bitmap.Height)throw new System.IO.IOException("Renderer bounds are outside the captured window client.");
+  if(left<0&&left>=-2){width+=left;left=0;}if(top<0&&top>=-2){height+=top;top=0;}
+  if(left+width>bitmap.Width&&left+width-bitmap.Width<=2)width=bitmap.Width-left;
+  if(top+height>bitmap.Height&&top+height-bitmap.Height<=2)height=bitmap.Height-top;
+  if(width<8||height<8||left<0||top<0||left+width>bitmap.Width||top+height>bitmap.Height)throw new System.IO.IOException("Renderer bounds are outside the captured window client.");
+  int regionLeft=left,regionTop=top,regionWidth=width,regionHeight=height;
   double scale=Math.Min(width/(double)androidWidth,height/(double)androidHeight);
-  int contentWidth=(int)Math.Round(androidWidth*scale),contentHeight=(int)Math.Round(androidHeight*scale);
+  int contentWidth=Math.Max(1,(int)Math.Round(androidWidth*scale)),contentHeight=Math.Max(1,(int)Math.Round(androidHeight*scale));
   left+=(width-contentWidth)/2;top+=(height-contentHeight)/2;
   int[] anchors={12,22,32,42,50,58,68,78,88},barY={7,18,24,30},bodyY={44,50};
   int[,] bar=new int[barY.Length,anchors.Length];bool blank=true;
@@ -1242,7 +1268,6 @@ public static class LauncherPiaColorPixels {
    int px=left+(int)Math.Round((contentWidth-1)*anchors[x]/100.0),py=top+Math.Min(contentHeight-1,(int)Math.Round(contentHeight*barY[y]/270.0));
    int rgb=bitmap.GetPixel(px,py).ToArgb()&0xffffff;bar[y,x]=rgb;if(rgb!=0&&rgb!=0xff00ff)blank=false;
   }
-  if(blank)throw new System.IO.IOException("Window capture returned blank or unpainted top-bar pixels.");
   int candidate=0,matched=0;bool valid=true;int[][] counts=new int[barY.Length][];
   for(int y=0;y<barY.Length;y++){
    counts[y]=new int[4];for(int x=0;x<anchors.Length;x++)counts[y][Classify(bar[y,x])]++;
@@ -1260,9 +1285,42 @@ public static class LauncherPiaColorPixels {
    bodyMatched+=neutral;if(neutral<7)valid=false;
   }
   string color=valid&&candidate!=0?(candidate==1?"Green":candidate==2?"Yellow":"Red"):"Unknown";
-  return new Result{Visible=true,Color=color,Width=androidWidth,Height=androidHeight,BarProbesMatched=matched,BarProbesTotal=barY.Length*anchors.Length,BackgroundProbesMatched=bodyMatched,BackgroundProbesTotal=bodyTotal,Detail=detail+"; PIA bar probes "+matched+"/"+(barY.Length*anchors.Length)+", background "+bodyMatched+"/"+bodyTotal};
+  var result=new Result{Visible=true,Color=color,Width=androidWidth,Height=androidHeight,BarProbesMatched=matched,BarProbesTotal=barY.Length*anchors.Length,BackgroundProbesMatched=bodyMatched,BackgroundProbesTotal=bodyTotal,Detail=detail+"; PIA bar probes "+matched+"/"+(barY.Length*anchors.Length)+", background "+bodyMatched+"/"+bodyTotal};
+  if(color=="Unknown"){
+   var adaptive=InspectAdaptiveBar(bitmap,left,top,contentWidth,contentHeight,androidWidth,androidHeight,detail);
+   if(adaptive.Color!="Unknown")return adaptive;
+   if(left!=regionLeft||top!=regionTop||contentWidth!=regionWidth||contentHeight!=regionHeight){adaptive=InspectAdaptiveBar(bitmap,regionLeft,regionTop,regionWidth,regionHeight,androidWidth,androidHeight,detail);if(adaptive.Color!="Unknown")return adaptive;}
+  }
+  if(blank)throw new System.IO.IOException("Window capture returned blank or unpainted top-bar pixels.");
+  return result;
+ }
+ static Result InspectAdaptiveBar(System.Drawing.Bitmap bitmap,int left,int top,int width,int height,int androidWidth,int androidHeight,string detail){
+  var result=new Result{Visible=true,Width=androidWidth,Height=androidHeight,Detail=detail+"; no complete PIA header pattern"};
+  int[] anchors={12,22,32,42,50,58,68,78,88};int step=Math.Max(1,height/800),limit=Math.Min(height-3,Math.Max(4,height*45/100));
+  int start=-1,end=-1,candidate=0,matched=0,rows=0;double darkest=256,brightest=-1;
+  for(int y=0;y<=limit;y+=step){
+   int[] counts=new int[4];int[] brightness=new int[4];int padding=0;
+   for(int x=0;x<anchors.Length;x++){
+    int rgb=bitmap.GetPixel(left+(width-1)*anchors[x]/100,top+y).ToArgb()&0xffffff,c=Classify(rgb),r=(rgb>>16)&255,g=(rgb>>8)&255,b=rgb&255;
+    counts[c]++;brightness[c]+=Math.Max(r,Math.Max(g,b));if(Math.Max(r,Math.Max(g,b))<55||rgb==0xff00ff)padding++;
+   }
+   int found=0;for(int c=1;c<=3;c++)if(counts[c]>=7)found=c;
+   if(start<0){if(found==0){if(padding<7)return result;continue;}start=y;candidate=found;}
+   if(found!=candidate)break;
+   end=y;rows++;matched+=counts[candidate];double shade=brightness[candidate]/(double)counts[candidate];darkest=Math.Min(darkest,shade);brightest=Math.Max(brightest,shade);
+  }
+  if(start<0||end<start||rows<2||brightest-darkest<6)return result;
+  int bodyMatched=0;int[] bodyY={end+step,end+step+Math.Max(1,(end-start)/5)};
+  foreach(int y in bodyY){
+   if(y>=height)return result;int neutral=0;
+   for(int x=0;x<anchors.Length;x++){int rgb=bitmap.GetPixel(left+(width-1)*anchors[x]/100,top+y).ToArgb()&0xffffff,r=(rgb>>16)&255,g=(rgb>>8)&255,b=rgb&255;if(Math.Max(r,Math.Max(g,b))-Math.Min(r,Math.Min(g,b))<=35)neutral++;}
+   if(neutral<7)return result;bodyMatched+=neutral;
+  }
+  result.Color=candidate==1?"Green":candidate==2?"Yellow":"Red";result.BarProbesMatched=matched;result.BarProbesTotal=rows*anchors.Length;result.BackgroundProbesMatched=bodyMatched;result.BackgroundProbesTotal=18;
+  result.Detail=detail+"; adaptive PIA header at "+(top+start)+".."+(top+end)+" in "+width+"x"+height+" pixels";return result;
  }
  static Result CaptureWindow(long mainHandle,long renderHandle,int pid,int androidWidth,int androidHeight){
+  using(var pixels=new CapturePixels()){
   var main=new IntPtr(mainHandle);var renderer=new IntPtr(renderHandle);
   if(!OwnsRenderer(main,renderer,pid))throw new System.IO.IOException("PIA renderer is not attached to the current emulator window (main="+mainHandle+", renderer="+renderHandle+", process="+pid+").");
   bool minimized=IsIconic(main);
@@ -1275,19 +1333,21 @@ public static class LauncherPiaColorPixels {
    }
    if(!OwnsRenderer(main,renderer,pid))throw new System.IO.IOException("PIA emulator closed during capture.");
    WindowRect r;if(!GetClientRect(renderer,out r))throw new System.IO.IOException("PIA renderer size is unavailable.");
-   int width=r.Right-r.Left,height=r.Bottom-r.Top;
-   if(width<32||height<32||(long)width*height>16777216||androidWidth<32||androidHeight<32)throw new System.IO.IOException("PIA renderer dimensions are invalid.");
-   string detail=minimized?"Emulator window capture; minimized state preserved":"Emulator window capture",rendererFailure="";Result result=null;
-   try{using(var bitmap=PrintClient(renderer)){result=InspectWindowBitmap(bitmap,0,0,width,height,androidWidth,androidHeight,detail);}}catch(System.IO.IOException failure){rendererFailure=failure.Message;}
+   double pixelScale=pixels.Physical?1:LegacyCaptureScale(renderer);
+   int width=(int)Math.Round((r.Right-r.Left)*pixelScale),height=(int)Math.Round((r.Bottom-r.Top)*pixelScale);
+   if(width<8||height<8||(long)width*height>16777216||androidWidth<32||androidHeight<32)throw new System.IO.IOException("PIA renderer dimensions are invalid.");
+   string detail=(minimized?"Emulator window capture; minimized state preserved":"Emulator window capture")+"; "+width+"x"+height+" physical pixels",rendererFailure="";Result result=null;
+   try{using(var bitmap=PrintClient(renderer,pixelScale)){result=InspectWindowBitmap(bitmap,0,0,width,height,androidWidth,androidHeight,detail);}}catch(System.IO.IOException failure){rendererFailure=failure.Message;}
    if(result==null||result.Color=="Unknown"){
     if(!OwnsRenderer(main,renderer,pid))throw new System.IO.IOException("PIA emulator changed during capture.");
-    var origin=new Point();MapWindowPoints(renderer,main,ref origin,1);
-    try{using(var bitmap=PrintClient(main)){var fallback=InspectWindowBitmap(bitmap,origin.X,origin.Y,width,height,androidWidth,androidHeight,detail+"; main-window renderer crop");if(fallback.Color!="Unknown"||result==null)result=fallback;}}
+    var origin=new Point();MapWindowPoints(renderer,main,ref origin,1);origin.X=(int)Math.Round(origin.X*pixelScale);origin.Y=(int)Math.Round(origin.Y*pixelScale);
+    try{using(var bitmap=PrintClient(main,pixelScale)){var fallback=InspectWindowBitmap(bitmap,origin.X,origin.Y,width,height,androidWidth,androidHeight,detail+"; main-window renderer crop");if(fallback.Color!="Unknown"||result==null)result=fallback;}}
     catch(System.IO.IOException failure){if(result==null)throw new System.IO.IOException("Renderer capture: "+rendererFailure+" Main-window capture: "+failure.Message);}
    }
    if(!OwnsRenderer(main,renderer,pid))throw new System.IO.IOException("PIA emulator changed during capture.");
    return result;
   }finally{if(minimized&&OwnsWindow(main,pid))ShowWindowAsync(main,7);}
+  }
  }
  public static Result ReadWindow(long main,long renderer,int pid,int width,int height,int milliseconds,string stop){
   if(!String.IsNullOrEmpty(stop)&&System.IO.File.Exists(stop))throw new OperationCanceledException("Stopped before PIA window capture.");
@@ -1522,14 +1582,16 @@ function Get-LauncherPiaCandidate {
 }
 function Wait-LauncherPiaColor {
     param([scriptblock]$Condition,[datetime]$Deadline,[string]$Stage)
+    $lastDetail=''
     while((Get-LauncherVpnTime) -lt $Deadline){
         Assert-PoolSetupTurn
         if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped while checking PIA color.')}
-        try{$screen=Get-LauncherPiaVisualUi $Deadline;if(& $Condition $screen){return $screen}}catch [TimeoutException]{if($_.Exception.Data['PiaScreenshotUnavailable']){throw}}
+        try{$screen=Get-LauncherPiaVisualUi $Deadline;$lastDetail=$screen.DocumentElement.GetAttribute('vpn-color-detail');if(& $Condition $screen){return $screen}}catch [TimeoutException]{if($_.Exception.Data['PiaScreenshotUnavailable']){throw}}
         $remaining=[int][math]::Ceiling(($Deadline-(Get-LauncherVpnTime)).TotalSeconds)
         if($remaining -gt 0){Wait-FlowPause ([math]::Min([int]$Config.VpnPollInterval,$remaining))}
     }
-    throw [TimeoutException]::new("PIA timed out: $Stage.")
+    $detail=if($lastDetail){' Last capture: '+$lastDetail}else{''}
+    throw [TimeoutException]::new("PIA timed out: $Stage."+$detail)
 }
 function Get-LauncherPiaUi {
     param([datetime]$Deadline=[datetime]::MaxValue)
