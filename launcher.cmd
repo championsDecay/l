@@ -280,6 +280,18 @@ function Read-LauncherPiaAssignment {
         return $record
     }catch{throw "Saved VPN assignment for LDPlayer $Id is invalid. The file was kept; no new location was assigned."}
 }
+function Complete-LauncherPiaReconnect {
+    param([string]$Token)
+    if(-not $Token){return}
+    $held=Enter-LauncherPiaAssignmentLock $Config
+    try{
+        $pending=Read-LauncherPiaReconnect
+        if(-not $pending){return}
+        if($pending.Token -cne $Token){throw 'The pending VPN reconnect changed. Its flag was kept.'}
+        if(-not (Read-LauncherPiaAssignment)){throw 'VPN assignment is not saved. Its reconnect flag was kept.'}
+        [IO.File]::Delete((Get-LauncherPiaReconnectPath))
+    }finally{if($held){$held.ReleaseMutex();$held.Dispose()}}
+}
 function Get-LauncherPiaSavedAssignments {
     param($Settings=$Config)
     $directory=[IO.Path]::GetDirectoryName((Get-LauncherPiaAssignmentPath $Settings 0))
@@ -300,6 +312,16 @@ function Enter-LauncherPiaAssignmentLock {
         while(-not $held){if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped while saving VPN assignment.')};try{$held=$mutex.WaitOne(200)}catch [Threading.AbandonedMutexException]{$held=$true}}
         return $mutex
     }catch{$mutex.Dispose();throw}
+}
+function Read-LauncherPiaReconnect {
+    param($Settings=$Config,[int]$Id=$InstanceIndex)
+    $path=Get-LauncherPiaReconnectPath $Settings $Id
+    if(-not [IO.File]::Exists($path)){return $null}
+    try{
+        $record=ConvertFrom-Json ([IO.File]::ReadAllText($path))
+        if($record.Version -ne 1 -or $record.EmulatorId -ne $Id -or $record.Token -notmatch '^[a-f0-9]{32}$'){throw 'Invalid reconnect record.'}
+        return $record
+    }catch{throw "Pending VPN reconnect for LDPlayer $Id is invalid. The file was kept."}
 }
 function Save-LauncherPiaSuccessfulAssignment {
     param([string]$LocationName,[string]$PublicIp)
@@ -342,6 +364,11 @@ function Reject-LauncherUnassignedPiaLocation {
         $script:PiaRejected=@{}
         if($locations.Count -gt 1){foreach($entry in $locations){if($entry.Name -ceq $Location){$script:PiaRejected[[string]$entry.Id]=$true}}}
     }
+}
+function Get-LauncherPiaReconnectPath {
+    param($Settings=$Config,[int]$Id=$InstanceIndex)
+    $directory=[IO.Path]::GetDirectoryName((Get-LauncherPiaAssignmentPath $Settings $Id))
+    return (Join-Path $directory ("pending/$Id.json"))
 }
 function Get-LauncherUnassignedPiaCandidate {
     if(-not $script:PiaRejected){$script:PiaRejected=@{}}
@@ -425,6 +452,19 @@ function Get-LauncherPiaPublicIp {
         $failure.Data['PiaPublicIpUnavailable']=$true;throw $failure
     }
 }
+function Test-LauncherPiaSavedVpnConnected {
+    $deadline=(Get-LauncherVpnTime).AddSeconds([int]$Config.CommandTimeout)
+    try{$reply=Invoke-LauncherPiaNative 'shell dumpsys -t 5 connectivity; echo LAUNCHER_VPN_CHECK_DONE:$?' $deadline -AllowUnacknowledged}
+    catch [TimeoutException]{ $failure=[TimeoutException]::new('Android VPN connection status is unavailable.',$_.Exception);$failure.Data['PiaStartupVpnStatusUnavailable']=$true;throw $failure }
+    $text=[regex]::Replace([string]$reply,'(?m)^LAUNCHER_VPN_CHECK_DONE:[0-9]+\s*$','').Trim()
+    if($reply -notmatch '(?m)^LAUNCHER_VPN_CHECK_DONE:0\s*$' -or -not $text -or $text -match 'DUMP TIMEOUT|Permission Denial|SecurityException'){
+        $failure=[TimeoutException]::new('Android VPN connection status is unavailable.');$failure.Data['PiaStartupVpnStatusUnavailable']=$true;throw $failure
+    }
+    foreach($agent in [regex]::Matches($text,'(?m)^\s*NetworkAgentInfo[^\r\n]*')){
+        if(($agent.Value -match '\btype:\s*VPN\[' -and $agent.Value -match '\bstate:\s*CONNECTED/CONNECTED\b') -or $agent.Value -match '\bni\{VPN\s+CONNECTED\b'){return $true}
+    }
+    return $false
+}
 function ConvertTo-LauncherPiaPublicIp {
     param([string]$Value)
     $address=$null
@@ -432,6 +472,16 @@ function ConvertTo-LauncherPiaPublicIp {
     $bytes=$address.GetAddressBytes()
     if($bytes[0] -in @(0,10,127) -or $bytes[0] -ge 224 -or ($bytes[0] -eq 172 -and $bytes[1] -ge 16 -and $bytes[1] -le 31) -or ($bytes[0] -eq 192 -and $bytes[1] -eq 168) -or ($bytes[0] -eq 169 -and $bytes[1] -eq 254) -or ($bytes[0] -eq 100 -and $bytes[1] -ge 64 -and $bytes[1] -le 127)){throw [IO.IOException]::new('PIA returned a local address instead of a public VPN IP.')}
     return $address.ToString()
+}
+function Request-LauncherPiaReconnect {
+    param($Settings=$Config,[int]$Id=$InstanceIndex)
+    if(Read-LauncherPiaReconnect $Settings $Id){return}
+    $path=Get-LauncherPiaReconnectPath $Settings $Id
+    $null=[IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($path))
+    $record=@{Version=1;EmulatorId=$Id;Token=[guid]::NewGuid().ToString('N');Reason='Data replacement';CreatedUtc=[datetime]::UtcNow.ToString('o')}
+    Write-TemplateStageManifest $path $record
+    $confirmed=Read-LauncherPiaReconnect $Settings $Id
+    if($confirmed.Token -cne $record.Token){throw 'Pending VPN reconnect did not verify.'}
 }
 function Stop-LauncherUiRandomText {
     if($Ui.RandomTextTask){[IO.File]::WriteAllText($Ui.RandomTextTask.StopPath,'stop');Set-LauncherUiProperty $Ui.RandomText Text 'Cancelling typing...'}
@@ -562,7 +612,7 @@ function Request-HybridMonitorSetup {
 }
 function Complete-HybridHealthySetup {
     param($Record)
-    if($Config.LauncherVpnOnly -or (Test-EmulatorPoolReplacementQueued $Record) -or $script:PendingDataReplacement -or $script:PendingEmulatorRestore -or $script:AppCrashRestartPending -or $script:AppAttemptReplacementPending -or $script:BothAppsVpnRecovery -or $script:HybridForceJoinAfterRecovery){return $false}
+    if($Config.LauncherVpnOnly -or (Test-EmulatorPoolReplacementQueued $Record) -or $script:PendingDataReplacement -or $script:PendingEmulatorRestore -or $script:AppCrashRestartPending -or $script:AppAttemptReplacementPending -or $script:HybridForceJoinAfterRecovery){return $false}
     if($script:PoolPendingRecovery -and $script:PoolPendingRecovery.EmulatorOnly){return $false}
     $base=$Config
     try{
@@ -570,6 +620,7 @@ function Complete-HybridHealthySetup {
         if(-not $instance -or $instance.ProcessId -le 0 -or -not $instance.AndroidStarted -or $script:NoRootReadyBoot -ne $instance.ProcessId -or $script:HybridBoot -ne $instance.ProcessId -or -not $script:HybridApps){return $false}
         if((Get-NoRootRootMode) -or (Test-PoolScheduledRestartDue $instance)){return $false}
         if(Read-PendingDataReplacement){return $false}
+        if(Read-LauncherPiaReconnect){return $false}
         foreach($package in $base.GamePackages){
             $app=$script:HybridApps[$package]
             if(-not $app -or ($app.NeedsFreshJoin -and -not $app.LinkSentUtc)){return $false}
@@ -3451,6 +3502,7 @@ function Invoke-DataReplacement {
         Assert-DataReplacementClosed $Config $id $journal
         $targetConfig=Join-Path $Config.LdPlayerInstallPath "vms\config\leidian$id.config"
         foreach($file in @((Join-Path $root 'data.vmdk'),(Join-Path $root 'sdcard.vmdk'),(Join-Path $root 'leidian.vbox'),$targetConfig)){Assert-LauncherManagedPath $file (Join-Path $Config.LdPlayerInstallPath 'vms');if([IO.File]::Exists($file)){$lock=[IO.File]::Open($file,[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None);$lock.Dispose()}}
+        Request-LauncherPiaReconnect $Config $id
         $journal.Phase='Installing';Write-TemplateStageManifest $path $journal
         foreach($name in @('data.vmdk','sdcard.vmdk','leidian.vbox','leidian.config')){
             if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped during data replacement; continuation will start from template 0 again.')}
@@ -3635,7 +3687,7 @@ function Reset-DataReplacementRuntime {
     $script:NoRootAdbCheckedBoot=0;$script:NoRootReadyBoot=0;$script:RequiredAppsCheckedKey=$null
     $script:CurrentEmulatorInstance=$null;$script:StartupFailureCount=0;$script:VpnVerifiedBoot=0
     $script:EmulatorUptimeProcessId=0;$script:FlowTimeoutCounts=@{}
-    $script:HybridApps=$null;$script:HybridBoot=0;$script:HybridCapture=$null;$script:HybridPresenceSamples=$null;$script:BothAppsVpnRecovery=$null
+    $script:HybridApps=$null;$script:HybridBoot=0;$script:HybridCapture=$null;$script:HybridPresenceSamples=$null
     $script:AppWindowSnapshotTicks=0;$script:NoRootCrashCheckTicks=0;$script:PoolPendingRecovery=$null
     $script:PoolAppState=$null;$script:GameLinkSentAt=@{}
     Reset-AppCrashTracking;Reset-PackageCheckRecovery;Clear-ProcessCheckCache
@@ -4100,71 +4152,6 @@ function Assert-HybridRecoveryPrecedence {
         Request-DataReplacement 'The Android crash limit was already reached. Completing recovery before checking Roblox endpoint status.'
     }
 }
-function Invoke-HybridBothAppVpnRecovery {
-    param($Instance,$Apps,[switch]$Confirmed)
-    if($script:PoolRole -ne 'Setup' -or $Config.LauncherVpnOnly -or -not $Instance -or -not $Apps){return $false}
-    $packages=@($Config.GamePackages|Select-Object -Unique)
-    if($packages.Count -ne 2){return $false}
-    $base=$Config
-    try{
-        if($script:BothAppsVpnRecovery -and $script:BothAppsVpnRecovery.Boot -ne $Instance.ProcessId){$script:BothAppsVpnRecovery=$null}
-        if(-not $script:BothAppsVpnRecovery){
-            foreach($package in $packages){
-                $app=$Apps[$package]
-                if(-not $app){return $false}
-                if($app.OpenRequestUtc -and ([datetime]::UtcNow-$app.OpenRequestUtc).TotalSeconds -lt [math]::Max(1,[int]$Config.LauncherOpenTimeout)){return $false}
-                if($app.LinkSentUtc -and ([datetime]::UtcNow-$app.LinkSentUtc).TotalSeconds -lt [math]::Max(1,[int]$Config.GameJoinTimeout)){return $false}
-            }
-            $states=@{}
-            foreach($package in $packages){
-                $Config=$base.Clone();$Config.GamePackage=$package;$Config.LauncherPackage=$package
-                try{$states[$package]=Get-LauncherSessionState}
-                catch [InvalidOperationException]{
-                    $failure=$_.Exception
-                    for($depth=0;$failure -and $depth -lt 12 -and -not $failure.Data['GameStatusReadFailed'];$depth++){$failure=$failure.InnerException}
-                    if(-not $failure -or -not $failure.Data['GameStatusReadFailed']){throw}
-                    $states[$package]='Unknown';$script:AppWindowSnapshotTicks=0
-                }
-            }
-            if(@($states.Values|Where-Object{$_ -notin @('Closed','Unknown','Minimized','Crashed','NotResponding','Disconnected')}).Count){return $false}
-            if(-not $Confirmed -and @($states.Values|Where-Object{$_ -in @('Unknown','Minimized')}).Count){return $false}
-            $script:BothAppsVpnRecovery=@{Boot=$Instance.ProcessId;Phase='Closing';PreviousLocation=[string]$script:PiaSelectedLocation}
-            foreach($package in $packages){
-                $Config=$base.Clone();$Config.GamePackage=$package;$Config.LauncherPackage=$package
-                $key=Get-AppAttemptFailureKey $package
-                if($key){Register-AppAttemptFailure -Package $package -AttemptKey $key -Reason 'Both game apps need recovery.'}
-            }
-            Assert-HybridRecoveryPrecedence
-            Write-FlowStatus 'Both game apps need recovery. Checking Android before reconnecting VPN with its saved location.' -Key BothAppsVpn -Emulator
-        }
-        $Config=$base
-        Enter-EmulatorLoadingSlot
-        if($script:BothAppsVpnRecovery.Phase -eq 'Closing'){
-            if(-not (Test-EmulatorResponsive -InstanceInfo $Instance)){
-                $script:BothAppsVpnRecovery=$null
-                Close-NoRootManagedInstance
-                $signal=[OperationCanceledException]::new('Android is not responding. Emulator closed; normal startup recovery is queued.')
-                $signal.Data['PoolNeedsSetup']=$true;throw $signal
-            }
-            Close-HybridAppsForVpnRecovery
-            foreach($package in $packages){
-                $app=$Apps[$package]
-                $app.Ready=$false;$app.AttemptId=$null;$app.LinkSentUtc=$null;$app.JoiningUtc=$null;$app.Opened=$false;$app.OpenedUtc=$null;$app.OpenRequestUtc=$null
-                $app.RecoveryPending=$true;$app.RecoveryCloseCompleted=$true;$app.RecoveryReason='Both apps needed VPN recovery.';$app.NeedsFreshJoin=$true
-                $app.RecoveryCheckUtc=$null;$app.NegativeCount=0;$app.LastNegativeTicks=0L;$app.LastState='Closed'
-            }
-            $script:AppWindowSnapshotTicks=0;$script:HybridCapture=$null;$script:HybridPresenceSamples=@{}
-            $script:VpnVerifiedBoot=0;$script:PiaAssumedBoot=0;$script:PiaRecoveryPending=$false;$script:PiaPendingProtected=$null;$script:PiaRejected=@{}
-            Reject-LauncherPiaLocation ([string]$script:BothAppsVpnRecovery.PreviousLocation)
-            $script:BothAppsVpnRecovery.Phase='VPN'
-            Write-FlowStatus 'Apps closed. Reconnecting PIA before reopening the games.' -Key BothAppsVpn -Emulator
-        }
-        $script:RecoveryScope='VPN';Ensure-SessionVpn;$script:RecoveryScope='Game'
-        $script:BothAppsVpnRecovery=$null
-        Write-FlowStatus 'VPN recovery completed. Resuming game setup.' -Key BothAppsVpn -Emulator
-        return $true
-    }finally{$Config=$base}
-}
 function Confirm-HybridUnavailableAppState {
     param([string]$State,[string]$Package,$App,[string]$Detail='')
     $App.Ready=$false
@@ -4282,7 +4269,6 @@ function Get-LauncherEndpointUiModel {
 }
 function Reset-HybridAppForRecovery {
     param([string]$Package,$App,[string]$Reason)
-    if(Invoke-HybridBothAppVpnRecovery -Instance $script:CurrentEmulatorInstance -Apps $script:HybridApps -Confirmed){return}
     $App.RecoveryPending=$true;$App.RecoveryReason=$Reason;$App.NeedsFreshJoin=$true
     if($script:PoolRole -eq 'Setup'){Register-GameAttemptFailure -Reason $Reason}
     $App.Ready=$false;$App.AttemptId=$null;$App.LinkSentUtc=$null;$App.JoiningUtc=$null;$App.Opened=$false;$App.OpenedUtc=$null;$App.OpenRequestUtc=$null;$App.NegativeCount=0;$App.LastNegativeTicks=0L;$App.RecoveryCheckUtc=$null
@@ -4300,17 +4286,6 @@ function Reset-HybridAppForRecovery {
     Invoke-Ld -Arguments @('killapp','--index',"$InstanceIndex",'--packagename',$Package)|Out-Null
     $App.RecoveryCloseCompleted=$true
     Write-FlowStatus ($Reason+' App closed; reopening through setup.') -Key Recovery
-}
-function Close-HybridAppsForVpnRecovery {
-    $installed=Invoke-Android 'shell pm list packages -3 && echo LAUNCHER_APP_LIST_DONE'
-    if($installed -notmatch '(?m)^LAUNCHER_APP_LIST_DONE\s*$'){throw [TimeoutException]::new('Could not list apps before VPN recovery.')}
-    $packages=@($Config.GamePackages)+@('com.privateinternetaccess.android')
-    foreach($line in ($installed -split '\r?\n')){if($line -match '^package:([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+)\s*$'){$packages+=$Matches[1]}}
-    $packages=@($packages|Where-Object{$_ -match '^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$'}|Sort-Object -Unique)
-    $command='shell for p in '+($packages -join ' ')+'; do if ! am force-stop $p; then echo APP_CLOSE_FAILED:$p; exit 1; fi; if pidof $p >/dev/null 2>&1; then echo APP_CLOSE_FAILED:$p; exit 1; fi; done; echo LAUNCHER_APPS_CLOSED'
-    $reply=Invoke-Android $command
-    if($reply -match 'APP_CLOSE_FAILED:' -or $reply -notmatch '(?m)^LAUNCHER_APPS_CLOSED\s*$'){throw [TimeoutException]::new('Apps have not all closed. VPN recovery will retry before reconnecting.')}
-    $script:PiaCaptureRetryBoot=0
 }
 function Get-AppAttemptFailureKey {
     param([string]$Package=$Config.GamePackage)
@@ -6184,12 +6159,24 @@ function Ensure-SessionVpn {
     param([switch]$Force)
     Assert-PoolSetupTurn
     $null=Get-LauncherPiaAvailableLocations $Config
-    if(-not $Force -and $script:VpnVerifiedBoot -eq $script:AppDataBootIdentity -and $script:AppDataBootIdentity -gt 0 -and $script:PiaVerifiedGroup -ceq $Config.PiaServerGroup){return}
+    $reconnect=Read-LauncherPiaReconnect
+    if(-not $reconnect -and -not $Force -and $script:VpnVerifiedBoot -eq $script:AppDataBootIdentity -and $script:AppDataBootIdentity -gt 0 -and $script:PiaVerifiedGroup -ceq $Config.PiaServerGroup){return}
     if(-not $script:PiaRejected){$script:PiaRejected=@{}}
     $script:RecoveryScope='VPN'
     while($true){
         try{
-            if(Test-LauncherRunningGameApp){Set-LauncherPiaAssumedReady;$script:RecoveryScope='Game';return}
+            if(-not $reconnect -and (Test-LauncherRunningGameApp)){Set-LauncherPiaAssumedReady;$script:RecoveryScope='Game';return}
+            if(-not $reconnect -and $script:PiaStartupVpnCheckBoot -ne $script:AppDataBootIdentity){
+                $assignment=Read-LauncherPiaAssignment
+                if($assignment -and (Test-LauncherPiaSavedVpnConnected)){
+                    $script:PiaStartupVpnCheckBoot=$script:AppDataBootIdentity
+                    $script:VpnVerifiedBoot=$script:AppDataBootIdentity;$script:PiaVerifiedGroup=$Config.PiaServerGroup
+                    $script:VpnConnectionFailureCount=0;$script:PiaRecoveryPending=$false;$script:PiaPendingProtected=$null;$script:PiaCaptureRetryBoot=0
+                    Write-FlowStatus 'Saved VPN assignment found; VPN is already connected. PIA setup skipped.' -Key PiaStartupVpn -Emulator
+                    $script:RecoveryScope='Game';return
+                }
+                $script:PiaStartupVpnCheckBoot=$script:AppDataBootIdentity
+            }
             if($script:PiaWaitingForLocation){$reserved=Get-LauncherPiaCandidate;$script:PiaReservedNext=@{Location=$reserved;Boot=$script:AppDataBootIdentity;Country=$Config.PiaServerGroup}}
             $name=if($script:PiaRecoveryPending){Get-LauncherPiaPendingProtected}else{$null}
             if(-not $name){
@@ -6212,6 +6199,7 @@ function Ensure-SessionVpn {
             }
             Write-FlowStatus ('VPN verified: 3 Google pings passed. Saved '+$name+' / '+$publicIp+'.') -Key PiaPing -Emulator
             Hide-LauncherPia
+            if($reconnect){Complete-LauncherPiaReconnect ([string]$reconnect.Token)}
             $script:VpnConnectionFailureCount=0;$script:VpnVerifiedBoot=$script:AppDataBootIdentity;$script:PiaVerifiedGroup=$Config.PiaServerGroup;$script:PiaRejected=@{};$script:PiaRecoveryPending=$false;$script:PiaPendingProtected=$null;$script:PiaCaptureRetryBoot=0
             Write-FlowStatus ('PIA connected (green top bar): '+$name+'.') -Key PiaConnected -Emulator
             $script:RecoveryScope='Game';return
@@ -6219,6 +6207,10 @@ function Ensure-SessionVpn {
         catch [OperationCanceledException]{throw}
         catch [TimeoutException]{
             if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped before PIA recovery.')}
+            if($_.Exception.Data['PiaStartupVpnStatusUnavailable']){
+                Write-FlowStatus 'VPN connection status unavailable. Queued for another setup check.' -Key PiaStartupVpn -Emulator
+                $waiting=[OperationCanceledException]::new('Waiting for the initial VPN connection check.');$waiting.Data['PoolNeedsSetup']=$true;throw $waiting
+            }
             if($_.Exception.Data['PiaReaderUnavailable']){
                 Write-FlowStatus 'PIA controls are not ready. Retrying the reader transfer; the VPN is left unchanged.' -Key PiaReader -Emulator
                 $script:PiaCaptureRetryBoot=$script:AppDataBootIdentity
@@ -8424,51 +8416,13 @@ function Wait-LauncherInGame {
 
 function Request-MonitorQuickRecovery {
     param([string]$Package=$Config.GamePackage,$Failure,[switch]$HealthOnly,[switch]$EmulatorOnly,[switch]$EmulatorUnresponsive)
-    if($script:PoolRole -ne 'Monitor'){throw 'Quick monitor recovery belongs only to the monitor worker.'}
-    if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Tool stopped before monitor cleanup.')}
+    if($script:PoolRole -ne 'Monitor'){throw 'Monitor setup requests belong only to the monitor worker.'}
+    if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Tool stopped before queuing setup.')}
     if($Failure -and $Failure.Data['InstanceInventoryUnavailable']){return $false}
     if($Failure -and $Failure.Data['GamePackage']){$Package=[string]$Failure.Data['GamePackage']}
     if($Config.GamePackages -cnotcontains $Package){$Package=$Config.GamePackage}
-    $responsive=$false
-    if(-not $EmulatorUnresponsive){$responsive=Test-EmulatorResponsive -InstanceInfo $script:CurrentEmulatorInstance}
-    if($HealthOnly -and $responsive){
-        $script:PoolPendingRecovery=$null
-        Write-FlowStatus 'Android is responding. Keeping the app open after the unavailable status read; the monitor will check again normally.'
-        return $false
-    }
-    $kind=if(-not $responsive){'Emulator'}elseif(-not $EmulatorOnly){'App'}else{''}
-    $script:PoolPendingRecovery=@{Package=$Package;EmulatorOnly=([bool]$EmulatorOnly -or -not $responsive);HealthOnly=$false;CloseRequested=$kind}
-    if($script:PoolAppState){
-        foreach($app in $script:PoolAppState.Apps){
-            if($kind -eq 'Emulator' -or $app.Config.GamePackage -ceq $Package){$app.Ready=$false;if($kind -eq 'Emulator'){$app.Confirmed=$false}}
-        }
-    }
-    if(-not $kind){return $true}
-    if($kind -eq 'App' -and $Failure -and $Failure.Data['AppAlreadyClosed']){
-        Write-FlowStatus 'The app was already observed closed. Queuing its next setup turn without another close command.'
-        return $true
-    }
-    try{
-        if($kind -eq 'Emulator'){
-            Set-EmulatorLiveObservation -EmulatorState CloseRequested
-            Write-FlowStatus 'Monitor: Android/ADB is not responding. Sending LDPlayer close; startup and recovery will wait for a setup worker.'
-            $reply=Invoke-Ld -Arguments @('quit','--index',"$InstanceIndex")
-        }else{
-            Set-EmulatorLiveObservation -AppState CloseRequested -Package $Package
-            Write-FlowStatus "Monitor: closing $Package now. Reopening and rejoining will wait for a setup worker."
-            $reply=Invoke-Ld -Arguments @('killapp','--index',"$InstanceIndex",'--packagename',$Package)
-            if($reply -match '(?i)(device.*not found|device offline|cannot connect|error: closed|no devices/emulators found)'){throw [TimeoutException]::new('ADB is unavailable during the monitor close command.')}
-        }
-        
-        
-    }catch [System.Management.Automation.PipelineStoppedException]{throw}
-    catch{
-        if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Tool stopped during monitor cleanup.')}
-        $adbUnavailable=$_.Exception.Data['LdCommandTimedOut'] -or $_.Exception -is [TimeoutException] -or $_.Exception.Message -match '(?i)(device.*not found|device offline|cannot connect|error: closed|no devices/emulators found)'
-        if($kind -eq 'App' -and $adbUnavailable){
-            $null=Request-MonitorQuickRecovery -Package $Package -EmulatorUnresponsive
-        }else{Write-FlowStatus 'The monitor close command could not finish. The emulator remains queued; its setup worker will inspect the current state.'}
-    }
+    $script:PoolPendingRecovery=@{Package=$Package;EmulatorOnly=([bool]$EmulatorOnly -or [bool]$EmulatorUnresponsive);HealthOnly=[bool]$HealthOnly}
+    if($script:PoolAppState){foreach($app in $script:PoolAppState.Apps){if($EmulatorUnresponsive -or $app.Config.GamePackage -ceq $Package){$app.Ready=$false}}}
     return $true
 }
 
@@ -8492,7 +8446,6 @@ function Invoke-ResilientEmulatorFlow {
     Test-NoRootAppCrashLimit -Instance $instance
     Assert-HybridRecoveryPrecedence
     if($script:PoolRole -ne 'Monitor'){
-        $null=Invoke-HybridBothAppVpnRecovery -Instance $instance -Apps $apps
         $script:RecoveryScope='VPN';Ensure-SessionVpn;$script:RecoveryScope='Game'
         if($script:PoolPendingRecovery){$pending=$script:PoolPendingRecovery;if($apps.ContainsKey([string]$pending.Package)){$apps[[string]$pending.Package].Ready=$false};$script:PoolPendingRecovery=$null}
     }
