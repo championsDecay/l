@@ -48,50 +48,6 @@ function New-LauncherCachedRestorationPlan {
     $vmText=$xml.OuterXml;if($oldName -match '^leidian\d+$'){$vmText=$vmText -replace ([regex]::Escape($oldName)+'(?=[\\/."\s]|$)'),("leidian$Id")}
     return @{Id=$Id;VmUuid=$vmUuid;DataUuid=$dataUuid;SdUuid=$sdUuid;Identity=$identity;AdapterMacs=$adapterMacs;VmText=$vmText;ConfigText=($configuration|ConvertTo-Json -Depth 40);IdentityFiles=@();CacheToken=$Cache.Token;Attempt=$Attempt}
 }
-function Invoke-LauncherLegacyAppDataExport {
-    param($Settings,[string]$StopPath)
-    $Config=$Settings;Initialize-OfflineDiskNative;Assert-LauncherAppDataInstancesClosed $Settings 'exporting session backups'
-    $directory=Get-LauncherConfigRoot $Settings.ConfigFilePath;$paths=Get-LauncherRunPaths $directory;$mutex=[Threading.Mutex]::new($false,$paths.MutexName);$held=$false;$manifest=$null;$stage=''
-    try{
-        try{$held=$mutex.WaitOne(0)}catch [Threading.AbandonedMutexException]{$held=$true};if(-not $held){throw 'Stop the launcher before exporting session backups.'}
-        $ids=@(Get-LauncherBackedUpIds $Settings|Where-Object{$Settings.ExcludedLdPlayerIds -notcontains $_}|Sort-Object);if(-not $ids.Count){throw 'No included session backup was found.'}
-        foreach($id in $ids){if(-not (Test-LauncherCurrentSessionBackup (Get-DiskBackupEntry $Settings $id -Verify))){throw "Backup $id needs the strict app-data upgrade. Start Games + VPN with its original emulator files available before exporting."}}
-        $stage=Join-Path $directory ('app-data-export-'+[DateTime]::Now.ToString('yyyyMMdd-HHmmss')+'-'+[guid]::NewGuid().ToString('N').Substring(0,8));[IO.Directory]::CreateDirectory($stage)|Out-Null;Protect-DiskBackupDirectory $stage
-        $manifest=@{Version=3;Kind='EmulatorAppDataExport';Profile='StrictAssetAppDataV2';State='Exporting';StartedUtc=[DateTime]::UtcNow.ToString('o');EmulatorIds=$ids;Packages=@($Settings.GamePackages);Apps=@()};Write-TemplateStageManifest (Join-Path $stage 'export.json') $manifest
-        foreach($id in $ids){
-            $backup=Get-DiskBackupEntry $Settings $id -Verify
-            foreach($package in $Settings.GamePackages){
-                if([IO.File]::Exists($StopPath)){throw [OperationCanceledException]::new('Session export stopped.')}
-                Assert-LauncherAppDataInstancesClosed $Settings 'exporting session backups'
-                $folder=Join-Path $stage "$id\$package";[IO.Directory]::CreateDirectory($folder)|Out-Null;$archive=Join-Path $folder 'app-data.tar'
-                $plan=@(Get-LauncherSessionBackupFilePlan $backup $package)
-                $entries=[Collections.Generic.List[LauncherImportEntry]]::new();foreach($item in $plan){$e=[LauncherImportEntry]::new();$e.Path=$item.RelativePath;$e.Content=$item.BackupName;$e.Type=if($item.Kind -eq 'Directory'){'5'}elseif($item.Kind -eq 'Link'){'2'}else{'0'};$e.Size=$item.Length;$e.Mode=$item.Mode;$e.Link=$item.Link;$entries.Add($e)}
-                $dirs=[LauncherSessionTreeArchive]::Export((Join-Path $backup.Directory $package),$package,$archive,$entries.ToArray(),$StopPath)
-                $payload=[long]($plan|Where-Object Kind -eq 'File'|Measure-Object Length -Sum).Sum
-                $manifest.Apps+=@{EmulatorId=$id;Package=$package;Archive="$id/$package/app-data.tar";Sha256=(Get-FileHash -LiteralPath $archive).Hash;Files=@($plan|Where-Object Kind -eq 'File').Count;Directories=$dirs;Links=@($plan|Where-Object Kind -eq 'Link').Count;Bytes=$payload;ArchiveBytes=([IO.FileInfo]$archive).Length}
-                Write-TemplateStageManifest (Join-Path $stage 'export.json') $manifest
-            }
-        }
-        $manifest.State='Complete';$manifest.CompletedUtc=[DateTime]::UtcNow.ToString('o');Write-TemplateStageManifest (Join-Path $stage 'export.json') $manifest
-        return @{Directory=$stage;Emulators=$ids.Count;Apps=($ids.Count*$Settings.GamePackages.Count)}
-    }catch{if($manifest){$manifest.State='Incomplete';$manifest.Error=$_.Exception.Message;Write-TemplateStageManifest (Join-Path $stage 'export.json') $manifest};throw}
-    finally{if($held){$mutex.ReleaseMutex()};$mutex.Dispose()}
-}
-function Get-LauncherIdentityCacheRoot {
-    param($Settings)
-    $root=if($Settings.RestoreStateDirectory){$Settings.RestoreStateDirectory}else{Join-Path (Get-LauncherConfigRoot $Settings.ConfigFilePath) 'restore'}
-    return (Join-Path $root 'template0-cache')
-}
-function Assert-LauncherNativeArchive {
-    param($Settings,[string]$Archive,[string]$Work,[string]$StopPath)
-    if(-not [IO.File]::Exists($Archive) -or ([IO.FileInfo]$Archive).Length -lt 32){throw 'The native instance backup is missing or incomplete.'}
-    $result=Invoke-LauncherOfflineTool (Get-LauncherNativeArchiveTool $Settings) @('l','-slt','--',$Archive) $Work $StopPath 120
-    if($result.ExitCode){throw 'The native backup archive header is invalid or incomplete.'}
-    foreach($name in @('data.vmdk','sdcard.vmdk','leidian.config')){if($result.Output -cnotmatch ('(?m)^Path = '+[regex]::Escape($name)+'\r?$')){throw ('Native backup has no '+$name+'.')}}
-    $entries=@($result.Output -split '\r?\n\r?\n'|Where-Object{$_ -match '(?m)^Path = data\.vmdk\r?$'});$offset=-1L;$length=0L
-    if($entries.Count -eq 1 -and $entries[0] -match '(?m)^Method = Copy\r?$' -and $entries[0] -match '(?m)^Block = 0\r?$' -and $entries[0] -match '(?m)^Size = (\d+)\r?$'){$length=[long]$Matches[1];$stream=[IO.File]::Open($Archive,'Open','Read','Read');try{$null=$stream.Seek(32,[IO.SeekOrigin]::Begin);$magic=[byte[]]::new(4);$null=$stream.Read($magic,0,4);if([Text.Encoding]::ASCII.GetString($magic) -ceq 'KDMV' -and $length -le $stream.Length-32){$offset=32}}finally{$stream.Dispose()}}
-    return @{DataOffset=$offset;DataLength=$length}
-}
 function Get-LauncherLegacySessionBackupEntry {
     param($Settings=$Config,[int]$Id=$InstanceIndex,[switch]$Verify,[switch]$RequireHashes)
     $root=Get-DiskBackupRoot $Settings;$directory=Join-Path $root "$Id";Assert-LauncherManagedPath $directory $root
@@ -132,6 +88,21 @@ function Get-LauncherLegacySessionBackupEntry {
         }
     }
     return $backup
+}
+function Get-LauncherIdentityCacheRoot {
+    param($Settings)
+    $root=if($Settings.RestoreStateDirectory){$Settings.RestoreStateDirectory}else{Join-Path (Get-LauncherConfigRoot $Settings.ConfigFilePath) 'restore'}
+    return (Join-Path $root 'template0-cache')
+}
+function Assert-LauncherNativeArchive {
+    param($Settings,[string]$Archive,[string]$Work,[string]$StopPath)
+    if(-not [IO.File]::Exists($Archive) -or ([IO.FileInfo]$Archive).Length -lt 32){throw 'The native instance backup is missing or incomplete.'}
+    $result=Invoke-LauncherOfflineTool (Get-LauncherNativeArchiveTool $Settings) @('l','-slt','--',$Archive) $Work $StopPath 120
+    if($result.ExitCode){throw 'The native backup archive header is invalid or incomplete.'}
+    foreach($name in @('data.vmdk','sdcard.vmdk','leidian.config')){if($result.Output -cnotmatch ('(?m)^Path = '+[regex]::Escape($name)+'\r?$')){throw ('Native backup has no '+$name+'.')}}
+    $entries=@($result.Output -split '\r?\n\r?\n'|Where-Object{$_ -match '(?m)^Path = data\.vmdk\r?$'});$offset=-1L;$length=0L
+    if($entries.Count -eq 1 -and $entries[0] -match '(?m)^Method = Copy\r?$' -and $entries[0] -match '(?m)^Block = 0\r?$' -and $entries[0] -match '(?m)^Size = (\d+)\r?$'){$length=[long]$Matches[1];$stream=[IO.File]::Open($Archive,'Open','Read','Read');try{$null=$stream.Seek(32,[IO.SeekOrigin]::Begin);$magic=[byte[]]::new(4);$null=$stream.Read($magic,0,4);if([Text.Encoding]::ASCII.GetString($magic) -ceq 'KDMV' -and $length -le $stream.Length-32){$offset=32}}finally{$stream.Dispose()}}
+    return @{DataOffset=$offset;DataLength=$length}
 }
 function Get-LauncherNativeArchiveTool {
     param($Settings)
@@ -201,20 +172,31 @@ function Save-LauncherExportSessionBackup {
         Write-Host "LDPlayer $Id : app data saved; confirmed model/image assets excluded, uncertain files kept."
     }finally{if($policy){$policy.Configure('','','')};if($disk){$disk.Dispose()};Assert-LauncherManagedPath $stage $root;if([IO.Directory]::Exists($stage)){[IO.Directory]::Delete($stage,$true)}}
 }
-function Get-LauncherNativeCoreProof {
-    param($Disk,[string]$Package)
-    foreach($name in Get-LauncherSessionFileNames){
-        $relative=Get-LauncherSessionRelativePath $name;$bytes=$Disk.TryRead('data/'+$Package+'/'+$relative)
-        if($null -eq $bytes -and $name -ceq 'prefs.xml'){$relative='shared_prefs/pref.xml';$bytes=$Disk.TryRead('data/'+$Package+'/'+$relative)}
-        if($null -eq $bytes -or $bytes.Length -eq 0){throw "$Package : $name is missing."}
-        $meta=$Disk.TargetedFileMetadata('data/'+$Package+'/'+$relative)
-        [pscustomobject]@{RelativePath=$relative;Length=$bytes.LongLength;Sha256=[LauncherSessionFiles]::Hash($bytes);Mode=$meta.Mode;Uid=$meta.Uid;Gid=$meta.Gid}
-    }
-    foreach($suffix in @('-wal','-journal')){$relative='app_webview/Default/Cookies'+$suffix;$bytes=$Disk.TryRead('data/'+$Package+'/'+$relative);if($null -ne $bytes){$meta=$Disk.TargetedFileMetadata('data/'+$Package+'/'+$relative);[pscustomobject]@{RelativePath=$relative;Length=$bytes.LongLength;Sha256=[LauncherSessionFiles]::Hash($bytes);Mode=$meta.Mode;Uid=$meta.Uid;Gid=$meta.Gid}}}
-}
 function Get-LauncherLegacySessionBackupBytes {
     param($Entry)
     $size=0L;foreach($app in $Entry.Manifest.Apps.PSObject.Properties){foreach($file in @(Get-LauncherSessionBackupFilePlan $Entry $app.Name|Where-Object Kind -eq 'File')){$size+=$file.Length}};return $size
+}
+function Repair-LauncherRestoredJournal {
+    param($Settings,[string]$Data,[string]$Work,[string]$StopPath)
+    Assert-LauncherManagedPath $Data $Work
+    if([IO.Path]::GetFileName($Work) -cnotmatch '^\.session-recovery-[a-f0-9]{32}$' -or [IO.Path]::GetFullPath($Data) -ine [IO.Path]::GetFullPath((Join-Path $Work 'data.vmdk'))){throw 'Journal recovery is restricted to the owned restoration staging copy.'}
+    Initialize-OfflineDiskNative;$disk=[LauncherOfflineDisk]::new($Data)
+    try{$state=$disk.FilesystemRecoveryState()}finally{$disk.Dispose()}
+    if(-not (Test-LauncherFilesystemRecoveryNeeded $state)){return $false}
+    if(($state[0] -band 2) -ne 0){throw (New-LauncherJournalRecoveryError 'The saved filesystem reports errors beyond journal recovery. Restoration is paused; the backup was kept. Cleanly open and close the original instance, then create a new backup.')}
+    $tools=Initialize-LauncherOfflineImportTools $Settings $StopPath;$raw=Join-Path $Work 'journal-recovery.ext4';$log=Join-Path $Work 'journal-recovery.log'
+    Write-FlowStatus 'Recovering the filesystem journal on the working copy...' -Key InstanceRestorationJournal -Emulator
+    try{
+        $disk=[LauncherOfflineDisk]::new($Data);try{$disk.CreateEditablePartition($raw,$StopPath)}finally{$disk.Dispose()}
+        $result=Invoke-LauncherOfflineTool (Join-Path $tools 'e2fsck.exe') @('-p','-E','journal_only',$raw) $Work $StopPath 300
+        [IO.File]::WriteAllText($log,('Journal recovery (exit '+$result.ExitCode+")`r`n"+$result.Output+$result.Error),[Text.UTF8Encoding]::new($false))
+        if($result.ExitCode -notin @(0,1,2)){throw (New-LauncherJournalRecoveryError ("Journal recovery could not complete (exit $($result.ExitCode)). Restoration is paused; the backup was kept. Cleanly open and close the original instance, then create a new backup."))}
+        if(Test-LauncherFilesystemRecoveryNeeded ([LauncherOfflineDisk]::EditablePartitionRecoveryState($raw))){throw (New-LauncherJournalRecoveryError 'The restored filesystem still needs repair after journal recovery. Restoration is paused; the backup was kept. Cleanly open and close the original instance, then create a new backup.')}
+        [LauncherOfflineDisk]::ApplyEditablePartition($Data,$raw,$StopPath)
+        $disk=[LauncherOfflineDisk]::new($Data);try{if(Test-LauncherFilesystemRecoveryNeeded ($disk.FilesystemRecoveryState())){throw (New-LauncherJournalRecoveryError 'The recovered filesystem metadata did not verify. The staging copy was not installed.')}}finally{$disk.Dispose()}
+        Write-FlowStatus 'Filesystem journal recovered. Continuing targeted checks.' -Key InstanceRestorationJournal -Emulator
+        return $true
+    }finally{if([IO.File]::Exists($raw)){[IO.File]::Delete($raw)}}
 }
 function Set-LauncherCachedIdentity {
     param($Settings,[string]$Data,$Cache,[string]$Work,[string]$StopPath)
@@ -236,6 +218,16 @@ function Set-LauncherCachedIdentity {
         return $proofs.ToArray()
     }finally{if($disk){$disk.Dispose()};foreach($lock in $locks){$lock.Dispose()}}
 }
+function Clear-LauncherRestorationPiaRequest {
+    param($Settings,[int]$Id)
+    $pending=Read-LauncherPiaReconnect $Settings $Id;if(-not $pending){return}
+    $held=Enter-LauncherPiaAssignmentLock $Settings
+    try{$current=Read-LauncherPiaReconnect $Settings $Id;if($current -and $current.Token -ceq $pending.Token){[IO.File]::Delete((Get-LauncherPiaReconnectPath $Settings $Id))}}finally{if($held){$held.ReleaseMutex();$held.Dispose()}}
+}
+function New-LauncherJournalRecoveryError {
+    param([string]$Message)
+    $failure=[IO.InvalidDataException]::new($Message);$failure.Data['RestorationNeedsAttention']=$true;return $failure
+}
 function Test-LauncherNativeRestoredAccounts {
     param($Settings,[string]$Data,$Backup,[string]$Work)
     Initialize-OfflineDiskNative;$disk=[LauncherOfflineDisk]::new($Data)
@@ -247,11 +239,36 @@ function Test-LauncherNativeRestoredAccounts {
     $accounts=Read-OfflineBackupAccounts $Data $Settings.GamePackages $Work
     try{foreach($package in $Settings.GamePackages){if(@($accounts[$package].Missing).Count){throw ("Restored $package has missing login/account data.")};foreach($field in @('userId','username','displayName')){if([string]$accounts[$package].Profile[$field] -cne [string]$Backup.Manifest.Apps.$package.Profile.$field){throw "Restored account differs from the saved native backup for $package."}}}}finally{foreach($package in $Settings.GamePackages){$accounts[$package].Session=$null}}
 }
-function Clear-LauncherRestorationPiaRequest {
-    param($Settings,[int]$Id)
-    $pending=Read-LauncherPiaReconnect $Settings $Id;if(-not $pending){return}
-    $held=Enter-LauncherPiaAssignmentLock $Settings
-    try{$current=Read-LauncherPiaReconnect $Settings $Id;if($current -and $current.Token -ceq $pending.Token){[IO.File]::Delete((Get-LauncherPiaReconnectPath $Settings $Id))}}finally{if($held){$held.ReleaseMutex();$held.Dispose()}}
+function Complete-LauncherNativeBackupFilesystem {
+    param($Settings,[string]$Archive,[string]$Work,$Apps)
+    Assert-LauncherManagedPath $Archive $Work
+    $stop=[string]$Settings.StopFilePath;$layout=Assert-LauncherNativeArchive $Settings $Archive $Work $stop
+    $stage=Join-Path $Work ('.session-recovery-'+[guid]::NewGuid().ToString('N'));$created=$false
+    try{
+        if($layout.DataOffset -ge 0){$disk=[LauncherOfflineDisk]::new($Archive,[long]$layout.DataOffset,[long]$layout.DataLength);try{$state=$disk.FilesystemRecoveryState()}finally{$disk.Dispose()};if(-not (Test-LauncherFilesystemRecoveryNeeded $state)){return @{Layout=$layout;Apps=$Apps;Recovered=$false}}}
+        [IO.Directory]::CreateDirectory($stage)|Out-Null;Protect-DiskBackupDirectory $stage;$created=$true
+        $tool=Get-LauncherNativeArchiveTool $Settings
+        $result=Invoke-LauncherOfflineTool $tool @('e','-y',('-o'+$stage),'--',$Archive,'data.vmdk','sdcard.vmdk','leidian.config') $Work $stop 900
+        if($result.ExitCode){throw 'The new native backup could not be extracted for its filesystem metadata check.'}
+        $data=Join-Path $stage 'data.vmdk';$recovered=Repair-LauncherRestoredJournal $Settings $data $stage $stop
+        if(-not $recovered){return @{Layout=$layout;Apps=$Apps;Recovered=$false}}
+        $accounts=Read-OfflineBackupAccounts $data $Settings.GamePackages $stage;$updated=@{}
+        try{
+            $disk=[LauncherOfflineDisk]::new($data)
+            try{foreach($package in $Settings.GamePackages){
+                if(@($accounts[$package].Missing).Count -or [string]$accounts[$package].Profile.userId -cne [string]$Apps.$package.Profile.userId){throw 'Recovered backup login/account data differs from its preflight. No new backup was published.'}
+                $updated[$package]=@{Profile=$accounts[$package].Profile;CoreProof=@(Get-LauncherNativeCoreProof $disk $package)}
+            }}finally{$disk.Dispose()}
+        }finally{foreach($package in $Settings.GamePackages){$accounts[$package].Session=$null}}
+        $replacement=Join-Path $Work 'recovered.ldbk'
+        $result=Invoke-LauncherOfflineTool $tool @('a','-t7z','-mx=0','-y','--',$replacement,'data.vmdk','leidian.config','sdcard.vmdk') $stage $stop 900
+        if($result.ExitCode){throw 'The recovered native backup archive could not be created.'}
+        $checked=Assert-LauncherNativeArchive $Settings $replacement $Work $stop
+        if($checked.DataOffset -ge 0){$disk=[LauncherOfflineDisk]::new($replacement,[long]$checked.DataOffset,[long]$checked.DataLength);try{if(Test-LauncherFilesystemRecoveryNeeded ($disk.FilesystemRecoveryState())){throw 'The rebuilt backup still requires filesystem recovery.'}}finally{$disk.Dispose()}}
+        Flush-ReplacementFile $replacement;[IO.File]::Replace($replacement,$Archive,[NullString]::Value)
+        Write-Host 'New native backup journal recovered; filesystem metadata is ready.'
+        return @{Layout=$checked;Apps=$updated;Recovered=$true}
+    }finally{if($created -and [IO.Directory]::Exists($stage)){Remove-LauncherSessionRecoveryStage $stage $Work}}
 }
 function Get-LauncherIdentityCache {
     param($Settings,[string]$Token=$Settings.LauncherIdentityCacheToken,[switch]$Verify)
@@ -282,10 +299,55 @@ function Get-LauncherPinnedNativeBackup {
     }
     return (Get-DiskBackupEntry $Settings $Id)
 }
+function Get-LauncherNativeCoreProof {
+    param($Disk,[string]$Package)
+    foreach($name in Get-LauncherSessionFileNames){
+        $relative=Get-LauncherSessionRelativePath $name;$bytes=$Disk.TryRead('data/'+$Package+'/'+$relative)
+        if($null -eq $bytes -and $name -ceq 'prefs.xml'){$relative='shared_prefs/pref.xml';$bytes=$Disk.TryRead('data/'+$Package+'/'+$relative)}
+        if($null -eq $bytes -or $bytes.Length -eq 0){throw "$Package : $name is missing."}
+        $meta=$Disk.TargetedFileMetadata('data/'+$Package+'/'+$relative)
+        [pscustomobject]@{RelativePath=$relative;Length=$bytes.LongLength;Sha256=[LauncherSessionFiles]::Hash($bytes);Mode=$meta.Mode;Uid=$meta.Uid;Gid=$meta.Gid}
+    }
+    foreach($suffix in @('-wal','-journal')){$relative='app_webview/Default/Cookies'+$suffix;$bytes=$Disk.TryRead('data/'+$Package+'/'+$relative);if($null -ne $bytes){$meta=$Disk.TargetedFileMetadata('data/'+$Package+'/'+$relative);[pscustomobject]@{RelativePath=$relative;Length=$bytes.LongLength;Sha256=[LauncherSessionFiles]::Hash($bytes);Mode=$meta.Mode;Uid=$meta.Uid;Gid=$meta.Gid}}}
+}
+function Invoke-LauncherLegacyAppDataExport {
+    param($Settings,[string]$StopPath)
+    $Config=$Settings;Initialize-OfflineDiskNative;Assert-LauncherAppDataInstancesClosed $Settings 'exporting session backups'
+    $directory=Get-LauncherConfigRoot $Settings.ConfigFilePath;$paths=Get-LauncherRunPaths $directory;$mutex=[Threading.Mutex]::new($false,$paths.MutexName);$held=$false;$manifest=$null;$stage=''
+    try{
+        try{$held=$mutex.WaitOne(0)}catch [Threading.AbandonedMutexException]{$held=$true};if(-not $held){throw 'Stop the launcher before exporting session backups.'}
+        $ids=@(Get-LauncherBackedUpIds $Settings|Where-Object{$Settings.ExcludedLdPlayerIds -notcontains $_}|Sort-Object);if(-not $ids.Count){throw 'No included session backup was found.'}
+        foreach($id in $ids){if(-not (Test-LauncherCurrentSessionBackup (Get-DiskBackupEntry $Settings $id -Verify))){throw "Backup $id needs the strict app-data upgrade. Start Games + VPN with its original emulator files available before exporting."}}
+        $stage=Join-Path $directory ('app-data-export-'+[DateTime]::Now.ToString('yyyyMMdd-HHmmss')+'-'+[guid]::NewGuid().ToString('N').Substring(0,8));[IO.Directory]::CreateDirectory($stage)|Out-Null;Protect-DiskBackupDirectory $stage
+        $manifest=@{Version=3;Kind='EmulatorAppDataExport';Profile='StrictAssetAppDataV2';State='Exporting';StartedUtc=[DateTime]::UtcNow.ToString('o');EmulatorIds=$ids;Packages=@($Settings.GamePackages);Apps=@()};Write-TemplateStageManifest (Join-Path $stage 'export.json') $manifest
+        foreach($id in $ids){
+            $backup=Get-DiskBackupEntry $Settings $id -Verify
+            foreach($package in $Settings.GamePackages){
+                if([IO.File]::Exists($StopPath)){throw [OperationCanceledException]::new('Session export stopped.')}
+                Assert-LauncherAppDataInstancesClosed $Settings 'exporting session backups'
+                $folder=Join-Path $stage "$id\$package";[IO.Directory]::CreateDirectory($folder)|Out-Null;$archive=Join-Path $folder 'app-data.tar'
+                $plan=@(Get-LauncherSessionBackupFilePlan $backup $package)
+                $entries=[Collections.Generic.List[LauncherImportEntry]]::new();foreach($item in $plan){$e=[LauncherImportEntry]::new();$e.Path=$item.RelativePath;$e.Content=$item.BackupName;$e.Type=if($item.Kind -eq 'Directory'){'5'}elseif($item.Kind -eq 'Link'){'2'}else{'0'};$e.Size=$item.Length;$e.Mode=$item.Mode;$e.Link=$item.Link;$entries.Add($e)}
+                $dirs=[LauncherSessionTreeArchive]::Export((Join-Path $backup.Directory $package),$package,$archive,$entries.ToArray(),$StopPath)
+                $payload=[long]($plan|Where-Object Kind -eq 'File'|Measure-Object Length -Sum).Sum
+                $manifest.Apps+=@{EmulatorId=$id;Package=$package;Archive="$id/$package/app-data.tar";Sha256=(Get-FileHash -LiteralPath $archive).Hash;Files=@($plan|Where-Object Kind -eq 'File').Count;Directories=$dirs;Links=@($plan|Where-Object Kind -eq 'Link').Count;Bytes=$payload;ArchiveBytes=([IO.FileInfo]$archive).Length}
+                Write-TemplateStageManifest (Join-Path $stage 'export.json') $manifest
+            }
+        }
+        $manifest.State='Complete';$manifest.CompletedUtc=[DateTime]::UtcNow.ToString('o');Write-TemplateStageManifest (Join-Path $stage 'export.json') $manifest
+        return @{Directory=$stage;Emulators=$ids.Count;Apps=($ids.Count*$Settings.GamePackages.Count)}
+    }catch{if($manifest){$manifest.State='Incomplete';$manifest.Error=$_.Exception.Message;Write-TemplateStageManifest (Join-Path $stage 'export.json') $manifest};throw}
+    finally{if($held){$mutex.ReleaseMutex()};$mutex.Dispose()}
+}
+function Test-LauncherFilesystemRecoveryNeeded {
+    param([long[]]$State)
+    if($State.Count -ne 4){throw 'Filesystem recovery metadata is incomplete.'}
+    return (($State[0] -band 1) -eq 0 -or ($State[0] -band 2) -ne 0 -or ($State[1] -band 4) -ne 0 -or $State[2] -ne 0 -or ($State[3] -band 65536) -ne 0)
+}
 function Initialize-LauncherIdentityCache {
     param($Settings)
     $inventory=Get-BootInventory $Settings;$zero=$inventory[0]
-    if(-not $zero -or $zero.ProcessId -gt 0 -or $zero.AndroidStarted -or $zero.UiProcessId -gt 0 -or $zero.VmProcessId -gt 0 -or @(Get-DataRecoveryHostProcesses $Settings 0 @() $inventory).Count){throw 'Close LDPlayer 0 and its background processes before caching its identifiers and SD card.'}
+    if(-not $zero -or $zero.ProcessId -gt 0 -or $zero.AndroidStarted -or $zero.UiProcessId -gt 0 -or $zero.VmProcessId -gt 0 -or @(Get-InstanceRestorationHostProcesses $Settings 0 @() $inventory).Count){throw 'Close LDPlayer 0 and its background processes before caching its identifiers and SD card.'}
     $template=Get-LauncherTemplateFiles $Settings;$root=Get-LauncherIdentityCacheRoot $Settings;[IO.Directory]::CreateDirectory($root)|Out-Null;Protect-DiskBackupDirectory $root;$token=[guid]::NewGuid().ToString('N');$directory=Join-Path $root ('g-'+$token);[IO.Directory]::CreateDirectory($directory)|Out-Null;Protect-DiskBackupDirectory $directory
     $locks=[Collections.Generic.List[object]]::new();$disk=$null
     try{
@@ -299,7 +361,7 @@ function Initialize-LauncherIdentityCache {
         Write-TemplateStageManifest (Join-Path $directory 'cache.json') @{Version=1;Kind='TemplateIdentityCache';State='Ready';Token=$token;CreatedUtc=[datetime]::UtcNow.ToString('o');Files=$files;IdentityFiles=$identities.ToArray();Owners=$owners;SourceDataUuid=(Get-TemplateDiskDescriptor (Join-Path $template.VmDirectory 'data.vmdk')).Uuid;SourceSdUuid=(Get-TemplateDiskDescriptor (Join-Path $template.VmDirectory 'sdcard.vmdk')).Uuid}
         $null=Get-LauncherIdentityCache $Settings $token -Verify;Write-TemplateStageManifest (Join-Path $root 'current.json') @{Version=1;Token=$token};$Settings.LauncherIdentityCacheToken=$token
         $keep=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal);$null=$keep.Add($token)
-        $state=(Get-LauncherRecoveryPaths $Settings).State;if([IO.Directory]::Exists($state)){foreach($pending in Get-ChildItem -LiteralPath $state -File -Filter 'data-replacement-*.json'){try{$record=ConvertFrom-Json ([IO.File]::ReadAllText($pending.FullName));if($record.Phase -cne 'Completed' -and $record.CacheToken -cmatch '^[a-f0-9]{32}$'){$null=$keep.Add([string]$record.CacheToken)}}catch{throw 'A recovery record is unreadable. Template cache cleanup was stopped.'}}}
+        $state=(Get-LauncherRecoveryPaths $Settings).State;if([IO.Directory]::Exists($state)){foreach($pending in Get-ChildItem -LiteralPath $state -File -Filter 'instance-restoration-*.json'){try{$record=ConvertFrom-Json ([IO.File]::ReadAllText($pending.FullName));if($record.Phase -cne 'Completed' -and $record.CacheToken -cmatch '^[a-f0-9]{32}$'){$null=$keep.Add([string]$record.CacheToken)}}catch{throw 'A recovery record is unreadable. Template cache cleanup was stopped.'}}}
         foreach($old in Get-ChildItem -LiteralPath $root -Directory){if($old.Name -cmatch '^g-([a-f0-9]{32})$' -and -not $keep.Contains($Matches[1])){Assert-LauncherManagedPath $old.FullName $root;[IO.Directory]::Delete($old.FullName,$true)}}
         Write-Host 'LDPlayer 0 identifiers and SD card cached for this run.'
     }finally{if($disk){$disk.Dispose()};foreach($lock in $locks){$lock.Dispose()}}
@@ -311,7 +373,12 @@ function Test-LauncherCurrentSessionBackup {
     param($Backup)
     return ((Test-LauncherExpandedSessionBackup $Backup) -and $Backup.Manifest.Profile -ceq 'StrictAssetAppDataV2')
 }
-function Get-LauncherSessionFileNames {return @('Cookies','prefs.xml','appStorage.json')}
+function New-LauncherStrictAssetPolicy {
+    param($Settings,[string]$Session)
+    Initialize-OfflineDiskNative
+    $tools=Initialize-LauncherOfflineImportTools $Settings ([string]$Settings.StopFilePath)
+    $policy=[LauncherStrictAssetPolicy]::new();$policy.Configure($Session,'',(Join-Path $tools 'zstd.exe'));return $policy
+}
 function Test-LauncherRestoredSessionFiles {
     param($Settings,[string]$DiskPath,$Backup,$Records,$Removed=@(),$IdentityFiles=@())
     $disk=[LauncherOfflineDisk]::new($DiskPath)
@@ -376,25 +443,16 @@ function Get-LauncherRecoveryIdentity {
     return @{AndroidId=[string]$TemplateConfiguration.'propertySettings.phoneAndroidId';Imei=[string]$TemplateConfiguration.'propertySettings.phoneIMEI';Imsi=[string]$TemplateConfiguration.'propertySettings.phoneIMSI';Sim=[string]$TemplateConfiguration.'propertySettings.phoneSimSerial';Phone=[string]$TemplateConfiguration.'propertySettings.phoneNumber';Mac=$mac;ConfigValues=$values}
 }
 
-function Test-LauncherExpandedSessionBackup {
-    param($Backup)
-    return ($Backup -and [int]$Backup.Manifest.Version -eq 4 -and $Backup.Manifest.Profile -cin @('NonAssetAppDataV1','StrictAssetAppDataV2'))
-}
-function Get-LauncherSessionCoreBackupPath {
-    param($Backup,[string]$Package,[string]$Name)
-    $relative=[string]$Backup.Manifest.Apps.$Package.Files.$Name.BackupName;if(-not $relative){$relative=$Name}
-    Assert-LauncherSessionRelativePath $relative
-    $path=Join-Path $Backup.Directory "$Package/$relative";Assert-LauncherManagedPath $path $Backup.Directory;return $path
-}
 function Assert-LauncherSessionRelativePath {
     param([string]$Path)
     if(-not $Path -or $Path.Length -gt 900 -or $Path -match '[\\\x00-\x1f]' -or $Path.StartsWith('/') -or @($Path.Split('/')|Where-Object{$_ -in @('','.','..')}).Count){throw 'Unsafe app-data relative path.'}
 }
-function New-LauncherStrictAssetPolicy {
-    param($Settings,[string]$Session)
-    Initialize-OfflineDiskNative
-    $tools=Initialize-LauncherOfflineImportTools $Settings ([string]$Settings.StopFilePath)
-    $policy=[LauncherStrictAssetPolicy]::new();$policy.Configure($Session,'',(Join-Path $tools 'zstd.exe'));return $policy
+function Write-LauncherInstanceRestorationRequest {
+    param($Settings,[int]$Id,[string]$Reason)
+    if($Id -le 0 -or $Settings.ExcludedLdPlayerIds -contains $Id){return}
+    if(Read-PendingInstanceRestoration $Settings $Id){return}
+    $path=Get-InstanceRestorationPath $Settings $Id;[IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($path))|Out-Null
+    Write-TemplateStageManifest $path @{Version=2;Kind='InstanceRestoration';Id=$Id;Token=[guid]::NewGuid().ToString('N');Phase='Queued';Reason=$Reason;SourceHostProcesses=@();CreatedUtc=[datetime]::UtcNow.ToString('o')}
 }
 function Initialize-LauncherTargetedEditor {
     param($Settings,[string]$StopPath)
@@ -417,6 +475,14 @@ function Get-LauncherBackedUpIds {
     $root=Get-DiskBackupRoot $Settings;if(-not [IO.Directory]::Exists($root)){return @()}
     foreach($folder in Get-ChildItem -LiteralPath $root -Directory){$id=0;if($folder.Name -notmatch '^[1-9]\d{0,8}$' -or -not [int]::TryParse($folder.Name,[ref]$id) -or $Settings.ExcludedLdPlayerIds -contains $id){continue};if((Get-DiskBackupEntry $Settings $id)){$id}}
 }
+function Get-LauncherTemplateAndroidIdentityFiles {
+    param($Template,[string[]]$ClonePackages=@())
+    Initialize-OfflineDiskNative;$disk=[LauncherOfflineDisk]::new((Join-Path $Template.VmDirectory 'data.vmdk'))
+    try{foreach($path in (@('system/users/0/settings_secure.xml','system/users/0/settings_ssaid.xml')+@($ClonePackages|ForEach-Object{'data/'+$_+'/files/cloneSettings.json'}))){
+        $bytes=$disk.TryRead($path)
+        if($null -ne $bytes){[pscustomobject]@{Path=$path;Length=$bytes.LongLength;Hash=[LauncherSessionFiles]::Hash($bytes)}}
+    }}finally{$disk.Dispose()}
+}
 function Get-LauncherRecoveryMac {
     param($Settings,[int]$Id,[string]$Salt='',[string[]]$AdditionalForbidden=@())
     if($Id -le 0){throw 'Instance restoration requires a non-template ID.'}
@@ -438,15 +504,16 @@ function Get-LauncherRecoveryMac {
     }}finally{$hash.Dispose()}
     throw 'Could not assign a unique emulator MAC address.'
 }
-function Remove-LauncherSessionRecoveryStage {
-    param([string]$Path,[string]$Root)
-    if(-not $Path){return};Assert-LauncherManagedPath $Path $Root
-    if([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($Path)) -ine [IO.Path]::GetFullPath($Root) -or [IO.Path]::GetFileName($Path) -notmatch '^\.session-recovery-[a-f0-9]{32}$'){throw 'Unexpected targeted-recovery stage path.'}
-    if([IO.Directory]::Exists($Path)){foreach($item in Get-ChildItem -LiteralPath $Path -Recurse -Force){Assert-LauncherManagedPath $item.FullName $Root};[IO.Directory]::Delete($Path,$true)}
-}
+function Get-LauncherSessionFileNames {return @('Cookies','prefs.xml','appStorage.json')}
 function Get-LauncherSessionBackupBytes {
     param($Entry)
     if(Test-LauncherNativeBackup $Entry){return [long]$Entry.Manifest.ArchiveBytes};return (Get-LauncherLegacySessionBackupBytes $Entry)
+}
+function Get-LauncherSessionCoreBackupPath {
+    param($Backup,[string]$Package,[string]$Name)
+    $relative=[string]$Backup.Manifest.Apps.$Package.Files.$Name.BackupName;if(-not $relative){$relative=$Name}
+    Assert-LauncherSessionRelativePath $relative
+    $path=Join-Path $Backup.Directory "$Package/$relative";Assert-LauncherManagedPath $path $Backup.Directory;return $path
 }
 function Ensure-LauncherMissingInstanceRecovery {
     param($Settings)
@@ -454,8 +521,8 @@ function Ensure-LauncherMissingInstanceRecovery {
     foreach($id in Get-LauncherBackedUpIds $Settings){
         if(-not (Test-LauncherServerGroupId $Settings $id)){continue};$root=Join-Path $vms "leidian$id";$config=Join-Path $vms "config/leidian$id.config";$vm=Join-Path $root 'leidian.vbox'
         if(-not @(@((Join-Path $root 'data.vmdk'),(Join-Path $root 'sdcard.vmdk'),$vm,$config)|Where-Object{-not [IO.File]::Exists($_)}).Count){continue}
-        Assert-LauncherManagedPath $root $vms;[IO.Directory]::CreateDirectory($root)|Out-Null;Write-LauncherDataRecoveryRequest $Settings $id 'Live instance files are missing; restoring its saved backup.'
-        $inventory=Get-BootInventory $Settings;$row=$inventory[$id];if($row -and ($row.ProcessId -gt 0 -or $row.AndroidStarted -or $row.UiProcessId -gt 0 -or $row.VmProcessId -gt 0)){continue};if(@(Get-DataRecoveryHostProcesses $Settings $id @() $inventory).Count){continue}
+        Assert-LauncherManagedPath $root $vms;[IO.Directory]::CreateDirectory($root)|Out-Null;Write-LauncherInstanceRestorationRequest $Settings $id 'Live instance files are missing; restoring its saved backup.'
+        $inventory=Get-BootInventory $Settings;$row=$inventory[$id];if($row -and ($row.ProcessId -gt 0 -or $row.AndroidStarted -or $row.UiProcessId -gt 0 -or $row.VmProcessId -gt 0)){continue};if(@(Get-InstanceRestorationHostProcesses $Settings $id @() $inventory).Count){continue}
         if(-not [IO.File]::Exists($config) -or -not [IO.File]::Exists($vm)){$cache=Get-LauncherIdentityCache $Settings;$plan=New-LauncherCachedRestorationPlan $Settings $id $cache '' '' ([guid]::NewGuid().ToString('N'));if(-not [IO.File]::Exists($config)){Write-ReplacementTextFile $config $plan.ConfigText $vms};if(-not [IO.File]::Exists($vm)){Write-ReplacementTextFile $vm $plan.VmText $vms}}
         Write-Host "LDPlayer $id : missing files; instance restoration queued."
     }
@@ -524,7 +591,13 @@ function Get-LauncherRecoveryPaths {
     param($Settings)
     $directory=Get-LauncherConfigRoot $Settings.ConfigFilePath
     $root=if($Settings.RestoreStateDirectory){$Settings.RestoreStateDirectory}else{Join-Path $directory 'restore'}
-    return @{State=(Join-Path $root 'data-replacements');History=(Join-Path $directory 'instance-replacements.json')}
+    return @{State=(Join-Path $root 'instance-restorations');History=(Join-Path $directory 'instance-replacements.json')}
+}
+function Remove-LauncherSessionRecoveryStage {
+    param([string]$Path,[string]$Root)
+    if(-not $Path){return};Assert-LauncherManagedPath $Path $Root
+    if([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($Path)) -ine [IO.Path]::GetFullPath($Root) -or [IO.Path]::GetFileName($Path) -notmatch '^\.session-recovery-[a-f0-9]{32}$'){throw 'Unexpected targeted-recovery stage path.'}
+    if([IO.Directory]::Exists($Path)){foreach($item in Get-ChildItem -LiteralPath $Path -Recurse -Force){Assert-LauncherManagedPath $item.FullName $Root};[IO.Directory]::Delete($Path,$true)}
 }
 function New-LauncherSessionTemplatePlan {
     param($Settings,[int]$Id,[switch]$KeepTemplateMac)
@@ -556,20 +629,9 @@ function New-LauncherSessionTemplatePlan {
     $configText=($configuration|ConvertTo-Json -Depth 40) -replace '(?i)leidian0(?=[\\/."\s]|$)',("leidian$Id")
     return @{Template=$template;Id=$Id;DataUuid=$dataUuid;SdUuid=$sdUuid;VmUuid=$vmUuid;Identity=$identity;IdentityFiles=@(Get-LauncherTemplateAndroidIdentityFiles $template -ClonePackages:$(if($KeepTemplateMac){@($Settings.GamePackages)}else{@()}));AdapterMacs=$adapterMacs;VmText=$vmText;ConfigText=$configText;KeepTemplateCloneSettings=[bool]$KeepTemplateMac}
 }
-function Get-LauncherTemplateAndroidIdentityFiles {
-    param($Template,[string[]]$ClonePackages=@())
-    Initialize-OfflineDiskNative;$disk=[LauncherOfflineDisk]::new((Join-Path $Template.VmDirectory 'data.vmdk'))
-    try{foreach($path in (@('system/users/0/settings_secure.xml','system/users/0/settings_ssaid.xml')+@($ClonePackages|ForEach-Object{'data/'+$_+'/files/cloneSettings.json'}))){
-        $bytes=$disk.TryRead($path)
-        if($null -ne $bytes){[pscustomobject]@{Path=$path;Length=$bytes.LongLength;Hash=[LauncherSessionFiles]::Hash($bytes)}}
-    }}finally{$disk.Dispose()}
-}
-function Write-LauncherDataRecoveryRequest {
-    param($Settings,[int]$Id,[string]$Reason)
-    if($Id -le 0 -or $Settings.ExcludedLdPlayerIds -contains $Id){return}
-    if(Read-PendingDataReplacement $Settings $Id){return}
-    $path=Get-DataReplacementPath $Settings $Id;[IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($path))|Out-Null
-    Write-TemplateStageManifest $path @{Version=2;Kind='DataReplacement';Id=$Id;Token=[guid]::NewGuid().ToString('N');Phase='Queued';Reason=$Reason;SourceHostProcesses=@();CreatedUtc=[datetime]::UtcNow.ToString('o')}
+function Test-LauncherExpandedSessionBackup {
+    param($Backup)
+    return ($Backup -and [int]$Backup.Manifest.Version -eq 4 -and $Backup.Manifest.Profile -cin @('NonAssetAppDataV1','StrictAssetAppDataV2'))
 }
 function Remove-LauncherLegacyBackupFiles {
     param($Settings,[int]$Id)
@@ -925,14 +987,14 @@ function Request-HybridMonitorSetup {
 }
 function Complete-HybridHealthySetup {
     param($Record)
-    if($Config.LauncherVpnOnly -or (Test-EmulatorPoolReplacementQueued $Record) -or $script:PendingDataReplacement -or $script:PendingEmulatorRestore -or $script:AppCrashRestartPending -or $script:AppAttemptReplacementPending -or $script:HybridForceJoinAfterRecovery){return $false}
+    if($Config.LauncherVpnOnly -or (Test-EmulatorPoolReplacementQueued $Record) -or $script:PendingInstanceRestoration -or $script:PendingEmulatorRestore -or $script:AppCrashRestartPending -or $script:AppAttemptReplacementPending -or $script:HybridForceJoinAfterRecovery){return $false}
     if($script:PoolPendingRecovery -and $script:PoolPendingRecovery.EmulatorOnly){return $false}
     $base=$Config
     try{
         $instance=Get-NoRootInstance
         if(-not $instance -or $instance.ProcessId -le 0 -or -not $instance.AndroidStarted -or $script:NoRootReadyBoot -ne $instance.ProcessId -or $script:HybridBoot -ne $instance.ProcessId -or -not $script:HybridApps){return $false}
         if((Get-NoRootRootMode) -or (Test-PoolScheduledRestartDue $instance)){return $false}
-        if(Read-PendingDataReplacement){return $false}
+        if(Read-PendingInstanceRestoration){return $false}
         if(Read-LauncherPiaReconnect){return $false}
         foreach($package in $base.GamePackages){
             $app=$script:HybridApps[$package]
@@ -959,7 +1021,7 @@ function Complete-HybridHealthySetup {
     catch{return $false}
     finally{$Config=$base}
 }
-function Get-LauncherCloseTaskFunctionNames {param([switch]$Graceful) if($Graceful){return @('Assert-LauncherManagedPath','Assert-PoolSetupTurn','Clear-ProcessCheckCache','Close-AppsBeforeManualShutdown','Confirm-AdbTransportFailure','ConvertTo-LauncherConfigKey','ConvertTo-NativeArgument','Enter-EmulatorLoadingSlot','Enter-LauncherAdbInterval','Flush-ReplacementFile','Format-LauncherLogReason','Get-AdbTransportFailure','Get-AppAttemptFailureKey','Get-BootInventory','Get-InstanceInfo','Get-LauncherCloseProcessSnapshot','Get-LauncherConfigPath','Get-LauncherConfigRoot','Get-LauncherDefaultConfigValues','Get-LauncherRunPaths','Get-LauncherRuntimeSettings','Get-LauncherShutdownWorkerFunctionNames','Get-LauncherSupportedConfigValues','Get-LauncherUiRuntimeSettings','Get-LoadingLimitPolicy','Get-NoRootConfigPath','Get-NoRootRootMode','Get-UniversalAdbInterval','Initialize-LauncherAdbInterval','Invoke-Android','Invoke-LauncherBatchCloseRunningInstances','Invoke-LauncherCloseInstance','Invoke-LauncherCloseRunningInstances','Invoke-LauncherForceCloseProcesses','Invoke-Ld','Invoke-NoRootNative','New-LdCommandTimeoutError','Prepare-GameAppDataForOpening','Read-LauncherUiConfig','Register-AppAttemptFailure','Register-FlowStageTimeout','Register-GameAttemptFailure','Request-EmulatorLoadingSlot','Request-DataReplacement','Reset-AppCrashTracking','Set-BootRequestPhase','Set-EmulatorLiveObservation','Set-EmulatorRestoreRequired','Start-LauncherProcess','Sync-AppCrashBoot','Test-EmulatorResponsive','Test-FlowStopRequested','Test-LoadingActionPermission','Test-StatusCheckCommand','Update-LauncherConfigFormat','Wait-FlowPause','Wait-LoadingActionPermission','Wait-StatusCheckSlot','Write-FlowStatus','Write-ReplacementTextFile')};return @('Get-LauncherRunPaths','Invoke-LauncherForceCloseProcesses')}
+function Get-LauncherCloseTaskFunctionNames {param([switch]$Graceful) if($Graceful){return @('Assert-LauncherManagedPath','Assert-PoolSetupTurn','Clear-ProcessCheckCache','Close-AppsBeforeManualShutdown','Confirm-AdbTransportFailure','ConvertTo-LauncherConfigKey','ConvertTo-NativeArgument','Enter-EmulatorLoadingSlot','Enter-LauncherAdbInterval','Flush-ReplacementFile','Format-LauncherLogReason','Get-AdbTransportFailure','Get-AppAttemptFailureKey','Get-BootInventory','Get-InstanceInfo','Get-LauncherCloseProcessSnapshot','Get-LauncherConfigPath','Get-LauncherConfigRoot','Get-LauncherDefaultConfigValues','Get-LauncherRunPaths','Get-LauncherRuntimeSettings','Get-LauncherShutdownWorkerFunctionNames','Get-LauncherSupportedConfigValues','Get-LauncherUiRuntimeSettings','Get-LoadingLimitPolicy','Get-NoRootConfigPath','Get-NoRootRootMode','Get-UniversalAdbInterval','Initialize-LauncherAdbInterval','Invoke-Android','Invoke-LauncherBatchCloseRunningInstances','Invoke-LauncherCloseInstance','Invoke-LauncherCloseRunningInstances','Invoke-LauncherForceCloseProcesses','Invoke-Ld','Invoke-NoRootNative','New-LdCommandTimeoutError','Prepare-GameAppDataForOpening','Read-LauncherUiConfig','Register-AppAttemptFailure','Register-FlowStageTimeout','Register-GameAttemptFailure','Request-EmulatorLoadingSlot','Request-InstanceRestoration','Reset-AppCrashTracking','Set-BootRequestPhase','Set-EmulatorLiveObservation','Set-EmulatorRestoreRequired','Start-LauncherProcess','Sync-AppCrashBoot','Test-EmulatorResponsive','Test-FlowStopRequested','Test-LoadingActionPermission','Test-StatusCheckCommand','Update-LauncherConfigFormat','Wait-FlowPause','Wait-LoadingActionPermission','Wait-StatusCheckSlot','Write-FlowStatus','Write-ReplacementTextFile')};return @('Get-LauncherRunPaths','Invoke-LauncherForceCloseProcesses')}
 function Invoke-LauncherBatchCloseRunningInstances {
     param([string]$Directory,[string]$StopFile='')
     $paths=Get-LauncherRunPaths $Directory;$mutex=[Threading.Mutex]::new($false,$paths.MutexName);$held=$false
@@ -1065,7 +1127,7 @@ function Get-LauncherSupportedConfigValues {
         AutoRestartHours = '0'; SkipRepairNextStart = '0'
         InstanceOpenTimeoutLimit = '2'; GameOpenTimeoutLimit = '2'; AppCrashLimit = '2'; AppAttemptFailureLimit = '2'
         PackageCheckFailuresBeforeRestart = '2'; PackageCheckRecoveryCyclesBeforeRestore = '2'; PackageCheckRetryDelay = '10'
-        MaxReplacingInstances = '1'; RestoreBackupFile = ''; RecoveryMode = 'Backup'; RecoveryTemplateId = '0'; ResetInstanceCount = '20'
+        MaxRestoringInstances = '1'; RestoreBackupFile = ''; RecoveryMode = 'Backup'; RecoveryTemplateId = '0'; ResetInstanceCount = '20'
         MaxInstanceLaunchAttempts = '3'; LauncherRelaunchDelay = '3'; MaxServerLinkAttempts = '0'
         MonitorGame = '1'; GameCheckInterval = '5'; RobloxEndpointProxy = ''
         }
@@ -1296,10 +1358,10 @@ function Restore-LauncherLaunchChoices {
         elseif($Ui.PendingEmulatorGroup -lt $Ui.ServerGroup.Items.Count){$Ui.ServerGroup.SelectedIndex=$Ui.PendingEmulatorGroup;$Ui.PendingEmulatorGroup=$null}
     }finally{$Ui.RestoringLaunchChoices=$false}
 }
-function Assert-LauncherVpnOnlyDataRecoverySafe {
+function Assert-LauncherVpnOnlyInstanceRestorationSafe {
     param($Settings=$Config,[int]$Id=$InstanceIndex,$Entry=$null)
     if(-not $Settings.LauncherVpnOnly){return}
-    if(-not $Entry){$Entry=Read-PendingDataReplacement $Settings $Id -IncludeDeferred}
+    if(-not $Entry){$Entry=Read-PendingInstanceRestoration $Settings $Id -IncludeDeferred}
     if(-not $Entry){return}
     if($Entry.Phase -eq 'Installing' -or $Entry.StagePath -or $Entry.AttemptToken){throw "Finish recovery for LDPlayer $Id in Games + VPN before using VPN-only mode; its disk transaction may be incomplete."}
     $root=Join-Path $Settings.LdPlayerInstallPath "vms/leidian$Id"
@@ -2302,17 +2364,17 @@ function Invoke-LauncherSdReplacement {
             $current=Get-LauncherSdTarget $Settings ([int]$row.Id) $sourceUuid
             if($row.Target -ine $current.Target -or $row.Uuid -ine $current.Uuid -or $row.VmHash -ine $current.VmHash){throw 'Destination VM registration changed. SD replacement remains unfinished.'}
             $target=$current.Target;$stage=$target+'.sd-replace-'+$journal.Token+'.tmp';Assert-LauncherManagedPath $stage $vms
-            if($row.Hash -and $row.Phase -in @('Installing','Completed') -and (Test-DataReplacementDisk $target $journal.Length $row.Hash $row.Uuid)){
+            if($row.Hash -and $row.Phase -in @('Installing','Completed') -and (Test-InstanceRestorationDisk $target $journal.Length $row.Hash $row.Uuid)){
                 $row.Phase='Completed';Write-TemplateStageManifest $state $journal;continue
             }
             if($row.Phase -eq 'Completed'){throw "LDPlayer $($row.Id) SD changed after it was replaced. The unfinished operation was kept for inspection."}
             Write-Host "LDPlayer $($row.Id): copying and verifying LDPlayer 0 SD disk..."
-            if(-not ($row.Hash -and (Test-DataReplacementDisk $stage $journal.Length $row.Hash $row.Uuid))){
+            if(-not ($row.Hash -and (Test-InstanceRestorationDisk $stage $journal.Length $row.Hash $row.Uuid))){
                 $hash=Copy-LauncherSdDisk $source $stage $StopPath
                 if($hash -ine $journal.SourceHash -or (Get-FileHash -LiteralPath $stage).Hash -ine $journal.SourceHash){throw 'The template SD copy did not verify. Destination disk was kept.'}
                 Set-TemplateDiskHostUuid $stage $row.Uuid
                 $row.Hash=(Get-FileHash -LiteralPath $stage).Hash
-                if(-not (Test-DataReplacementDisk $stage $journal.Length $row.Hash $row.Uuid)){throw 'The staged SD disk failed verification.'}
+                if(-not (Test-InstanceRestorationDisk $stage $journal.Length $row.Hash $row.Uuid)){throw 'The staged SD disk failed verification.'}
                 $row.Phase='Staged';Write-TemplateStageManifest $state $journal
             }
             Assert-LauncherSdClosed $Settings
@@ -2321,7 +2383,7 @@ function Invoke-LauncherSdReplacement {
             if([IO.File]::Exists($StopPath)){throw [OperationCanceledException]::new('Stopped before SD installation. Use the same button to resume.')}
             $row.Phase='Installing';Write-TemplateStageManifest $state $journal
             if([IO.File]::Exists($target)){[IO.File]::Replace($stage,$target,[NullString]::Value)}else{[IO.File]::Move($stage,$target)}
-            if(-not (Test-DataReplacementDisk $target $journal.Length $row.Hash $row.Uuid)){throw 'Installed SD disk verification failed. The operation remains unfinished.'}
+            if(-not (Test-InstanceRestorationDisk $target $journal.Length $row.Hash $row.Uuid)){throw 'Installed SD disk verification failed. The operation remains unfinished.'}
             $row.Phase='Completed';Write-TemplateStageManifest $state $journal
             Write-Host "LDPlayer $($row.Id): SD replacement verified."
         }
@@ -2390,17 +2452,17 @@ function New-LauncherServerGroupControl {
     $selector.Add_SelectionChangeCommitted({$Ui.PendingEmulatorGroup=$null;Save-LauncherLaunchChoices})
     return $selector
 }
-function Get-LauncherBatchAssignments {
-    param($Settings)
-    $size=0;if(-not [int]::TryParse([string]$Settings.EmulatorsPerServerLink,[ref]$size) -or $size -lt 1 -or $size -gt 1000){throw 'EmulatorsPerServerLink must be between 1 and 1000.'}
-    $all=$Settings.Clone();$all.LauncherServerGroup=0;$i=0
-    foreach($id in @(Get-SelectedLdPlayerIds $all|Sort-Object -Unique)){[pscustomobject]@{InstanceId=[int]$id;GroupNumber=(1+[int][math]::Floor($i/[double]$size))};$i++}
-}
 function Assert-LauncherGroupServerLink {
     param([string]$Link,[switch]$Required)
     if([string]::IsNullOrWhiteSpace($Link)){if($Required){throw 'Enter a group server link before starting a selected group.'};return}
     $uri=$null
     if(-not [Uri]::TryCreate($Link,[UriKind]::Absolute,[ref]$uri) -or $uri.Scheme -ne 'https' -or $Link -match '[\r\n]'){throw 'The group server link must be one complete https link.'}
+}
+function Get-LauncherBatchAssignments {
+    param($Settings)
+    $size=0;if(-not [int]::TryParse([string]$Settings.EmulatorsPerServerLink,[ref]$size) -or $size -lt 1 -or $size -gt 1000){throw 'EmulatorsPerServerLink must be between 1 and 1000.'}
+    $all=$Settings.Clone();$all.LauncherServerGroup=0;$i=0
+    foreach($id in @(Get-SelectedLdPlayerIds $all|Sort-Object -Unique)){[pscustomobject]@{InstanceId=[int]$id;GroupNumber=(1+[int][math]::Floor($i/[double]$size))};$i++}
 }
 function Initialize-LauncherServerGroup {
     param($Settings,[string]$Selection=$env:LAUNCHER_SERVER_LINK_GROUP)
@@ -2422,12 +2484,11 @@ function Get-LauncherBatchUiSettings {
     $settings.RestoreStateDirectory=Join-Path (Get-LauncherConfigRoot $Ui.ConfigPath) ('restore\'+$digest)
     return $settings
 }
-
-function Get-AllLauncherPendingDataReplacements {
+function Get-AllLauncherPendingInstanceRestorations {
     param($Settings)
     $folder=(Get-LauncherRecoveryPaths $Settings).State
     if(-not [IO.Directory]::Exists($folder)){return @()}
-    foreach($file in Get-ChildItem -LiteralPath $folder -Filter 'data-replacement-*.json' -File){if($file.BaseName -notmatch '^data-replacement-(\d+)$'){continue};$id=[int]$Matches[1];if($id -le 0 -or $Settings.ExcludedLdPlayerIds -contains $id){continue};$entry=Read-PendingDataReplacement $Settings $id;if($entry){[pscustomobject]@{Id=$id;OldId=$id;NewId=$id;Phase=$entry.Phase}}}
+    foreach($file in Get-ChildItem -LiteralPath $folder -Filter 'instance-restoration-*.json' -File){if($file.BaseName -notmatch '^instance-restoration-(\d+)$'){continue};$id=[int]$Matches[1];if($id -le 0 -or $Settings.ExcludedLdPlayerIds -contains $id){continue};$entry=Read-PendingInstanceRestoration $Settings $id;if($entry){[pscustomobject]@{Id=$id;OldId=$id;NewId=$id;Phase=$entry.Phase}}}
 }
 function Update-LauncherServerGroupChoices {
     if(-not $Ui.ServerGroup -or -not $Ui.ServerGroup.Enabled){return}
@@ -2440,6 +2501,7 @@ function Update-LauncherServerGroupChoices {
     finally{$Ui.ServerGroup.EndUpdate()}
     Restore-LauncherEmulatorGroupChoice
 }
+
 function Get-AllLauncherServerAssignments {
     param($Settings)
     $i=0;foreach($id in @($Settings.LdPlayerIds|Where-Object{$Settings.ExcludedLdPlayerIds -notcontains $_ -and $_ -gt 0}|Sort-Object -Unique)){$index=[int][math]::Floor($i/[double]$Settings.EmulatorsPerServerLink);$i++;if($index -ge $Settings.ServerLinks.Count){Write-Host "LDPlayer $id skipped: add another server link.";continue};[pscustomobject]@{InstanceId=$id;ServerLink=$Settings.ServerLinks[$index];LinkNumber=($index+1)}}
@@ -2533,7 +2595,7 @@ function Assert-LauncherInstanceConfigClosed {
     if(-not $inventory.ContainsKey($Id)){throw "LDPlayer $Id is missing. Its settings were not changed."}
     $entry=$inventory[$Id]
     if($entry.ProcessId -gt 0 -or $entry.AndroidStarted -or $entry.UiProcessId -gt 0 -or $entry.VmProcessId -gt 0){throw "LDPlayer $Id must finish closing before its launch settings can change."}
-    if(-not $InventoryOnly -and $Id -gt 0 -and @(Get-DataRecoveryHostProcesses -Settings $Settings -OldId $Id -Inventory $inventory).Count){throw "LDPlayer $Id still has a background process. Its launch settings were not changed."}
+    if(-not $InventoryOnly -and $Id -gt 0 -and @(Get-InstanceRestorationHostProcesses -Settings $Settings -OldId $Id -Inventory $inventory).Count){throw "LDPlayer $Id still has a background process. Its launch settings were not changed."}
 }
 
 function Apply-LauncherLaunchConfig {
@@ -3080,7 +3142,7 @@ function Get-LauncherDefaultConfigValues {
         'RecoveryMode'='Template'
         'RecoveryTemplateId'='0'
         'PackageCheckRetryDelay'='10'
-        'MaxReplacingInstances'='1'
+        'MaxRestoringInstances'='1'
         'AppStateRecoveryTimeout'='30'
         'AppAttemptFailureLimit'='2'
         'InstancesPerRow'='10'
@@ -3088,7 +3150,7 @@ function Get-LauncherDefaultConfigValues {
         'SkipRepairNextStart'='1'
         'GroupServerLink'=''
         'VpnPollInterval'='2'
-        'VpnFailuresBeforeDataReplacement'='2'
+        'VpnFailuresBeforeInstanceRestoration'='2'
         'PiaProtectedTimeout'='30'
         'PiaServerGroup'='US'
         'SelectedEmulatorGroup'='0'
@@ -3780,63 +3842,43 @@ function Remove-LauncherQueueItem {
         if(-not $Keep -or -not ([IO.Path]::GetFullPath($Keep)).StartsWith($full.TrimEnd('\')+'\',[StringComparison]::OrdinalIgnoreCase)){[IO.Directory]::Delete($full,$false)}
     }elseif([IO.File]::Exists($full)){[IO.File]::Delete($full)}
 }
-function Invoke-DataReplacement {
-    param([switch]$FreshData)
-    Assert-PoolSetupTurn;$id=[int]$InstanceIndex;if($id -le 0 -or $Config.ExcludedLdPlayerIds -contains $id -or -not (Test-LauncherServerGroupId $Config $id)){throw 'Instance restoration is outside the selected emulator IDs.'}
-    Enter-EmulatorLoadingSlot;$path=Get-DataReplacementPath;$root=Join-Path $Config.LdPlayerInstallPath "vms/leidian$id";$vms=Join-Path $Config.LdPlayerInstallPath 'vms';Assert-LauncherManagedPath $root $vms;[IO.Directory]::CreateDirectory($root)|Out-Null
-    $mutex=[Threading.Mutex]::new($false,($Config.RestoreMutexName+'-Data-'+$id));$held=$false;$journal=$null;$stage='';$locks=[Collections.Generic.List[object]]::new();$stageLocks=@{}
-    try{
-        while(-not $held){if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped before instance restoration.')};try{$held=$mutex.WaitOne(500)}catch [Threading.AbandonedMutexException]{$held=$true}}
-        Enter-EmulatorRestoreSlot;$script:ReplacementFileTransaction=$true;if(-not (Read-PendingDataReplacement)){Write-LauncherDataRecoveryRequest $Config $id ([string]$script:PendingRecoveryReason)};$journal=Read-PendingDataReplacement;if(-not $journal){Reset-DataReplacementRuntime;return}
-        $cache=Get-LauncherIdentityCache $Config ([string]$journal.CacheToken) -Verify
-        $journal|Add-Member NoteProperty CacheToken $cache.Token -Force;$journal.Phase='Closing';Write-TemplateStageManifest $path $journal;Set-EmulatorLiveObservation -EmulatorState DataReplacing -ResetApps
-        Close-DataRecoveryInstance -OldId $id -Settings $Config -Journal $journal -JournalPath $path;Assert-DataReplacementClosed $Config $id $journal
-        if($journal.StagePath){Remove-LauncherSessionRecoveryStage $journal.StagePath $root}
-        $backup=Get-LauncherPinnedNativeBackup $Config $id $journal;if(-not $backup){throw 'This instance has no complete saved backup.'};$native=Test-LauncherNativeBackup $backup
-        if(-not $native){throw 'Create a native instance backup before using instance restoration.'}
-        if($native -and -not $journal.BackupManifest){$journal|Add-Member NoteProperty BackupManifest $backup.Manifest -Force}
-        foreach($file in @($cache.Manifest.Files)){$locks.Add([IO.File]::Open((Join-Path $cache.Directory $file.Name),'Open','Read','Read'))}
-        $attempt=[guid]::NewGuid().ToString('N');$stage=Join-Path $root ('.session-recovery-'+$attempt);[IO.Directory]::CreateDirectory($stage)|Out-Null;Protect-DiskBackupDirectory $stage
-        $journal|Add-Member NoteProperty AttemptToken $attempt -Force;$journal|Add-Member NoteProperty StagePath $stage -Force;$journal|Add-Member NoteProperty NativeRestoration $native -Force;$journal|Add-Member NoteProperty Step 'Preparing' -Force
-        $targetConfig=Join-Path $vms "config/leidian$id.config";$targetVm=Join-Path $root 'leidian.vbox'
-        if($native){
-            $archiveLock=[IO.File]::Open($backup.ArchivePath,'Open','Read','Read');$locks.Add($archiveLock);$nativeWork=[IO.Path]::GetDirectoryName($path);$null=Assert-LauncherNativeArchive $Config $backup.ArchivePath $nativeWork ([string]$Config.StopFilePath)
-            if(-not [IO.File]::Exists($targetConfig) -or -not [IO.File]::Exists($targetVm)){$bootstrap=New-LauncherCachedRestorationPlan $Config $id $cache '' '' $attempt;if(-not [IO.File]::Exists($targetConfig)){Write-ReplacementTextFile $targetConfig $bootstrap.ConfigText $vms};if(-not [IO.File]::Exists($targetVm)){Write-ReplacementTextFile $targetVm $bootstrap.VmText $vms}}
-            $journal.Phase='Installing';$journal.Step='RestoringArchive';Write-TemplateStageManifest $path $journal
-            Write-FlowStatus 'Restoring saved instance through LDPlayer...' -Key DataRecovery -Emulator
-            $null=Invoke-LauncherNativeArchiveCommand $Config restore $id $backup.ArchivePath $nativeWork ([string]$Config.StopFilePath);Assert-DataReplacementClosed $Config $id $journal;[IO.Directory]::CreateDirectory($stage)|Out-Null;Protect-DiskBackupDirectory $stage
-            foreach($name in @('data.vmdk','sdcard.vmdk','leidian.vbox','leidian.config')){$source=if($name -ceq 'leidian.config'){$targetConfig}else{Join-Path $root $name};if(-not [IO.File]::Exists($source)){throw ('Native restore did not create '+$name+'.')};[IO.File]::Move($source,(Join-Path $stage $name))}
-        }
-        $journal.Step='ApplyingCachedIdentity';Write-TemplateStageManifest $path $journal;Write-FlowStatus 'Applying cached LDPlayer 0 identifiers and SD card...' -Key DataRecovery -Emulator
-        $data=Join-Path $stage 'data.vmdk';$plan=New-LauncherCachedRestorationPlan $Config $id $cache (Join-Path $stage 'leidian.vbox') (Join-Path $stage 'leidian.config') $attempt
-        $plan.IdentityFiles=@(Set-LauncherCachedIdentity $Config $data $cache $stage ([string]$Config.StopFilePath))
-        $sd=Join-Path $stage 'sdcard.vmdk';[IO.File]::Copy($cache.SdPath,$sd,$true);Flush-ReplacementFile $sd;$sdProof=@($cache.Manifest.Files|Where-Object Name -ceq 'sdcard.vmdk')[0];if(([IO.FileInfo]$sd).Length -ne $sdProof.Length -or (Get-FileHash -LiteralPath $sd).Hash -ine $sdProof.Sha256){throw 'The copied cached SD card did not verify.'}
-        Set-TemplateDiskHostUuid $data $plan.DataUuid;Set-TemplateDiskHostUuid $sd $plan.SdUuid;Write-ReplacementTextFile (Join-Path $stage 'leidian.vbox') $plan.VmText $root;Write-ReplacementTextFile (Join-Path $stage 'leidian.config') $plan.ConfigText $root
-        if($native){Test-LauncherNativeRestoredAccounts $Config $data $backup $stage};Test-LauncherRecoveryIdentity $Config $id $plan $stage (Join-Path $stage 'leidian.config')
-        foreach($name in @('data.vmdk','sdcard.vmdk')){$stageLocks[$name]=[IO.File]::Open((Join-Path $stage $name),'Open','Read','Read')}
-        $journal.Phase='Installing';$journal.Step='InstallingFiles';Write-TemplateStageManifest $path $journal
-        foreach($name in @('data.vmdk','sdcard.vmdk','leidian.vbox','leidian.config')){
-            if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped during instance restoration. The next attempt will restore its backup again.')};Assert-DataReplacementClosed $Config $id $journal
-            $source=Join-Path $stage $name;$destination=if($name -ceq 'leidian.config'){$targetConfig}else{Join-Path $root $name};if($stageLocks.ContainsKey($name)){$stageLocks[$name].Dispose();$stageLocks.Remove($name)}
-            if([IO.File]::Exists($destination)){[IO.File]::Replace($source,$destination,[NullString]::Value)}else{[IO.File]::Move($source,$destination)}
-            if($name -in @('data.vmdk','sdcard.vmdk')){$locks.Add([IO.File]::Open($destination,'Open','Read','Read'))}
-        }
-        Test-LauncherRecoveryIdentity $Config $id $plan $root $targetConfig;Assert-DataReplacementClosed $Config $id $journal
-        Remove-LauncherSessionRecoveryStage $stage $root;$stage='';Clear-LauncherRestorationPiaRequest $Config $id;$journal.Phase='Completed';$journal.Step='Completed';$journal|Add-Member NoteProperty CompletedUtc ([datetime]::UtcNow.ToString('o')) -Force;Write-TemplateStageManifest $path $journal;Reset-DataReplacementRuntime
-        Write-FlowStatus 'Instance restoration verified. Continuing normal startup.' -Key DataRecovery -Emulator
-    }catch{if($journal){try{$journal.Phase='Queued';$journal|Add-Member NoteProperty LastError $_.Exception.Message -Force;Write-TemplateStageManifest $path $journal}catch{}};throw}
-    finally{foreach($lock in $stageLocks.Values){$lock.Dispose()};foreach($lock in $locks){$lock.Dispose()};if($stage){Remove-LauncherSessionRecoveryStage $stage $root};$script:ReplacementFileTransaction=$false;Exit-EmulatorRestoreSlot;if($held){$mutex.ReleaseMutex()};$mutex.Dispose()}
+
+function Select-EmulatorPoolMonitorCandidate {
+    param($Candidates,[int]$LastId)
+    if(-not $Candidates.Count){return $null}
+    if(Test-EmulatorPoolReplacementQueued $Candidates[0]){return $Candidates[0]}
+    $next=@($Candidates|Where-Object{$_.Id -gt $LastId})|Select-Object -First 1
+    if($next){return $next}
+    return $Candidates[0]
 }
-
-
-
+function Reset-InstanceRestorationRuntime {
+    $script:PendingInstanceRestoration=$false;$script:PendingEmulatorRestore=$null
+    $script:PendingRecoveryKind=$null;$script:PendingRecoveryReason=$null;$script:PackageCheckRestartPending=$false
+    $script:ActiveInstanceRestorationToken=$null
+    $script:NoRootAdbCheckedBoot=0;$script:NoRootReadyBoot=0;$script:RequiredAppsCheckedKey=$null
+    $script:CurrentEmulatorInstance=$null;$script:StartupFailureCount=0;$script:VpnVerifiedBoot=0
+    $script:EmulatorUptimeProcessId=0;$script:FlowTimeoutCounts=@{}
+    $script:HybridApps=$null;$script:HybridBoot=0;$script:HybridCapture=$null;$script:HybridPresenceSamples=$null
+    $script:AppWindowSnapshotTicks=0;$script:NoRootCrashCheckTicks=0;$script:PoolPendingRecovery=$null
+    $script:PoolAppState=$null;$script:GameLinkSentAt=@{}
+    Reset-AppCrashTracking;Reset-PackageCheckRecovery;Clear-ProcessCheckCache
+    $script:VpnConnectionFailureCount=0;$script:VpnFailureBoot=0;$script:VpnRestartPending=$false
+    $script:PiaReaderBoot=0;$script:PiaReaderPath=$null;$script:PiaVerifiedGroup=$null;$script:PiaRejected=@{};$script:PiaRecoveryPending=$false;$script:PiaRecoveryBoot=0;$script:PiaSelectedLocation=$null;$script:PiaPendingProtected=$null;$script:PiaCaptureRetryBoot=0;$script:PiaOpeningState=$null
+    $script:HybridForceJoinAfterRecovery=$true
+}
 
 function Get-EmulatorPoolMonitorCandidates {
     param($Records,[datetime]$Now=[datetime]::UtcNow)
     $eligible=@($Records|Where-Object{-not $_.BusyRole -and $_.Status -ne 'NeedsSetup' -and $_.NextCheckAt -le $Now}|Sort-Object {[int]$_.Id})
     $replacements=@($eligible|Where-Object{Test-EmulatorPoolReplacementQueued $_})
-    
+    if($replacements.Count){return $replacements}
     return $eligible
+}
+function Assert-InstanceRestorationClosed {
+    param($Settings,[int]$Id,$Journal)
+    $inventory=Get-BootInventory $Settings;if(-not $inventory){throw 'Emulator inventory is unavailable; instance restoration will retry.'}
+    $row=$inventory[$Id];if($row -and ($row.ProcessId -gt 0 -or $row.AndroidStarted -or $row.UiProcessId -gt 0 -or $row.VmProcessId -gt 0)){throw 'The affected emulator is still running.'}
+    if(@(Get-InstanceRestorationHostProcesses $Settings $Id @($Journal.SourceHostProcesses) $inventory).Count){throw 'The affected emulator still has background processes.'}
 }
 function Get-AdbTransportFailure {
     param([string]$StandardOutput,[string]$StandardError)
@@ -3855,11 +3897,79 @@ function Get-AdbTransportFailure {
     }
     return ''
 }
-function Get-DataReplacementPath {
-    param($Settings=$Config,[int]$Id=$InstanceIndex)
-    return (Join-Path (Get-LauncherRecoveryPaths $Settings).State "data-replacement-$Id.json")
+function Read-PendingInstanceRestoration {
+    param($Settings=$Config,[int]$Id=$InstanceIndex,[switch]$IncludeDeferred)
+    $path=Get-InstanceRestorationPath $Settings $Id;if(-not [IO.File]::Exists($path)){return $null}
+    $entry=ConvertFrom-Json ([IO.File]::ReadAllText($path))
+    if($Id -le 0 -or $entry.Kind -cne 'InstanceRestoration' -or $entry.Id -ne $Id -or $entry.Version -ne 2 -or $entry.Token -notmatch '^[a-f0-9]{32}$' -or $entry.Phase -notin @('Queued','Closing','Preparing','Installing','Completed')){throw 'The instance-restoration journal is invalid.'}
+    if($entry.Phase -eq 'Completed'){return $null}
+    if($Settings.LauncherVpnOnly -and -not $IncludeDeferred){Assert-LauncherVpnOnlyInstanceRestorationSafe $Settings $Id $entry;return $null}
+    return $entry
 }
-function Test-DataReplacementDisk {
+function Invoke-InstanceRestoration {
+    param([switch]$FreshData)
+    Assert-PoolSetupTurn;$id=[int]$InstanceIndex;if($id -le 0 -or $Config.ExcludedLdPlayerIds -contains $id -or -not (Test-LauncherServerGroupId $Config $id)){throw 'Instance restoration is outside the selected emulator IDs.'}
+    Enter-EmulatorLoadingSlot;$path=Get-InstanceRestorationPath;$root=Join-Path $Config.LdPlayerInstallPath "vms/leidian$id";$vms=Join-Path $Config.LdPlayerInstallPath 'vms';Assert-LauncherManagedPath $root $vms;[IO.Directory]::CreateDirectory($root)|Out-Null
+    $mutex=[Threading.Mutex]::new($false,($Config.RestoreMutexName+'-Restoration-'+$id));$held=$false;$journal=$null;$stage='';$locks=[Collections.Generic.List[object]]::new();$stageLocks=@{}
+    try{
+        while(-not $held){if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped before instance restoration.')};try{$held=$mutex.WaitOne(500)}catch [Threading.AbandonedMutexException]{$held=$true}}
+        Enter-EmulatorRestoreSlot;$script:ReplacementFileTransaction=$true;if(-not (Read-PendingInstanceRestoration)){Write-LauncherInstanceRestorationRequest $Config $id ([string]$script:PendingRecoveryReason)};$journal=Read-PendingInstanceRestoration;if(-not $journal){Reset-InstanceRestorationRuntime;return}
+        $cache=Get-LauncherIdentityCache $Config ([string]$journal.CacheToken) -Verify
+        $journal|Add-Member NoteProperty CacheToken $cache.Token -Force;$journal.Phase='Closing';Write-TemplateStageManifest $path $journal;Set-EmulatorLiveObservation -EmulatorState InstanceRestoring -ResetApps
+        Close-InstanceForRestoration -OldId $id -Settings $Config -Journal $journal -JournalPath $path;Assert-InstanceRestorationClosed $Config $id $journal
+        if($journal.StagePath){Remove-LauncherSessionRecoveryStage $journal.StagePath $root}
+        $backup=Get-LauncherPinnedNativeBackup $Config $id $journal;if(-not $backup){throw 'This instance has no complete saved backup.'};$native=Test-LauncherNativeBackup $backup
+        if(-not $native){throw 'Create a native instance backup before using instance restoration.'}
+        if($native -and -not $journal.BackupManifest){$journal|Add-Member NoteProperty BackupManifest $backup.Manifest -Force}
+        foreach($file in @($cache.Manifest.Files)){$locks.Add([IO.File]::Open((Join-Path $cache.Directory $file.Name),'Open','Read','Read'))}
+        $attempt=[guid]::NewGuid().ToString('N');$stage=Join-Path $root ('.session-recovery-'+$attempt);[IO.Directory]::CreateDirectory($stage)|Out-Null;Protect-DiskBackupDirectory $stage
+        $journal|Add-Member NoteProperty AttemptToken $attempt -Force;$journal|Add-Member NoteProperty StagePath $stage -Force;$journal|Add-Member NoteProperty NativeRestoration $native -Force;$journal|Add-Member NoteProperty Step 'Preparing' -Force
+        $targetConfig=Join-Path $vms "config/leidian$id.config";$targetVm=Join-Path $root 'leidian.vbox'
+        if($native){
+            $archiveLock=[IO.File]::Open($backup.ArchivePath,'Open','Read','Read');$locks.Add($archiveLock);$nativeWork=[IO.Path]::GetDirectoryName($path);$null=Assert-LauncherNativeArchive $Config $backup.ArchivePath $nativeWork ([string]$Config.StopFilePath)
+            if(-not [IO.File]::Exists($targetConfig) -or -not [IO.File]::Exists($targetVm)){$bootstrap=New-LauncherCachedRestorationPlan $Config $id $cache '' '' $attempt;if(-not [IO.File]::Exists($targetConfig)){Write-ReplacementTextFile $targetConfig $bootstrap.ConfigText $vms};if(-not [IO.File]::Exists($targetVm)){Write-ReplacementTextFile $targetVm $bootstrap.VmText $vms}}
+            $journal.Phase='Installing';$journal.Step='RestoringArchive';Write-TemplateStageManifest $path $journal
+            Write-FlowStatus 'Restoring saved instance through LDPlayer...' -Key InstanceRestoration -Emulator
+            $null=Invoke-LauncherNativeArchiveCommand $Config restore $id $backup.ArchivePath $nativeWork ([string]$Config.StopFilePath);Assert-InstanceRestorationClosed $Config $id $journal;[IO.Directory]::CreateDirectory($stage)|Out-Null;Protect-DiskBackupDirectory $stage
+            foreach($name in @('data.vmdk','sdcard.vmdk','leidian.vbox','leidian.config')){$source=if($name -ceq 'leidian.config'){$targetConfig}else{Join-Path $root $name};if(-not [IO.File]::Exists($source)){throw ('Native restore did not create '+$name+'.')};[IO.File]::Move($source,(Join-Path $stage $name))}
+        }
+        $data=Join-Path $stage 'data.vmdk';$journal.Step='RecoveringFilesystem';Write-TemplateStageManifest $path $journal
+        $journalRecovered=Repair-LauncherRestoredJournal $Config $data $stage ([string]$Config.StopFilePath)
+        $journal.Step='ApplyingCachedIdentity';Write-TemplateStageManifest $path $journal;Write-FlowStatus 'Applying cached LDPlayer 0 identifiers and SD card...' -Key InstanceRestoration -Emulator
+        $plan=New-LauncherCachedRestorationPlan $Config $id $cache (Join-Path $stage 'leidian.vbox') (Join-Path $stage 'leidian.config') $attempt
+        $plan.IdentityFiles=@(Set-LauncherCachedIdentity $Config $data $cache $stage ([string]$Config.StopFilePath))
+        $sd=Join-Path $stage 'sdcard.vmdk';[IO.File]::Copy($cache.SdPath,$sd,$true);Flush-ReplacementFile $sd;$sdProof=@($cache.Manifest.Files|Where-Object Name -ceq 'sdcard.vmdk')[0];if(([IO.FileInfo]$sd).Length -ne $sdProof.Length -or (Get-FileHash -LiteralPath $sd).Hash -ine $sdProof.Sha256){throw 'The copied cached SD card did not verify.'}
+        Set-TemplateDiskHostUuid $data $plan.DataUuid;Set-TemplateDiskHostUuid $sd $plan.SdUuid;Write-ReplacementTextFile (Join-Path $stage 'leidian.vbox') $plan.VmText $root;Write-ReplacementTextFile (Join-Path $stage 'leidian.config') $plan.ConfigText $root
+        if($native){try{Test-LauncherNativeRestoredAccounts $Config $data $backup $stage}catch{if($journalRecovered){throw (New-LauncherJournalRecoveryError 'Journal recovery completed, but the recovered login data no longer matches the saved proofs. Restoration is paused; the original backup was kept. Cleanly open and close the original instance, then create a new backup.')};throw}};Test-LauncherRecoveryIdentity $Config $id $plan $stage (Join-Path $stage 'leidian.config')
+        foreach($name in @('data.vmdk','sdcard.vmdk')){$stageLocks[$name]=[IO.File]::Open((Join-Path $stage $name),'Open','Read','Read')}
+        $journal.Phase='Installing';$journal.Step='InstallingFiles';Write-TemplateStageManifest $path $journal
+        foreach($name in @('data.vmdk','sdcard.vmdk','leidian.vbox','leidian.config')){
+            if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped during instance restoration. The next attempt will restore its backup again.')};Assert-InstanceRestorationClosed $Config $id $journal
+            $source=Join-Path $stage $name;$destination=if($name -ceq 'leidian.config'){$targetConfig}else{Join-Path $root $name};if($stageLocks.ContainsKey($name)){$stageLocks[$name].Dispose();$stageLocks.Remove($name)}
+            if([IO.File]::Exists($destination)){[IO.File]::Replace($source,$destination,[NullString]::Value)}else{[IO.File]::Move($source,$destination)}
+            if($name -in @('data.vmdk','sdcard.vmdk')){$locks.Add([IO.File]::Open($destination,'Open','Read','Read'))}
+        }
+        Test-LauncherRecoveryIdentity $Config $id $plan $root $targetConfig;Assert-InstanceRestorationClosed $Config $id $journal
+        Remove-LauncherSessionRecoveryStage $stage $root;$stage='';Clear-LauncherRestorationPiaRequest $Config $id;$journal.Phase='Completed';$journal.Step='Completed';$journal|Add-Member NoteProperty CompletedUtc ([datetime]::UtcNow.ToString('o')) -Force;Write-TemplateStageManifest $path $journal;Reset-InstanceRestorationRuntime
+        Write-FlowStatus 'Instance restoration verified. Continuing normal startup.' -Key InstanceRestoration -Emulator
+    }catch{
+        $failure=$_
+        if($journal){try{$journal.Phase='Queued';$journal|Add-Member NoteProperty LastError $failure.Exception.Message -Force;Write-TemplateStageManifest $path $journal}catch{}}
+        $reason=$failure.Exception;while($reason -and -not $reason.Data['RestorationNeedsAttention']){$reason=$reason.InnerException}
+        if($reason){
+            if($PoolWorkerControl){$PoolWorkerControl.RestorationBlocked=$true;$PoolWorkerControl.RestorationBlockReason=$reason.Message}
+            if($script:BootRequestRecord){Set-BootRequestPhase Failed}
+            Write-FlowStatus $reason.Message -Key RestorationNeedsAttention -Emulator
+            $pause=[OperationCanceledException]::new($reason.Message,$reason);$pause.Data['PoolNeedsSetup']=$true;$pause.Data['RestorationNeedsAttention']=$true;throw $pause
+        }
+        throw $failure
+    }
+    finally{foreach($lock in $stageLocks.Values){$lock.Dispose()};foreach($lock in $locks){$lock.Dispose()};if($stage){Remove-LauncherSessionRecoveryStage $stage $root};$script:ReplacementFileTransaction=$false;Exit-EmulatorRestoreSlot;if($held){$mutex.ReleaseMutex()};$mutex.Dispose()}
+}
+
+
+
+function Test-InstanceRestorationDisk {
     param([string]$Path,[long]$Length,[string]$Hash,[string]$Uuid)
     if(-not [IO.File]::Exists($Path)){return $false}
     $item=Get-Item -LiteralPath $Path
@@ -3867,29 +3977,11 @@ function Test-DataReplacementDisk {
     try{if((Get-TemplateDiskDescriptor $Path).Uuid -ine $Uuid){return $false}}catch{return $false}
     return (Get-FileHash -LiteralPath $Path).Hash -ieq $Hash
 }
-
-
-
-function Assert-DataReplacementClosed {
-    param($Settings,[int]$Id,$Journal)
-    $inventory=Get-BootInventory $Settings;if(-not $inventory){throw 'Emulator inventory is unavailable; instance restoration will retry.'}
-    $row=$inventory[$Id];if($row -and ($row.ProcessId -gt 0 -or $row.AndroidStarted -or $row.UiProcessId -gt 0 -or $row.VmProcessId -gt 0)){throw 'The affected emulator is still running.'}
-    if(@(Get-DataRecoveryHostProcesses $Settings $Id @($Journal.SourceHostProcesses) $inventory).Count){throw 'The affected emulator still has background processes.'}
-}
 function Test-EmulatorPoolReplacementQueued {
     param($Record)
-    return ($Record.StartupReplacementPriority -or ($Record.State -and ($Record.State.PendingDataReplacement -or $Record.State.PendingEmulatorRestore)))
+    return ($Record.StartupReplacementPriority -or ($Record.State -and ($Record.State.PendingInstanceRestoration -or $Record.State.PendingEmulatorRestore)))
 }
 
-function Read-PendingDataReplacement {
-    param($Settings=$Config,[int]$Id=$InstanceIndex,[switch]$IncludeDeferred)
-    $path=Get-DataReplacementPath $Settings $Id;if(-not [IO.File]::Exists($path)){return $null}
-    $entry=ConvertFrom-Json ([IO.File]::ReadAllText($path))
-    if($Id -le 0 -or $entry.Kind -cne 'DataReplacement' -or $entry.Id -ne $Id -or $entry.Version -ne 2 -or $entry.Token -notmatch '^[a-f0-9]{32}$' -or $entry.Phase -notin @('Queued','Closing','Preparing','Installing','Completed')){throw 'The instance-restoration journal is invalid.'}
-    if($entry.Phase -eq 'Completed'){return $null}
-    if($Settings.LauncherVpnOnly -and -not $IncludeDeferred){Assert-LauncherVpnOnlyDataRecoverySafe $Settings $Id $entry;return $null}
-    return $entry
-}
 function Clear-LauncherRecoveryQueues {
     $directory=(Get-LauncherConfigRoot $Config.ConfigFilePath);$root=Join-Path $directory 'restore';$keep=''
     Assert-LauncherManagedPath $root $directory
@@ -3933,13 +4025,20 @@ function Clear-LauncherRecoveryQueues {
 }
 function Get-EmulatorPoolSetupCandidates {
     param($Records,$Scheduler,$LaunchGate,[datetime]$Now=[datetime]::UtcNow)
-    $eligible=@($Records|Where-Object{-not $_.BusyRole -and $_.Status -eq 'NeedsSetup' -and $_.NextCheckAt -le $Now})
-    foreach($record in @($eligible|Sort-Object @{Expression={if(Test-EmulatorPoolReplacementQueued $_){0}elseif($Scheduler.Active.ContainsKey([int]$_.Id)){1}else{2}}},@{Expression={[int]$_.Id}})){
+    $eligible=@($Records|Where-Object{-not $_.BusyRole -and -not $_.RestorationBlocked -and $_.Status -eq 'NeedsSetup' -and $_.NextCheckAt -le $Now})
+    $occupied=@(@($Scheduler.Active.Keys)+@($Records|Where-Object{$_.BusyRole -eq 'Setup'}|ForEach-Object{[int]$_.Id})|ForEach-Object{[int]$_}|Sort-Object -Unique)
+    $slotsFull=$Scheduler.ContainsKey('CurrentLimit') -and $null -ne $Scheduler.CurrentLimit -and $occupied.Count -ge [int]$Scheduler.CurrentLimit
+    foreach($record in @($eligible|Sort-Object @{Expression={if(Test-EmulatorPoolReplacementQueued $_){0}else{1}}},@{Expression={[int]$_.Id}})){
         $reserved=$Scheduler.Active.ContainsKey([int]$record.Id)
+        if($slotsFull -and -not $reserved){continue}
         $row=if($Scheduler.Inventory){$Scheduler.Inventory[[int]$record.Id]}else{$null}
         $running=$row -and ($row.ProcessId -gt 0 -or $row.AndroidStarted)
         if((Test-EmulatorPoolReplacementQueued $record) -or $reserved -or $running -or (-not $LaunchGate.Busy -and (-not $LaunchGate.Owner -or $record.LaunchOwner -ceq $LaunchGate.Owner))){$record}
     }
+}
+function Get-InstanceRestorationPath {
+    param($Settings=$Config,[int]$Id=$InstanceIndex)
+    return (Join-Path (Get-LauncherRecoveryPaths $Settings).State "instance-restoration-$Id.json")
 }
 function Sync-EmulatorPoolReplacementPriority {
     param($Records,$Scheduler)
@@ -3949,15 +4048,15 @@ function Sync-EmulatorPoolReplacementPriority {
 function Initialize-EmulatorPoolReplacementPriority {
     param($Records,$Settings)
     $pending=@{}
-    foreach($entry in @(Get-PendingDataReplacements $Settings)){$pending[[int]$entry.OldId]=$true}
+    foreach($entry in @(Get-PendingInstanceRestorations $Settings)){$pending[[int]$entry.OldId]=$true}
     foreach($record in $Records){
         $id=[int]$record.Id
-        if($pending.ContainsKey($id) -or (-not $Settings.LauncherVpnOnly -and (Read-PendingDataReplacement $Settings $id))){
+        if($pending.ContainsKey($id) -or (-not $Settings.LauncherVpnOnly -and (Read-PendingInstanceRestoration $Settings $id))){
             $record.StartupReplacementPriority=$true
         }
     }
     $ids=@($Records|Where-Object{$_.StartupReplacementPriority}|ForEach-Object{[int]$_.Id}|Sort-Object)
-    if($ids.Count){Write-Host ('Queued replacements run first: '+($ids -join ', ')+'. Remaining emulators follow in ascending ID order.')}
+    if($ids.Count){Write-Host ('Queued instance restorations first: '+($ids -join ', ')+'. Other setup work follows in ascending ID order.')}
 }
 function Confirm-AdbTransportFailure {
     param([string]$FailureKind)
@@ -3979,31 +4078,10 @@ function Confirm-AdbTransportFailure {
         }
         if($attempt -lt 3){Wait-FlowPause (Get-UniversalAdbInterval)}
     }
-    Request-DataReplacement ("ADB connection failure confirmed by 3 fresh probes ($($FailureKind.ToLowerInvariant())).") -AdbConnection
+    Request-InstanceRestoration ("ADB connection failure confirmed by 3 fresh probes ($($FailureKind.ToLowerInvariant())).") -AdbConnection
 }
-function Select-EmulatorPoolMonitorCandidate {
-    param($Candidates,[int]$LastId)
-    if(-not $Candidates.Count){return $null}
-    if(Test-EmulatorPoolReplacementQueued $Candidates[0]){return $Candidates[0]}
-    $next=@($Candidates|Where-Object{$_.Id -gt $LastId})|Select-Object -First 1
-    if($next){return $next}
-    return $Candidates[0]
-}
-function Reset-DataReplacementRuntime {
-    $script:PendingDataReplacement=$false;$script:PendingEmulatorRestore=$null
-    $script:PendingRecoveryKind=$null;$script:PendingRecoveryReason=$null;$script:PackageCheckRestartPending=$false
-    $script:ActiveDataReplacementToken=$null
-    $script:NoRootAdbCheckedBoot=0;$script:NoRootReadyBoot=0;$script:RequiredAppsCheckedKey=$null
-    $script:CurrentEmulatorInstance=$null;$script:StartupFailureCount=0;$script:VpnVerifiedBoot=0
-    $script:EmulatorUptimeProcessId=0;$script:FlowTimeoutCounts=@{}
-    $script:HybridApps=$null;$script:HybridBoot=0;$script:HybridCapture=$null;$script:HybridPresenceSamples=$null
-    $script:AppWindowSnapshotTicks=0;$script:NoRootCrashCheckTicks=0;$script:PoolPendingRecovery=$null
-    $script:PoolAppState=$null;$script:GameLinkSentAt=@{}
-    Reset-AppCrashTracking;Reset-PackageCheckRecovery;Clear-ProcessCheckCache
-    $script:VpnConnectionFailureCount=0;$script:VpnFailureBoot=0;$script:VpnRestartPending=$false
-    $script:PiaReaderBoot=0;$script:PiaReaderPath=$null;$script:PiaVerifiedGroup=$null;$script:PiaRejected=@{};$script:PiaRecoveryPending=$false;$script:PiaRecoveryBoot=0;$script:PiaSelectedLocation=$null;$script:PiaPendingProtected=$null;$script:PiaCaptureRetryBoot=0;$script:PiaOpeningState=$null
-    $script:HybridForceJoinAfterRecovery=$true
-}
+
+
 
 function Test-EmulatorPoolNeedsLaunchReservation {
     param($Record,$Scheduler)
@@ -4177,7 +4255,7 @@ function Register-GameAttemptFailure {
     Register-AppAttemptFailure -Reason $Reason -AttemptKey $key
     if($script:AppAttemptReplacementPending){
         $limit=2;if($Config.AppAttemptFailureLimit){$limit=[int]$Config.AppAttemptFailureLimit}
-        Request-DataReplacement "App/game attempt limit reached ($($script:AppAttemptFailureCounts[$Config.GamePackage])/$limit): $Reason"
+        Request-InstanceRestoration "App/game attempt limit reached ($($script:AppAttemptFailureCounts[$Config.GamePackage])/$limit): $Reason"
     }
 }
 function Get-HybridWindowSnapshot {
@@ -4447,18 +4525,18 @@ public static class LauncherMarkerPixels {
     finally{[Threading.Monitor]::Exit($gate)}
 }
 function Assert-HybridRecoveryPrecedence {
-    if($script:PendingDataReplacement -or $script:PendingEmulatorRestore){
+    if($script:PendingInstanceRestoration -or $script:PendingEmulatorRestore){
         $failure=[OperationCanceledException]::new('Pending recovery must finish before checking Roblox endpoint status.')
         $failure.Data['PoolNeedsSetup']=$true;throw $failure
     }
     if($script:CurrentEmulatorInstance){Sync-AppCrashBoot -BootIdentity ([long]$script:CurrentEmulatorInstance.ProcessId)}
     if($script:AppAttemptReplacementPending){
         $Config=$Config.Clone();$Config.GamePackage=[string]$script:AppAttemptReplacementPending
-        Request-DataReplacement 'The app/game attempt limit was already reached. Completing instance restoration before checking Roblox endpoint status.'
+        Request-InstanceRestoration 'The app/game attempt limit was already reached. Completing instance restoration before checking Roblox endpoint status.'
     }
     if($script:AppCrashRestartPending){
         $Config=$Config.Clone();$Config.GamePackage=[string]$script:AppCrashRestartPending
-        Request-DataReplacement 'The Android crash limit was already reached. Completing recovery before checking Roblox endpoint status.'
+        Request-InstanceRestoration 'The Android crash limit was already reached. Completing recovery before checking Roblox endpoint status.'
     }
 }
 function Confirm-HybridUnavailableAppState {
@@ -4637,7 +4715,7 @@ function Get-HybridPresence {
 }
 function Resolve-HybridGameStatusReadFailure {
     param([Exception]$Failure)
-    if($script:PoolRole -notin @('Monitor','Setup') -or $script:PendingDataReplacement -or $script:PendingEmulatorRestore -or $script:ReplacementFileTransaction){return $false}
+    if($script:PoolRole -notin @('Monitor','Setup') -or $script:PendingInstanceRestoration -or $script:PendingEmulatorRestore -or $script:ReplacementFileTransaction){return $false}
     $read=$Failure
     for($depth=0;$read -and $depth -lt 12;$depth++){
         if($read -is [OperationCanceledException] -or $read -is [Management.Automation.PipelineStoppedException]){return $false}
@@ -4707,13 +4785,14 @@ function Test-NoRootAppCrashLimit {
     if($script:AppCrashRestartPending){
         $package=[string]$script:AppCrashRestartPending
         $count=[int]$script:AppCrashCounts[$package]
-        $script:PendingDataReplacement=$true
+        $script:PendingInstanceRestoration=$true
         Set-EmulatorLiveObservation -AppState Crashed -Package $package
-        Request-DataReplacement "Android crash limit reached ($count/$($Config.AppCrashLimit))."
+        Request-InstanceRestoration "Android crash limit reached ($count/$($Config.AppCrashLimit))."
     }
 }
 function Save-OfflineEmulatorBackup {
     param($Settings,[int]$Id,$Sources,$Accounts)
+    $Config=$Settings;$InstanceIndex=$Id
     if($Id -le 0){throw 'LDPlayer 0 is not an account backup target.'};Assert-AllBackupEmulatorsClosed $Settings
     foreach($package in $Settings.GamePackages){if(-not $Accounts[$package] -or @($Accounts[$package].Missing).Count){throw 'Native backup preflight has not passed.'}}
     $existing=Get-DiskBackupEntry $Settings $Id;if(Test-LauncherNativeBackup $existing){return}
@@ -4727,8 +4806,9 @@ function Save-OfflineEmulatorBackup {
     try{
         Write-Host "LDPlayer $Id : creating native instance backup..."
         $null=Invoke-LauncherNativeArchiveCommand $Settings backup $Id $archive $stage ([string]$Settings.StopFilePath)
-        Assert-AllBackupEmulatorsClosed $Settings;$layout=Assert-LauncherNativeArchive $Settings $archive $stage ([string]$Settings.StopFilePath)
+        Assert-AllBackupEmulatorsClosed $Settings
         $backup=@{Manifest=@{Apps=$apps}};Test-LauncherNativeRestoredAccounts $Settings $liveData $backup $stage
+        $filesystem=Complete-LauncherNativeBackupFilesystem $Settings $archive $stage $apps;$layout=$filesystem.Layout;$apps=$filesystem.Apps;$backup=@{Manifest=@{Apps=$apps}}
         if($layout.DataOffset -ge 0){$nativeDisk=[LauncherOfflineDisk]::new($archive,[long]$layout.DataOffset,[long]$layout.DataLength);try{foreach($package in $Settings.GamePackages){$actual=@(Get-LauncherNativeCoreProof $nativeDisk $package);foreach($file in $apps[$package].CoreProof){$match=@($actual|Where-Object RelativePath -ceq $file.RelativePath);if($match.Count -ne 1 -or $match[0].Length -ne $file.Length -or $match[0].Sha256 -cne $file.Sha256){throw "Native archive session verification failed for $package."}}}}finally{$nativeDisk.Dispose()}}
         if($layout.DataOffset -lt 0){
             $check=Join-Path $stage 'targeted-check';[IO.Directory]::CreateDirectory($check)|Out-Null
@@ -4738,7 +4818,7 @@ function Save-OfflineEmulatorBackup {
         }
         Flush-ReplacementFile $archive;[IO.Directory]::CreateDirectory($target)|Out-Null;Protect-DiskBackupDirectory $target;$published=Join-Path $target $generation;[IO.Directory]::Move($stage,$published)
         $previous=if([IO.File]::Exists($manifestPath)){[IO.File]::ReadAllText($manifestPath)}else{''}
-        Write-TemplateStageManifest $manifestPath @{Version=5;Kind='NativeInstanceBackup';OwnerId=$Id;SourceId=$Id;Archive=($generation+'/instance.ldbk');ArchiveBytes=([IO.FileInfo](Join-Path $published 'instance.ldbk')).Length;SavedUtc=[datetime]::UtcNow.ToString('o');Packages=@($Settings.GamePackages);Apps=$apps}
+        Write-TemplateStageManifest $manifestPath @{Version=5;Kind='NativeInstanceBackup';OwnerId=$Id;SourceId=$Id;Archive=($generation+'/instance.ldbk');ArchiveBytes=([IO.FileInfo](Join-Path $published 'instance.ldbk')).Length;SavedUtc=[datetime]::UtcNow.ToString('o');Packages=@($Settings.GamePackages);Apps=$apps;FilesystemMetadataChecked=$true;JournalRecovered=[bool]$filesystem.Recovered}
         $null=Get-DiskBackupEntry $Settings $Id -Verify
         Write-Host "LDPlayer $Id : native backup saved."
     }catch{
@@ -5208,6 +5288,9 @@ public sealed class LauncherImportEntry {
 public sealed partial class LauncherOfflineDisk {
     [DllImport("kernel32.dll",SetLastError=true)]static extern bool DeviceIoControl(Microsoft.Win32.SafeHandles.SafeFileHandle file,uint code,byte[] input,int inputSize,byte[] output,int outputSize,out int returned,IntPtr overlapped);
     long PartitionLength(){byte[] sb=Read(fsBase+1024,1024);long blocks=U32(sb,4);if((U32(sb,96)&128)!=0)blocks+=(long)U32(sb,336)*4294967296L;long length=checked(blocks*blockSize);if(length<=0||length>capacity-fsBase)throw new IOException("Invalid data-partition length.");return length;}
+    static long[] RecoveryState(byte[] sb){if(sb.Length!=1024||U16(sb,56)!=0xef53)throw new IOException("Unsupported filesystem recovery metadata.");return new[]{(long)U16(sb,58),(long)U32(sb,96),(long)U32(sb,232),(long)U32(sb,100)};}
+    public long[] FilesystemRecoveryState(){return RecoveryState(Read(fsBase+1024,1024));}
+    public static long[] EditablePartitionRecoveryState(string path){using(var input=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read)){input.Position=1024;byte[] sb=new byte[1024];int done=0;while(done<sb.Length){int n=input.Read(sb,done,sb.Length-done);if(n==0)throw new EndOfStreamException("Incomplete filesystem recovery metadata.");done+=n;}return RecoveryState(sb);}}
     uint GrainSector(long number){long gdi=number/entries;byte[] table;if(!tables.TryGetValue(gdi,out table)){uint sector=U32(Physical(directory+gdi*4,4),0);table=sector==0?new byte[entries*4]:Physical((long)sector*512,entries*4);if(tables.Count>=256)tables.Clear();tables[gdi]=table;}return U32(table,(int)(number%entries)*4);}
     public void CreateEditablePartition(string output,string stop){
         long length=PartitionLength();int returned;
@@ -5653,7 +5736,7 @@ function ConvertFrom-AppDataAccountPreferences {
 function Start-NoRootBaseEmulator {
     param($InstanceInfo=$null)
     Assert-PoolSetupTurn
-    if($script:PendingDataReplacement){throw (New-PackageCheckRestartError)}
+    if($script:PendingInstanceRestoration){throw (New-PackageCheckRestartError)}
     if($script:PendingEmulatorRestore){Invoke-PendingEmulatorRestore;$InstanceInfo=$null}
     if($script:PackageCheckRestartPending){throw (New-PackageCheckRestartError)}
     $instance=$InstanceInfo
@@ -5716,7 +5799,7 @@ function Close-NoRootManagedInstance {
         if($process){try{$script:NoRootClosingProcesses+=@(@{Id=$processId;StartTicks=$process.StartTime.ToUniversalTime().Ticks})}finally{$process.Dispose()}}
     }
     if($InstanceIndex -gt 0){
-        foreach($process in @(Get-DataRecoveryHostProcesses -Settings $Config -OldId $InstanceIndex)){
+        foreach($process in @(Get-InstanceRestorationHostProcesses -Settings $Config -OldId $InstanceIndex)){
             if($script:NoRootClosingProcesses.Id -notcontains $process.ProcessId){$script:NoRootClosingProcesses+=@(@{Id=$process.ProcessId;StartTicks=$process.StartTicks})}
         }
     }
@@ -5778,24 +5861,24 @@ function Confirm-NoRootAdb {
         $remaining=$Seconds-$watch.Elapsed.TotalSeconds
         if($remaining -gt 0){Start-Sleep -Milliseconds ([int][math]::Min((Get-UniversalAdbInterval)*1000,$remaining*1000))}
     }
-    Request-DataReplacement "ADB did not respond within $Seconds seconds after Android loaded." -AdbConnection
+    Request-InstanceRestoration "ADB did not respond within $Seconds seconds after Android loaded." -AdbConnection
 }
 
-function Request-DataReplacement {
+function Request-InstanceRestoration {
     param([string]$Reason,[switch]$AdbConnection)
     if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped before queuing instance restoration.')}
     if($Config.LauncherVpnOnly){
         Assert-PoolSetupTurn
-        Assert-LauncherVpnOnlyDataRecoverySafe
-        $script:PendingDataReplacement=$false;$script:PendingRecoveryKind=$null;$script:PendingEmulatorRestore=$null
+        Assert-LauncherVpnOnlyInstanceRestorationSafe
+        $script:PendingInstanceRestoration=$false;$script:PendingRecoveryKind=$null;$script:PendingEmulatorRestore=$null
         $script:PiaRecoveryPending=$true;$script:VpnConnectionFailureCount=0
         Write-FlowStatus ($Reason+' VPN-only mode will restart the emulator and retry; no instance restoration is queued.') -Key RecoveryReason -Emulator
         Close-NoRootManagedInstance
         $script:NoRootReadyBoot=0;$script:NoRootAdbCheckedBoot=0;$script:VpnVerifiedBoot=0
         $failure=[OperationCanceledException]::new($Reason);$failure.Data['PoolNeedsSetup']=$true;throw $failure
     }
-    Write-LauncherDataRecoveryRequest $Config $InstanceIndex $Reason
-    $script:PendingDataReplacement=$true;$script:PendingRecoveryKind='Data';$script:PendingRecoveryReason=$Reason;$script:PackageCheckRestartPending=$false
+    Write-LauncherInstanceRestorationRequest $Config $InstanceIndex $Reason
+    $script:PendingInstanceRestoration=$true;$script:PendingRecoveryKind='Data';$script:PendingRecoveryReason=$Reason;$script:PackageCheckRestartPending=$false
     Write-FlowStatus ($Reason+' Instance restoration queued.') -Key RecoveryReason -Emulator
     $failure=[OperationCanceledException]::new($Reason);$failure.Data['PoolNeedsSetup']=$true;$failure.Data['NoRootReplacementQueued']=$true;throw $failure
 }
@@ -5874,8 +5957,10 @@ function Start-LauncherProcess {
 
 function ConvertTo-LauncherConfigKey {
     param([string]$Name)
+    if($Name -ieq 'VpnFailuresBeforeDataReplacement'){return 'VpnFailuresBeforeInstanceRestoration'}
+    if($Name -ieq 'MaxReplacingInstances'){return 'MaxRestoringInstances'}
     if($Name -ieq 'EnableCloudflare'){return 'EnableVpnCheck'}
-    if($Name -ieq 'MaxRestoringInstances'){return 'MaxReplacingInstances'}
+    if($Name -ieq 'MaxRestoringInstances'){return 'MaxRestoringInstances'}
     if($Name -match '^(?:Delta|Noka)(Package|OpenTimeout|RelaunchDelay)$'){return ('Launcher'+$Matches[1])}
     return $Name
 }
@@ -5895,7 +5980,7 @@ function Read-FlowConfig {
         AutoRestartHours = '0'; SkipRepairNextStart = '0'
         InstanceOpenTimeoutLimit = '2'; GameOpenTimeoutLimit = '2'; AppCrashLimit = '2'; AppAttemptFailureLimit = '2'
         PackageCheckFailuresBeforeRestart = '2'; PackageCheckRecoveryCyclesBeforeRestore = '2'; PackageCheckRetryDelay = '10'
-        MaxReplacingInstances = '1'; RestoreBackupFile = ''; RecoveryMode = 'Backup'; RecoveryTemplateId = '0'; ResetInstanceCount = '20'
+        MaxRestoringInstances = '1'; RestoreBackupFile = ''; RecoveryMode = 'Backup'; RecoveryTemplateId = '0'; ResetInstanceCount = '20'
         MaxInstanceLaunchAttempts = '3'; LauncherRelaunchDelay = '3'; MaxServerLinkAttempts = '0'
         MonitorGame = '1'; GameCheckInterval = '5'; RobloxEndpointProxy = ''
         }
@@ -5987,7 +6072,7 @@ function Read-FlowConfig {
     if ($values.MonitorGame -gt 1) { throw 'MonitorGame must be 0 (off) or 1 (on).' }
     
     if ($values.SkipRepairNextStart -gt 1) { throw 'SkipRepairNextStart must be 0 (off) or 1 (on).' }
-    foreach($key in @('InstanceOpenTimeoutLimit','GameOpenTimeoutLimit','AppCrashLimit','AppAttemptFailureLimit','MaxReplacingInstances','PackageCheckFailuresBeforeRestart','PackageCheckRecoveryCyclesBeforeRestore')){
+    foreach($key in @('InstanceOpenTimeoutLimit','GameOpenTimeoutLimit','AppCrashLimit','AppAttemptFailureLimit','MaxRestoringInstances','PackageCheckFailuresBeforeRestart','PackageCheckRecoveryCyclesBeforeRestore')){
         $number=0
         if(-not [int]::TryParse($values[$key],[ref]$number) -or $number -lt 1 -or $number -gt 1000){throw "$key must be a whole number from 1 to 1000."}
         $values[$key]=$number
@@ -6000,7 +6085,7 @@ function Read-FlowConfig {
     $values.InstancesPerRow=$columns
     Assert-LauncherEndpointProxy ([string]$values.RobloxEndpointProxy)
 
-    foreach($key in @('VpnPollInterval','VpnFailuresBeforeDataReplacement')){$number=0;if(-not [int]::TryParse([string]$values[$key],[ref]$number) -or $number -lt 1 -or $number -gt 86400){throw "$key must be a whole number from 1 to 86400."};$values[$key]=$number}
+    foreach($key in @('VpnPollInterval','VpnFailuresBeforeInstanceRestoration')){$number=0;if(-not [int]::TryParse([string]$values[$key],[ref]$number) -or $number -lt 1 -or $number -gt 86400){throw "$key must be a whole number from 1 to 86400."};$values[$key]=$number}
     foreach($key in @('PiaProtectedTimeout')){$number=0;if(-not [int]::TryParse([string]$values[$key],[ref]$number) -or $number -lt 1 -or $number -gt 86400){throw "$key must be a whole number from 1 to 86400."};$values[$key]=$number}
     $values.PiaServerGroup='US';if($values.PiaServerGroup -and $values.PiaServerGroup -notmatch '^[A-Z]{2}$'){throw 'PiaServerGroup must be a cached two-letter country code.'}
     $values.LauncherVpnOnly=($env:LAUNCHER_VPN_ONLY -eq '1')
@@ -6514,7 +6599,7 @@ function Update-BootScheduler {
     
     
     foreach($id in @($waiting|Where-Object{-not $inventory.ContainsKey([int]$_)})){
-        if(Read-PendingDataReplacement $settings ([int]$id)){$inventory[[int]$id]=@{Id=[int]$id;ProcessId=0;AndroidStarted=$false;UiProcessId=0;VmProcessId=0}}
+        if(Read-PendingInstanceRestoration $settings ([int]$id)){$inventory[[int]$id]=@{Id=[int]$id;ProcessId=0;AndroidStarted=$false;UiProcessId=0;VmProcessId=0}}
     }
     foreach($id in $Scheduler.Active.Keys){if(-not $requests.ContainsKey($id) -or $requests[$id].Phase -eq 'Waiting'){return}}
     if($Scheduler.Active.Count -ge $policy.Limit){return}
@@ -6720,7 +6805,7 @@ function Ensure-SessionVpn {
             if($script:PiaWaitingForLocation){$reserved=Get-LauncherPiaCandidate;$script:PiaReservedNext=@{Location=$reserved;Boot=$script:AppDataBootIdentity;Country=$Config.PiaServerGroup}}
             $name=if($script:PiaRecoveryPending){Get-LauncherPiaPendingProtected}else{$null}
             if(-not $name){
-                if(-not $Config.LauncherVpnOnly -and [int]$script:VpnConnectionFailureCount -ge [int]$Config.VpnFailuresBeforeDataReplacement){Request-DataReplacement 'PIA reached the consecutive timeout limit.'}
+                if(-not $Config.LauncherVpnOnly -and [int]$script:VpnConnectionFailureCount -ge [int]$Config.VpnFailuresBeforeInstanceRestoration){Request-InstanceRestoration 'PIA reached the consecutive timeout limit.'}
                 if($script:PiaRecoveryPending){Invoke-LauncherPiaRecovery}
                 $name=Invoke-LauncherPiaConnection -ReuseVisibleScreen:$reusePiaScreen
                 $reusePiaScreen=$false
@@ -6785,7 +6870,7 @@ function Ensure-SessionVpn {
             }
             $script:VpnConnectionFailureCount=if($Config.LauncherVpnOnly){0}else{1+[int]$script:VpnConnectionFailureCount}
             $script:PiaRecoveryPending=$true;$script:PiaRecoveryBoot=$script:AppDataBootIdentity
-            $message=if($Config.LauncherVpnOnly){'PIA connection timed out. Retrying: '+$_.Exception.Message}else{"PIA timeout $($script:VpnConnectionFailureCount)/$($Config.VpnFailuresBeforeDataReplacement): "+$_.Exception.Message}
+            $message=if($Config.LauncherVpnOnly){'PIA connection timed out. Retrying: '+$_.Exception.Message}else{"PIA timeout $($script:VpnConnectionFailureCount)/$($Config.VpnFailuresBeforeInstanceRestoration): "+$_.Exception.Message}
             Write-FlowStatus $message -Key PiaTimeout -Emulator
         }
     }
@@ -6798,7 +6883,7 @@ function Start-SelectedEmulator {
     Assert-PoolSetupTurn
     Enter-EmulatorLoadingSlot
     if($script:PendingEmulatorRestore){Invoke-PendingEmulatorRestore}
-    if($script:PendingDataReplacement){Request-DataReplacement 'An instance restoration is pending.'}
+    if($script:PendingInstanceRestoration){Request-InstanceRestoration 'An instance restoration is pending.'}
     if(-not $Config.LauncherVpnOnly -and -not (Get-DiskBackupEntry $Config $InstanceIndex)){throw 'This emulator has no complete session backup. Restart the tool to run offline preflight.'}
     $instance=Get-NoRootInstance
     if(Get-NoRootRootMode){Close-NoRootManagedInstance;Set-NoRootRootMode -Enabled $false;$instance=Get-NoRootInstance}
@@ -7347,7 +7432,7 @@ function Sync-AppCrashBoot {
 
 function Reset-JoinedAppCrashCount {
     param([string]$Package=$Config.GamePackage)
-    if($script:PendingDataReplacement -or $script:PendingEmulatorRestore -or $script:AppAttemptReplacementPending -ceq $Package -or $script:AppCrashRestartPending -ceq $Package){return}
+    if($script:PendingInstanceRestoration -or $script:PendingEmulatorRestore -or $script:AppAttemptReplacementPending -ceq $Package -or $script:AppCrashRestartPending -ceq $Package){return}
     if($script:HybridApps -and $script:HybridApps.ContainsKey($Package) -and ($script:HybridApps[$Package].RecoveryPending -or $script:HybridApps[$Package].NeedsFreshJoin)){return}
     $previous=if($script:AppCrashCounts){[int]$script:AppCrashCounts[$Package]}else{0}
     $attempts=if($script:AppAttemptFailureCounts){[int]$script:AppAttemptFailureCounts[$Package]}else{0}
@@ -7696,9 +7781,9 @@ function Prepare-GameAppDataForOpening {param([string]$Package)if(Get-NoRootRoot
 
 
 
-function Get-PendingDataReplacements {
+function Get-PendingInstanceRestorations {
     param($Settings)
-    return @(Get-AllLauncherPendingDataReplacements $Settings|Where-Object{Test-LauncherServerGroupId $Settings ([int]$_.Id)})
+    return @(Get-AllLauncherPendingInstanceRestorations $Settings|Where-Object{Test-LauncherServerGroupId $Settings ([int]$_.Id)})
 }
 
 
@@ -7777,7 +7862,7 @@ function Assert-LauncherManagedPath {
 
 
 
-function Get-DataRecoveryHostProcesses {
+function Get-InstanceRestorationHostProcesses {
     param($Settings,[int]$OldId,$Previous=@(),$Inventory=$null)
     if($OldId -lt 0){throw 'Invalid emulator ID for process inspection.'}
     $install=[IO.Path]::GetFullPath($Settings.LdPlayerInstallPath).TrimEnd('\')+'\'
@@ -7827,7 +7912,7 @@ function Get-DataRecoveryHostProcesses {
     }
 }
 
-function Stop-DataRecoveryHostProcess {
+function Stop-InstanceRestorationHostProcess {
     param($Settings,[int]$OldId,$Record)
     if($OldId -le 0 -or $Record.SourceId -ne $OldId -or $Record.ProcessId -le 0){throw 'The lingering process does not belong to this old instance.'}
     $install=[IO.Path]::GetFullPath($Settings.LdPlayerInstallPath).TrimEnd('\')+'\'
@@ -7843,14 +7928,14 @@ function Stop-DataRecoveryHostProcess {
     }finally{$process.Dispose()}
 }
 
-function Close-DataRecoveryInstance {
+function Close-InstanceForRestoration {
     param([int]$OldId,$Settings=$Config,$Journal=$null,[string]$JournalPath='')
     if($OldId -le 0){throw 'Template 0 cannot be closed by instance restoration.'}
     $Config=$Settings;$InstanceIndex=$OldId
     $inventory=Get-BootInventory $Settings
     if($null -eq $inventory -or $inventory.Count -eq 0){throw 'Source shutdown is waiting for a usable LDPlayer inventory.'}
     $previous=if($Journal){@($Journal.SourceHostProcesses)}else{@()}
-    $owned=@(Get-DataRecoveryHostProcesses $Settings $OldId $previous $inventory)
+    $owned=@(Get-InstanceRestorationHostProcesses $Settings $OldId $previous $inventory)
     $running=$inventory.ContainsKey($OldId) -and ($inventory[$OldId].ProcessId -gt 0 -or $inventory[$OldId].AndroidStarted)
     if(-not $running -and $owned.Count -eq 0){return}
     if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped before closing the replacement source.')}
@@ -7873,12 +7958,12 @@ function Close-DataRecoveryInstance {
         if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped while waiting for the old emulator processes to exit.')}
         $inventory=Get-BootInventory $Settings
         if($null -eq $inventory -or $inventory.Count -eq 0){throw 'Source shutdown could not be confirmed because LDPlayer inventory is unavailable.'}
-        $owned=@(Get-DataRecoveryHostProcesses $Settings $OldId $owned $inventory)
+        $owned=@(Get-InstanceRestorationHostProcesses $Settings $OldId $owned $inventory)
         $running=$inventory.ContainsKey($OldId) -and ($inventory[$OldId].ProcessId -gt 0 -or $inventory[$OldId].AndroidStarted)
         if(-not $running -and $owned.Count -eq 0){$stopped++}else{$stopped=0}
         if($stopped -ge 2){break}
         if(-not $forced -and [datetime]::UtcNow -ge $grace){
-            foreach($record in $owned){Stop-DataRecoveryHostProcess $Settings $OldId $record}
+            foreach($record in $owned){Stop-InstanceRestorationHostProcess $Settings $OldId $record}
             $forced=$true
         }
         if([datetime]::UtcNow -ge $deadline){throw "Old LDPlayer $OldId processes have not fully exited. No files were copied or deleted; this replacement will retry. $quitError"}
@@ -7889,12 +7974,12 @@ function Close-DataRecoveryInstance {
 
 
 
-function Invoke-WorkerWithDataReplacement {
+function Invoke-WorkerWithInstanceRestoration {
     $Config=$Config.Clone();$InstanceIndex=[int]$InstanceIndex
     while($true){
         try{
-            if($Config.LauncherVpnOnly){Assert-LauncherVpnOnlyDataRecoverySafe;$script:PendingDataReplacement=$false;$script:PendingRecoveryKind=$null;$script:PendingEmulatorRestore=$null}
-            elseif((Read-PendingDataReplacement) -or $script:PendingDataReplacement){Assert-PoolSetupTurn;Invoke-DataReplacement}
+            if($Config.LauncherVpnOnly){Assert-LauncherVpnOnlyInstanceRestorationSafe;$script:PendingInstanceRestoration=$false;$script:PendingRecoveryKind=$null;$script:PendingEmulatorRestore=$null}
+            elseif((Read-PendingInstanceRestoration) -or $script:PendingInstanceRestoration){Assert-PoolSetupTurn;Invoke-InstanceRestoration}
             $action=Invoke-ResilientEmulatorFlow;if($script:PoolRole){return $action};return
         }catch [OperationCanceledException]{throw}
         catch{
@@ -7906,7 +7991,7 @@ function Invoke-WorkerWithDataReplacement {
                 $script:PoolPendingRecovery=@{Package=$package;HealthOnly=$healthOnly;EmulatorOnly=($script:RecoveryScope -in @('Startup','Packages','VPN'))}
                 if($script:PoolAppState -and -not $healthOnly){foreach($app in $script:PoolAppState.Apps){if($app.Config.GamePackage -ceq $package){$app.Ready=$false}}}
             }
-            Write-WorkerRetryStatus -Failure $_.Exception -RetrySeconds $Config.RetryDelay -ReplacementActive:([bool]$script:PendingDataReplacement)
+            Write-WorkerRetryStatus -Failure $_.Exception -RetrySeconds $Config.RetryDelay -ReplacementActive:([bool]$script:PendingInstanceRestoration)
             Wait-FlowPause ([math]::Max(1,$Config.RetryDelay))
         }
     }
@@ -8032,7 +8117,7 @@ function Get-LauncherTemplateFiles {
 
 function Set-EmulatorRestoreRequired {
     param([string]$Reason)
-    Request-DataReplacement -Reason $Reason
+    Request-InstanceRestoration -Reason $Reason
 }
 
 function Register-FlowStageTimeout {
@@ -8151,7 +8236,7 @@ function Enter-EmulatorRestoreSlot {
                     $active=@($all|Where-Object{$_.Phase -in @('Granted','Restoring')})
                     $activeIds=@($active|ForEach-Object{[int]$_.InstanceId})
                     $waiting=@($all|Where-Object{$_.Phase -eq 'Waiting' -and [int]$_.InstanceId -notin $activeIds}|Sort-Object InstanceId,RequestedTicks)
-                    $limit=Get-DataReplacementLimit $Config
+                    $limit=Get-InstanceRestorationLimit $Config
                     $free=[math]::Max(0,$limit-$active.Count)
                     $eligible=@($waiting|Select-Object -First $free)
                     if(@($eligible|Where-Object{$_.StatePath -ceq $path}).Count -gt 0){
@@ -8166,9 +8251,9 @@ function Enter-EmulatorRestoreSlot {
     }finally{$mutex.Dispose()}
 }
 
-function Get-DataReplacementLimit {
+function Get-InstanceRestorationLimit {
     param($Settings=$Config)
-    $value=$Settings.MaxReplacingInstances
+    $value=$Settings.MaxRestoringInstances
     if(-not $value){$value=$Settings.MaxRestoringInstances}
     if(-not $value){$value=1}
     return [math]::Max(1,[int]$value)
@@ -8182,7 +8267,7 @@ function Exit-EmulatorRestoreSlot {
 
 
 
-function Invoke-PendingEmulatorRestore {if($script:PendingEmulatorRestore){$script:PendingRecoveryReason=[string]$script:PendingEmulatorRestore;Invoke-DataReplacement}}
+function Invoke-PendingEmulatorRestore {if($script:PendingEmulatorRestore){$script:PendingRecoveryReason=[string]$script:PendingEmulatorRestore;Invoke-InstanceRestoration}}
 function Get-ActiveRestoreInstanceIds {
     return @((Get-RestoreQueueRecords)|Where-Object{$_.Phase -in @('Granted','Restoring')}|ForEach-Object{[int]$_.InstanceId})
 }
@@ -8518,7 +8603,7 @@ function Invoke-PoolInstanceTurn {
             Reset-HybridAppRecoveryTimers
         }
         if($Role -eq 'Monitor' -and (Test-EmulatorPoolReplacementQueued $Record)){Assert-PoolSetupTurn}
-        $status=Invoke-WorkerWithDataReplacement
+        $status=Invoke-WorkerWithInstanceRestoration
         if($status -in @('WaitingForData','Monitoring')){return [string]$status}
         return 'Monitoring'
     }catch [OperationCanceledException]{
@@ -8692,11 +8777,12 @@ function Publish-GameAppObservation {
 function Get-EmulatorLiveStatusModel {
     param($Record,[switch]$Stopped)
     if($Stopped){return @{Id=[int]$Record.Id;Status='Monitoring stopped'}}
+    if($Record.RestorationBlocked){return @{Id=[int]$Record.Id;Status='Restoration needs attention'}}
     $snapshot=$Record.LiveStatus
     if($snapshot.InstanceId -ne $Record.Id){$snapshot=$null}
     $boot=[string]$snapshot.EmulatorState;$apps=@($snapshot.Apps)
     $summary=switch($boot){
-        'VpnReady'{'VPN ready'};'Offline'{'Offline'};'Unresponsive'{'Unresponsive'};'Starting'{'Starting'};'Restarting'{'Restarting'};'Replacing'{'Replacing instance'};'DataReplacing'{'Restoring instance'};'CloseRequested'{'Emulator close requested'};'Unknown'{'Status unavailable'};'DataMaintenance'{'App-data maintenance (root on)'};'RootOffReady'{'App data ready; root off'}
+        'VpnReady'{'VPN ready'};'Offline'{'Offline'};'Unresponsive'{'Unresponsive'};'Starting'{'Starting'};'Restarting'{'Restarting'};'Replacing'{'Replacing instance'};'InstanceRestoring'{'Restoring instance'};'CloseRequested'{'Emulator close requested'};'Unknown'{'Status unavailable'};'DataMaintenance'{'App-data maintenance (root on)'};'RootOffReady'{'App data ready; root off'}
         default{
             $observed=@($apps|Where-Object{$null -ne $_ -and $_.Package})
             if($observed.Count -gt 0 -and @($observed|Where-Object{$_.State -ne 'InGame'}).Count -eq 0){'InGame'}
@@ -9065,7 +9151,7 @@ function Close-AppsBeforeManualShutdown {
     
 }
 
-function Get-LauncherShutdownWorkerFunctionNames {return @('Assert-PoolSetupTurn','Clear-ProcessCheckCache','Close-AppsBeforeManualShutdown','Confirm-AdbTransportFailure','ConvertTo-NativeArgument','Enter-EmulatorLoadingSlot','Enter-LauncherAdbInterval','Format-LauncherLogReason','Get-AdbTransportFailure','Get-AppAttemptFailureKey','Get-InstanceInfo','Get-LoadingLimitPolicy','Get-NoRootConfigPath','Get-NoRootRootMode','Get-UniversalAdbInterval','Initialize-LauncherAdbInterval','Invoke-Android','Invoke-LauncherCloseInstance','Invoke-Ld','Invoke-NoRootNative','New-LdCommandTimeoutError','Prepare-GameAppDataForOpening','Register-AppAttemptFailure','Register-FlowStageTimeout','Register-GameAttemptFailure','Request-EmulatorLoadingSlot','Request-DataReplacement','Reset-AppCrashTracking','Set-BootRequestPhase','Set-EmulatorLiveObservation','Set-EmulatorRestoreRequired','Start-LauncherProcess','Sync-AppCrashBoot','Test-EmulatorResponsive','Test-FlowStopRequested','Test-LoadingActionPermission','Test-StatusCheckCommand','Wait-FlowPause','Wait-LoadingActionPermission','Wait-StatusCheckSlot','Write-FlowStatus')}
+function Get-LauncherShutdownWorkerFunctionNames {return @('Assert-PoolSetupTurn','Clear-ProcessCheckCache','Close-AppsBeforeManualShutdown','Confirm-AdbTransportFailure','ConvertTo-NativeArgument','Enter-EmulatorLoadingSlot','Enter-LauncherAdbInterval','Format-LauncherLogReason','Get-AdbTransportFailure','Get-AppAttemptFailureKey','Get-InstanceInfo','Get-LoadingLimitPolicy','Get-NoRootConfigPath','Get-NoRootRootMode','Get-UniversalAdbInterval','Initialize-LauncherAdbInterval','Invoke-Android','Invoke-LauncherCloseInstance','Invoke-Ld','Invoke-NoRootNative','New-LdCommandTimeoutError','Prepare-GameAppDataForOpening','Register-AppAttemptFailure','Register-FlowStageTimeout','Register-GameAttemptFailure','Request-EmulatorLoadingSlot','Request-InstanceRestoration','Reset-AppCrashTracking','Set-BootRequestPhase','Set-EmulatorLiveObservation','Set-EmulatorRestoreRequired','Start-LauncherProcess','Sync-AppCrashBoot','Test-EmulatorResponsive','Test-FlowStopRequested','Test-LoadingActionPermission','Test-StatusCheckCommand','Wait-FlowPause','Wait-LoadingActionPermission','Wait-StatusCheckSlot','Write-FlowStatus')}
 
 function Invoke-LauncherCloseInstance {
     param($Settings,[int]$Id,$InstanceInfo)
@@ -9358,14 +9444,14 @@ function Read-LauncherUiSettings {
     if(-not $values.Contains('ResetInstanceCount')){$values['ResetInstanceCount']='20'}
     if(-not $values.Contains('InstancesPerRow')){$values['InstancesPerRow']='10'}
     foreach($key in @('PackageCheckFailuresBeforeRestart','PackageCheckRecoveryCyclesBeforeRestore','AppCrashLimit')){if(-not $values.Contains($key)){$values[$key]='2'}}
-    if(-not $values.Contains('MaxReplacingInstances')){$values['MaxReplacingInstances']='1'}
+    if(-not $values.Contains('MaxRestoringInstances')){$values['MaxRestoringInstances']='1'}
     if(-not $values.Contains('LoadingInstanceThreshold')){$values['LoadingInstanceThreshold']='10'}
     if(-not $values.Contains('MaxLoadingInstancesAboveThreshold')){$values['MaxLoadingInstancesAboveThreshold']='3'}
     if(-not $values.Contains('PackageCheckRetryDelay')){$values['PackageCheckRetryDelay']='10'}
 
     if(-not $values.Contains('RecoveryMode')){$values['RecoveryMode']='Backup'}
     if(-not $values.Contains('RecoveryTemplateId')){$values['RecoveryTemplateId']='0'}
-    $labels=@{PiaProtectedTimeout='Wait for PIA green top bar (seconds)';VpnPollInterval='VPN check interval (seconds)';VpnFailuresBeforeDataReplacement='Consecutive VPN failures before instance restoration';UniversalAdbInterval='Universal ADB interval (seconds)';RobloxEndpointProxy='Roblox endpoint proxy (login:password@host:port)';AppStateRecoveryTimeout='Unknown/hidden/closed app timeout (seconds)';AppAttemptFailureLimit='Failed app/game attempts before instance restoration';GamePackages='Game app packages';MaxLoadingInstances='Emulators loading at once';MaxReplacingInstances='Concurrent instance restorations';InstanceOpenTimeoutLimit='Startup timeouts before instance restoration';GameOpenTimeoutLimit='Game timeouts before instance restoration';RestoreBackupFile='Restore backup (.ldbk)';AutoRestartHours='Restart after (hours)';ExcludedLdPlayerIds='Excluded emulator IDs';LdPlayerInstallPath='LDPlayer installation folder';GameCheckInterval='Game check interval (seconds)';GameHomeTimeout='Home timeout after link (seconds)';GameJoinTimeout='Join timeout (seconds)';LauncherOpenTimeout='Game app opening timeout (seconds)'}
+    $labels=@{PiaProtectedTimeout='Wait for PIA green top bar (seconds)';VpnPollInterval='VPN check interval (seconds)';VpnFailuresBeforeInstanceRestoration='Consecutive VPN failures before instance restoration';UniversalAdbInterval='Universal ADB interval (seconds)';RobloxEndpointProxy='Roblox endpoint proxy (login:password@host:port)';AppStateRecoveryTimeout='Unknown/hidden/closed app timeout (seconds)';AppAttemptFailureLimit='Failed app/game attempts before instance restoration';GamePackages='Game app packages';MaxLoadingInstances='Emulators loading at once';MaxRestoringInstances='Concurrent instance restorations';InstanceOpenTimeoutLimit='Startup timeouts before instance restoration';GameOpenTimeoutLimit='Game timeouts before instance restoration';RestoreBackupFile='Restore backup (.ldbk)';AutoRestartHours='Restart after (hours)';ExcludedLdPlayerIds='Excluded emulator IDs';LdPlayerInstallPath='LDPlayer installation folder';GameCheckInterval='Game check interval (seconds)';GameHomeTimeout='Home timeout after link (seconds)';GameJoinTimeout='Join timeout (seconds)';LauncherOpenTimeout='Game app opening timeout (seconds)'}
     $Ui.Settings.Rows.Clear()
     $labels['InstancesPerRow']='Instances per row'
     $labels['ResetInstanceCount']='Game emulators after reset (plus template 0)'
@@ -9386,10 +9472,10 @@ function Read-LauncherUiSettings {
         MaxLoadingInstances='Loading limit at/below running threshold'
         LoadingInstanceThreshold='Running emulator threshold (0 disables)'
         MaxLoadingInstancesAboveThreshold='Loading limit above running threshold'
-        MaxReplacingInstances='Recoveries at once (data and instance)'
+        MaxRestoringInstances='Concurrent instance restorations'
         EmulatorsPerServerLink='Emulators per server link / group'
         InstanceOpenTimeoutLimit='Startup timeouts before instance restoration'
-        VpnFailuresBeforeDataReplacement='Consecutive VPN failures before instance restoration'
+        VpnFailuresBeforeInstanceRestoration='Consecutive VPN failures before instance restoration'
         AppCrashLimit='Crashes of the same app before instance restoration'
         AppAttemptFailureLimit='Failed app opens or joins before instance restoration'
         MaxServerLinkAttempts='Server-link send attempts (0 unlimited)'
@@ -9412,8 +9498,8 @@ function Read-LauncherUiSettings {
     }
     foreach($key in $simpleLabels.Keys){$labels[$key]=$simpleLabels[$key]}
     $groups=[ordered]@{
-        'Instances and workload'=@('LdPlayerInstallPath','LdConsolePath','GamePackages','MaxLoadingInstances','LoadingInstanceThreshold','MaxLoadingInstancesAboveThreshold','MaxReplacingInstances','EmulatorsPerServerLink','InstancesPerRow')
-        'Timeout and failure counts'=@('VpnFailuresBeforeDataReplacement','InstanceOpenTimeoutLimit','PackageCheckFailuresBeforeRestart','AppCrashLimit','AppAttemptFailureLimit','MaxServerLinkAttempts')
+        'Instances and workload'=@('LdPlayerInstallPath','LdConsolePath','GamePackages','MaxLoadingInstances','LoadingInstanceThreshold','MaxLoadingInstancesAboveThreshold','MaxRestoringInstances','EmulatorsPerServerLink','InstancesPerRow')
+        'Timeout and failure counts'=@('VpnFailuresBeforeInstanceRestoration','InstanceOpenTimeoutLimit','PackageCheckFailuresBeforeRestart','AppCrashLimit','AppAttemptFailureLimit','MaxServerLinkAttempts')
         'Timeouts (seconds)'=@('PiaProtectedTimeout','LdPlayerOpenTimeout','LauncherOpenTimeout','GameJoinTimeout','GameHomeTimeout','AppStateRecoveryTimeout','CommandTimeout')
         'Check intervals and retry delays (seconds)'=@('VpnPollInterval','UniversalAdbInterval','GameCheckInterval','PollInterval','MinCheckDelay','RetryDelay','PackageCheckRetryDelay','InstanceLaunchDelay','InstanceRelaunchDelay','LauncherRelaunchDelay')
         'Scheduled restart and shutdown'=@('AutoRestartHours')
@@ -9840,7 +9926,7 @@ function Clear-LauncherResetState {
     $history=Get-LauncherRecoveryPaths $Config
     if([IO.File]::Exists($history.History)){[IO.File]::Delete($history.History)}
     if([IO.Directory]::Exists($history.State)){
-        foreach($file in @(Get-ChildItem -LiteralPath $history.State -File -Filter 'data-replacement-*.json')){if($file.Name -match '^data-replacement-\d+[.]json$'){[IO.File]::Delete($file.FullName)}}
+        foreach($file in @(Get-ChildItem -LiteralPath $history.State -File -Filter 'instance-restoration-*.json')){if($file.Name -match '^instance-restoration-\d+[.]json$'){[IO.File]::Delete($file.FullName)}}
         foreach($file in @(Get-ChildItem -LiteralPath $history.State -File -Filter 'replacement-*.json')){if($file.Name -match '^replacement-\d+[.]json$'){[IO.File]::Delete($file.FullName)}}
     }
     if([IO.Directory]::Exists($Config.RestoreStateDirectory)){
