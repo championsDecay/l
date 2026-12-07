@@ -21,8 +21,295 @@ powershell.exe -NoProfile -STA -NonInteractive %flowWindow% -Command "$content =
 set "flowExit=%ERRORLEVEL%"
 if not "%flowExit%"=="0" pause
 exit /b %flowExit%
-:LAUNCHER_POWERSHELLfunction Get-LauncherSessionAssetPattern {
+:LAUNCHER_POWERSHELLfunction Test-LauncherNativeBackup {
+    param($Backup)
+    return ($Backup -and $Backup.Manifest.Kind -ceq 'NativeInstanceBackup' -and [int]$Backup.Manifest.Version -eq 5)
+}
+function Invoke-LauncherNativeArchiveCommand {
+    param($Settings,[ValidateSet('backup','restore')][string]$Action,[int]$Id,[string]$Archive,[string]$Work,[string]$StopPath)
+    if($Id -lt 0 -or ($Action -eq 'restore' -and $Id -le 0)){throw 'Invalid native instance operation ID.'}
+    $console=if($Settings.LdConsolePath){$Settings.LdConsolePath}else{Join-Path $Settings.LdPlayerInstallPath 'ldconsole.exe'}
+    $result=Invoke-LauncherOfflineTool $console @($Action,'--index',"$Id",'--file',$Archive) $Work $StopPath 900
+    if($result.ExitCode){throw ("LDPlayer $Action failed for instance $Id (exit $($result.ExitCode)). "+$result.Error.Trim())}
+    return $result
+}
+function New-LauncherCachedRestorationPlan {
+    param($Settings,[int]$Id,$Cache,[string]$VmFile,[string]$ConfigFile,[string]$Attempt)
+    if($Id -le 0 -or $Attempt -cnotmatch '^[a-f0-9]{32}$'){throw 'Invalid instance restoration identity.'}
+    $cachedConfig=ConvertFrom-Json ([IO.File]::ReadAllText((Join-Path $Cache.Directory 'template.config')));$identity=Get-LauncherRecoveryIdentity $Settings $Id $cachedConfig -KeepTemplateMac
+    $configuration=if($ConfigFile -and [IO.File]::Exists($ConfigFile)){ConvertFrom-Json ([IO.File]::ReadAllText($ConfigFile))}else{$cachedConfig}
+    foreach($key in $identity.ConfigValues.Keys){$configuration|Add-Member NoteProperty $key $identity.ConfigValues[$key] -Force}
+    $configuration|Add-Member NoteProperty 'basicSettings.rootMode' $false -Force;$configuration|Add-Member NoteProperty 'basicSettings.autoRun' $false -Force;$configuration|Add-Member NoteProperty 'statusSettings.playerName' "LDPlayer-$Id" -Force
+    $sourceVm=if($VmFile -and [IO.File]::Exists($VmFile)){$VmFile}else{Join-Path $Cache.Directory 'template.vbox'};$xml=[xml]::new();$xml.XmlResolver=$null;$xml.PreserveWhitespace=$true;$xml.Load($sourceVm);$machine=$xml.SelectSingleNode('//*[local-name()="Machine"]');if(-not $machine){throw 'The restored VM registration is invalid.'}
+    $oldName=[string]$machine.name
+    $dataUuid=[guid]::NewGuid().ToString();$sdUuid=[guid]::NewGuid().ToString();$vmUuid=[guid]::NewGuid().ToString();$machine.SetAttribute('name',"leidian$Id");$machine.SetAttribute('uuid',"{$vmUuid}")
+    foreach($disk in $xml.SelectNodes('//*[local-name()="HardDisk"]')){$name=[IO.Path]::GetFileName([string]$disk.location);if($name -in @('data.vmdk','sdcard.vmdk')){$old=$disk.uuid.Trim('{}');$uuid=if($name -ceq 'data.vmdk'){$dataUuid}else{$sdUuid};$disk.SetAttribute('uuid',"{$uuid}");$disk.SetAttribute('location',$name);foreach($image in $xml.SelectNodes('//*[local-name()="Image"]')){if($image.uuid.Trim('{}') -ieq $old){$image.SetAttribute('uuid',"{$uuid}")}}}elseif($disk.type -ceq 'Readonly'){$disk.SetAttribute('location',(Join-Path $Settings.LdPlayerInstallPath 'system.vmdk'))}else{throw 'The native backup references an unsupported disk.'}}
+    $cachedVm=[xml][IO.File]::ReadAllText((Join-Path $Cache.Directory 'template.vbox'));$adapterMacs=@{};foreach($adapter in $machine.SelectNodes('.//*[local-name()="Adapter"]')){$slot=[string]$adapter.slot;$cachedAdapter=$cachedVm.SelectSingleNode('//*[local-name()="Adapter" and @slot="'+$slot+'"]');$mac=if($cachedAdapter){[string]$cachedAdapter.MACAddress}else{$identity.Mac};if($mac -notmatch '^[A-Fa-f0-9]{12}$'){throw 'The cached VM adapter MAC is invalid.'};$adapter.SetAttribute('MACAddress',$mac);$adapterMacs[$slot]=$mac}
+    $vmText=$xml.OuterXml;if($oldName -match '^leidian\d+$'){$vmText=$vmText -replace ([regex]::Escape($oldName)+'(?=[\\/."\s]|$)'),("leidian$Id")}
+    return @{Id=$Id;VmUuid=$vmUuid;DataUuid=$dataUuid;SdUuid=$sdUuid;Identity=$identity;AdapterMacs=$adapterMacs;VmText=$vmText;ConfigText=($configuration|ConvertTo-Json -Depth 40);IdentityFiles=@();CacheToken=$Cache.Token;Attempt=$Attempt}
+}
+function Invoke-LauncherLegacyAppDataExport {
+    param($Settings,[string]$StopPath)
+    $Config=$Settings;Initialize-OfflineDiskNative;Assert-LauncherAppDataInstancesClosed $Settings 'exporting session backups'
+    $directory=Get-LauncherConfigRoot $Settings.ConfigFilePath;$paths=Get-LauncherRunPaths $directory;$mutex=[Threading.Mutex]::new($false,$paths.MutexName);$held=$false;$manifest=$null;$stage=''
+    try{
+        try{$held=$mutex.WaitOne(0)}catch [Threading.AbandonedMutexException]{$held=$true};if(-not $held){throw 'Stop the launcher before exporting session backups.'}
+        $ids=@(Get-LauncherBackedUpIds $Settings|Where-Object{$Settings.ExcludedLdPlayerIds -notcontains $_}|Sort-Object);if(-not $ids.Count){throw 'No included session backup was found.'}
+        foreach($id in $ids){if(-not (Test-LauncherCurrentSessionBackup (Get-DiskBackupEntry $Settings $id -Verify))){throw "Backup $id needs the strict app-data upgrade. Start Games + VPN with its original emulator files available before exporting."}}
+        $stage=Join-Path $directory ('app-data-export-'+[DateTime]::Now.ToString('yyyyMMdd-HHmmss')+'-'+[guid]::NewGuid().ToString('N').Substring(0,8));[IO.Directory]::CreateDirectory($stage)|Out-Null;Protect-DiskBackupDirectory $stage
+        $manifest=@{Version=3;Kind='EmulatorAppDataExport';Profile='StrictAssetAppDataV2';State='Exporting';StartedUtc=[DateTime]::UtcNow.ToString('o');EmulatorIds=$ids;Packages=@($Settings.GamePackages);Apps=@()};Write-TemplateStageManifest (Join-Path $stage 'export.json') $manifest
+        foreach($id in $ids){
+            $backup=Get-DiskBackupEntry $Settings $id -Verify
+            foreach($package in $Settings.GamePackages){
+                if([IO.File]::Exists($StopPath)){throw [OperationCanceledException]::new('Session export stopped.')}
+                Assert-LauncherAppDataInstancesClosed $Settings 'exporting session backups'
+                $folder=Join-Path $stage "$id\$package";[IO.Directory]::CreateDirectory($folder)|Out-Null;$archive=Join-Path $folder 'app-data.tar'
+                $plan=@(Get-LauncherSessionBackupFilePlan $backup $package)
+                $entries=[Collections.Generic.List[LauncherImportEntry]]::new();foreach($item in $plan){$e=[LauncherImportEntry]::new();$e.Path=$item.RelativePath;$e.Content=$item.BackupName;$e.Type=if($item.Kind -eq 'Directory'){'5'}elseif($item.Kind -eq 'Link'){'2'}else{'0'};$e.Size=$item.Length;$e.Mode=$item.Mode;$e.Link=$item.Link;$entries.Add($e)}
+                $dirs=[LauncherSessionTreeArchive]::Export((Join-Path $backup.Directory $package),$package,$archive,$entries.ToArray(),$StopPath)
+                $payload=[long]($plan|Where-Object Kind -eq 'File'|Measure-Object Length -Sum).Sum
+                $manifest.Apps+=@{EmulatorId=$id;Package=$package;Archive="$id/$package/app-data.tar";Sha256=(Get-FileHash -LiteralPath $archive).Hash;Files=@($plan|Where-Object Kind -eq 'File').Count;Directories=$dirs;Links=@($plan|Where-Object Kind -eq 'Link').Count;Bytes=$payload;ArchiveBytes=([IO.FileInfo]$archive).Length}
+                Write-TemplateStageManifest (Join-Path $stage 'export.json') $manifest
+            }
+        }
+        $manifest.State='Complete';$manifest.CompletedUtc=[DateTime]::UtcNow.ToString('o');Write-TemplateStageManifest (Join-Path $stage 'export.json') $manifest
+        return @{Directory=$stage;Emulators=$ids.Count;Apps=($ids.Count*$Settings.GamePackages.Count)}
+    }catch{if($manifest){$manifest.State='Incomplete';$manifest.Error=$_.Exception.Message;Write-TemplateStageManifest (Join-Path $stage 'export.json') $manifest};throw}
+    finally{if($held){$mutex.ReleaseMutex()};$mutex.Dispose()}
+}
+function Get-LauncherIdentityCacheRoot {
+    param($Settings)
+    $root=if($Settings.RestoreStateDirectory){$Settings.RestoreStateDirectory}else{Join-Path (Get-LauncherConfigRoot $Settings.ConfigFilePath) 'restore'}
+    return (Join-Path $root 'template0-cache')
+}
+function Assert-LauncherNativeArchive {
+    param($Settings,[string]$Archive,[string]$Work,[string]$StopPath)
+    if(-not [IO.File]::Exists($Archive) -or ([IO.FileInfo]$Archive).Length -lt 32){throw 'The native instance backup is missing or incomplete.'}
+    $result=Invoke-LauncherOfflineTool (Get-LauncherNativeArchiveTool $Settings) @('l','-slt','--',$Archive) $Work $StopPath 120
+    if($result.ExitCode){throw 'The native backup archive header is invalid or incomplete.'}
+    foreach($name in @('data.vmdk','sdcard.vmdk','leidian.config')){if($result.Output -cnotmatch ('(?m)^Path = '+[regex]::Escape($name)+'\r?$')){throw ('Native backup has no '+$name+'.')}}
+    $entries=@($result.Output -split '\r?\n\r?\n'|Where-Object{$_ -match '(?m)^Path = data\.vmdk\r?$'});$offset=-1L;$length=0L
+    if($entries.Count -eq 1 -and $entries[0] -match '(?m)^Method = Copy\r?$' -and $entries[0] -match '(?m)^Block = 0\r?$' -and $entries[0] -match '(?m)^Size = (\d+)\r?$'){$length=[long]$Matches[1];$stream=[IO.File]::Open($Archive,'Open','Read','Read');try{$null=$stream.Seek(32,[IO.SeekOrigin]::Begin);$magic=[byte[]]::new(4);$null=$stream.Read($magic,0,4);if([Text.Encoding]::ASCII.GetString($magic) -ceq 'KDMV' -and $length -le $stream.Length-32){$offset=32}}finally{$stream.Dispose()}}
+    return @{DataOffset=$offset;DataLength=$length}
+}
+function Get-LauncherLegacySessionBackupEntry {
+    param($Settings=$Config,[int]$Id=$InstanceIndex,[switch]$Verify,[switch]$RequireHashes)
+    $root=Get-DiskBackupRoot $Settings;$directory=Join-Path $root "$Id";Assert-LauncherManagedPath $directory $root
+    $manifest=Join-Path $directory 'manifest.json';if(-not [IO.File]::Exists($manifest)){return $null}
+    $entry=ConvertFrom-Json ([IO.File]::ReadAllText($manifest));if($entry.Kind -cne 'SessionFilesBackup' -or $entry.Version -notin @(2,3,4)){return $null}
+    if($entry.OwnerId -ne $Id -or $Id -le 0){throw "Backup $Id has invalid ownership."}
+    $backup=@{Directory=$directory;Manifest=$entry}
+    if($entry.Version -eq 4 -and -not (Test-LauncherExpandedSessionBackup $backup)){throw 'Unsupported expanded app-data backup profile.'}
+    $packages=if(@($Settings.GamePackages).Count){@($Settings.GamePackages)}else{@($entry.Packages)}
+    foreach($package in $packages){
+        if($package -notmatch '^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$'){throw 'Invalid backup app package.'}
+        $app=$entry.Apps.$package;if(-not $app){return $null}
+        $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        $plan=@(Get-LauncherSessionBackupFilePlan $backup $package);if($plan.Count -gt 20000){throw 'App-data backup exceeds the targeted-entry limit.'}
+        foreach($item in $plan){
+            if(-not $seen.Add($item.RelativePath)){throw 'A saved app-data path is duplicated.'}
+            if($item.Mode -lt 0 -or $item.Mode -gt 4095){throw 'Invalid app-data permissions.'}
+            if($item.Kind -eq 'Link'){Assert-LauncherSessionRelativePath $item.Link;continue}
+            if($item.Kind -ne 'File'){continue}
+            $file=Join-Path $directory "$package/$($item.BackupName)";Assert-LauncherManagedPath $file $directory
+            if($item.Length -lt 0 -or $item.Sha256 -notmatch '^[A-Fa-f0-9]{64}$' -or -not [IO.File]::Exists($file)){return $null}
+            if(([IO.FileInfo]$file).Length -ne $item.Length){throw "Backup $Id / $package contains an incomplete file."}
+            if(($Verify -or $RequireHashes) -and (Get-FileHash -LiteralPath $file).Hash -ine $item.Sha256){throw "Backup $Id / $package failed file verification."}
+        }
+        if(Test-LauncherCurrentSessionBackup $backup){
+            $excluded=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+            if(@($app.ExcludedAssets).Count -gt 20000){throw 'Too many saved asset proofs.'}
+            foreach($proof in @($app.ExcludedAssets)){
+                if(-not $proof){continue};$path=[string]$proof.RelativePath;Assert-LauncherSessionRelativePath $path
+                if(-not (Test-LauncherSessionAssetPath $path) -or -not $excluded.Add($path) -or $seen.Contains($path) -or [long]$proof.Length -le 0 -or $proof.Sha256 -notmatch '^[A-Fa-f0-9]{64}$'){throw 'Invalid or conflicting saved asset proof.'}
+            }
+        }
+        foreach($name in Get-LauncherSessionFileNames){
+            $record=$app.Files.$name;if(-not $record -or $record.Length -le 0){return $null}
+            $file=Get-LauncherSessionCoreBackupPath $backup $package $name
+            if(-not [IO.File]::Exists($file) -or ([IO.FileInfo]$file).Length -ne $record.Length){return $null}
+            if($entry.Version -eq 4){$core=@($plan|Where-Object{$_.Kind -eq 'File' -and $_.RelativePath -ceq (Get-LauncherSessionRelativePath $name)});if($core.Count -ne 1 -or $core[0].BackupName -cne $record.BackupName -or $core[0].Sha256 -ine $record.Sha256){throw 'Expanded backup core-file mapping is inconsistent.'}}
+        }
+    }
+    return $backup
+}
+function Get-LauncherNativeArchiveTool {
+    param($Settings)
+    $tool=Join-Path $Settings.LdPlayerInstallPath '7za.exe';if(-not [IO.File]::Exists($tool)){throw 'LDPlayer 7za.exe is missing. Repair the LDPlayer installation.'};return $tool
+}
+function Save-LauncherExportSessionBackup {
+    param($Settings,[int]$Id,$Sources,$Accounts)
+    if($Id -le 0){throw 'Template 0 is not an account backup target.'}
+    foreach($package in $Settings.GamePackages){if(-not $Accounts[$package] -or @($Accounts[$package].Missing).Count){throw 'App-data backup preflight has not passed.'}}
+    Assert-AllBackupEmulatorsClosed $Settings
+    $existing=Get-LauncherLegacySessionBackupEntry $Settings $Id -Verify;if(Test-LauncherCurrentSessionBackup $existing){Remove-LauncherLegacyBackupFiles $Settings $Id;return}
+    $root=Get-DiskBackupRoot $Settings;[IO.Directory]::CreateDirectory($root)|Out-Null;Protect-DiskBackupDirectory $root
+    $token=[guid]::NewGuid().ToString('N');$generation='g-'+$token;$target=Join-Path $root "$Id";$stage=Join-Path $root ('.s-'+$Id+'-'+$token.Substring(0,12))
+    foreach($path in @($target,$stage)){Assert-LauncherManagedPath $path $root};[IO.Directory]::CreateDirectory($stage)|Out-Null;Protect-DiskBackupDirectory $stage
+    $disk=$null;$apps=@{};$policy=$null;$sourceInfo=[IO.FileInfo]$Sources['data.vmdk'];$sourceLength=$sourceInfo.Length;$sourceTicks=$sourceInfo.LastWriteTimeUtc.Ticks
+    try{
+        Initialize-OfflineDiskNative;$disk=if($Sources.ContainsKey('NativeDataOffset') -and [long]$Sources.NativeDataOffset -ge 0){[LauncherOfflineDisk]::new($Sources['data.vmdk'],[long]$Sources.NativeDataOffset,[long]$Sources.NativeDataLength)}else{[LauncherOfflineDisk]::new($Sources['data.vmdk'])}
+        foreach($package in $Settings.GamePackages){
+            Write-Host "LDPlayer $Id / $package : saving app data and checking asset contents..."
+            $folder=Join-Path $stage "$package/$generation";[IO.Directory]::CreateDirectory($folder)|Out-Null;$prefix='data/'+$package
+            $cookie=$disk.TryRead($prefix+'/app_webview/Default/Cookies');if($null -eq $cookie){throw "LDPlayer $Id / $package : cookie database missing."}
+            $saved=[LauncherSessionFiles]::ConsolidateCookies($cookie,$disk.TryRead($prefix+'/app_webview/Default/Cookies-wal'),$disk.TryRead($prefix+'/app_webview/Default/Cookies-journal'),(Join-Path $folder 'Cookies'))
+            if($saved -cne $Accounts[$package].Session){throw 'The saved login session differs from preflight.'}
+            $policy=New-LauncherStrictAssetPolicy $Settings $saved
+            $entries=[Collections.Generic.List[object]]::new();$excluded=[Collections.Generic.List[object]]::new();$core=@{};$index=0
+            try{$tree=@($disk.SessionTree($package))}catch{throw ("LDPlayer $Id / $package : app-data scan failed. "+$_.Exception.GetBaseException().Message)}
+            foreach($item in $tree){
+                if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped while saving app data.')}
+                $path=[string]$item.Path
+                if($item.Kind -in @('Socket','Fifo')){Write-Host ("LDPlayer $Id / $package : skipped runtime "+$item.Kind+" at /data/$package/$path");continue}
+                try{Assert-LauncherSessionRelativePath $path}catch{throw "LDPlayer $Id / $package : unsafe backup path /data/$package/$path"}
+                if($path -cmatch '^app_webview/Default/Cookies-(?:wal|shm|journal)$'){continue}
+                if($path -ceq 'shared_prefs/pref.xml' -and -not $disk.ImportPathExists($prefix+'/shared_prefs/prefs.xml')){$path='shared_prefs/prefs.xml'}
+                $entry=@{RelativePath=$path;Kind=$item.Kind;Mode=$item.Mode;Length=0L;Sha256='';BackupName='';Link=$item.Link}
+                if($item.Kind -eq 'Link'){Assert-LauncherSessionRelativePath $item.Link}
+                if($item.Kind -eq 'File'){
+                    $name=if($path -ceq 'app_webview/Default/Cookies'){'Cookies'}elseif($path -ceq 'shared_prefs/prefs.xml'){'prefs.xml'}elseif($path -ceq 'files/appData/LocalStorage/appStorage.json'){'appStorage.json'}else{'f'+($index++).ToString('D6')+'.bin'}
+                    $file=Join-Path $folder $name
+                    $expectedHash='';if($name -cne 'Cookies'){try{$expectedHash=$disk.SaveSessionTreeFile($prefix+'/'+$item.Path,$file,[string]$Settings.StopFilePath)}catch{if(Test-FlowStopRequested){throw};throw ("LDPlayer $Id / $package : could not save /data/$package/$path. "+$_.Exception.GetBaseException().Message)}}
+                    if($policy.IsAsset($path,$file,$expectedHash)){$excluded.Add(@{RelativePath=$path;Length=$item.Length;Sha256=$expectedHash});[IO.File]::Delete($file);continue}
+                    $entry.BackupName=$generation+'/'+$name;$entry.Length=([IO.FileInfo]$file).Length;$entry.Sha256=if($expectedHash){$expectedHash}else{(Get-FileHash -LiteralPath $file).Hash}
+                    if($name -in (Get-LauncherSessionFileNames)){$core[$name]=@{BackupName=$entry.BackupName;Length=$entry.Length;Sha256=$entry.Sha256}}
+                }
+                $entries.Add($entry)
+            }
+            foreach($name in Get-LauncherSessionFileNames){if(-not $core[$name] -or $core[$name].Length -le 0){throw "LDPlayer $Id / $package : $name missing."}}
+            if($entries.Count -gt 20000){throw 'App-data backup exceeds the targeted-entry limit.'}
+            $apps[$package]=@{Files=$core;Entries=$entries.ToArray();ExcludedAssets=$excluded.ToArray();Profile=$Accounts[$package].Profile}
+            $policy.Configure('','','');$policy=$null
+        }
+        $sourceAfter=[IO.FileInfo]$Sources['data.vmdk'];if($sourceAfter.Length -ne $sourceLength -or $sourceAfter.LastWriteTimeUtc.Ticks -ne $sourceTicks){throw 'Source disk changed during app-data backup.'}
+        $disk.Dispose();$disk=$null
+        Assert-AllBackupEmulatorsClosed $Settings
+        [IO.Directory]::CreateDirectory($target)|Out-Null;Protect-DiskBackupDirectory $target
+        foreach($package in $Settings.GamePackages){$dest=Join-Path $target $package;[IO.Directory]::CreateDirectory($dest)|Out-Null;[IO.Directory]::Move((Join-Path $stage "$package/$generation"),(Join-Path $dest $generation))}
+        $manifestPath=Join-Path $target 'manifest.json';$previousManifest=if([IO.File]::Exists($manifestPath)){[IO.File]::ReadAllText($manifestPath)}else{$null}
+        try{
+            Write-TemplateStageManifest $manifestPath @{Version=4;Kind='SessionFilesBackup';Profile='StrictAssetAppDataV2';OwnerId=$Id;SourceId=$Id;SavedUtc=[datetime]::UtcNow.ToString('o');Packages=@($Settings.GamePackages);Apps=$apps}
+            if(-not (Get-LauncherLegacySessionBackupEntry $Settings $Id -Verify)){throw 'Expanded app-data backup did not verify.'}
+        }catch{
+            $failure=$_
+            if($previousManifest){Write-TemplateStageManifest $manifestPath (ConvertFrom-Json $previousManifest)}elseif([IO.File]::Exists($manifestPath)){[IO.File]::Delete($manifestPath)}
+            foreach($package in $Settings.GamePackages){$unused=Join-Path $target "$package/$generation";Assert-LauncherManagedPath $unused $root;if([IO.Directory]::Exists($unused)){[IO.Directory]::Delete($unused,$true)}}
+            throw $failure
+        }
+        Remove-LauncherLegacyBackupFiles $Settings $Id
+        Write-Host "LDPlayer $Id : app data saved; confirmed model/image assets excluded, uncertain files kept."
+    }finally{if($policy){$policy.Configure('','','')};if($disk){$disk.Dispose()};Assert-LauncherManagedPath $stage $root;if([IO.Directory]::Exists($stage)){[IO.Directory]::Delete($stage,$true)}}
+}
+function Get-LauncherNativeCoreProof {
+    param($Disk,[string]$Package)
+    foreach($name in Get-LauncherSessionFileNames){
+        $relative=Get-LauncherSessionRelativePath $name;$bytes=$Disk.TryRead('data/'+$Package+'/'+$relative)
+        if($null -eq $bytes -and $name -ceq 'prefs.xml'){$relative='shared_prefs/pref.xml';$bytes=$Disk.TryRead('data/'+$Package+'/'+$relative)}
+        if($null -eq $bytes -or $bytes.Length -eq 0){throw "$Package : $name is missing."}
+        $meta=$Disk.TargetedFileMetadata('data/'+$Package+'/'+$relative)
+        [pscustomobject]@{RelativePath=$relative;Length=$bytes.LongLength;Sha256=[LauncherSessionFiles]::Hash($bytes);Mode=$meta.Mode;Uid=$meta.Uid;Gid=$meta.Gid}
+    }
+    foreach($suffix in @('-wal','-journal')){$relative='app_webview/Default/Cookies'+$suffix;$bytes=$Disk.TryRead('data/'+$Package+'/'+$relative);if($null -ne $bytes){$meta=$Disk.TargetedFileMetadata('data/'+$Package+'/'+$relative);[pscustomobject]@{RelativePath=$relative;Length=$bytes.LongLength;Sha256=[LauncherSessionFiles]::Hash($bytes);Mode=$meta.Mode;Uid=$meta.Uid;Gid=$meta.Gid}}}
+}
+function Get-LauncherLegacySessionBackupBytes {
+    param($Entry)
+    $size=0L;foreach($app in $Entry.Manifest.Apps.PSObject.Properties){foreach($file in @(Get-LauncherSessionBackupFilePlan $Entry $app.Name|Where-Object Kind -eq 'File')){$size+=$file.Length}};return $size
+}
+function Set-LauncherCachedIdentity {
+    param($Settings,[string]$Data,$Cache,[string]$Work,[string]$StopPath)
+    Initialize-OfflineDiskNative;$disk=[LauncherOfflineDisk]::new($Data);$rows=[Collections.Generic.List[string]]::new();$entries=[Collections.Generic.List[LauncherImportEntry]]::new();$proofs=[Collections.Generic.List[object]]::new();$locks=[Collections.Generic.List[object]]::new()
+    try{foreach($file in @($Cache.Manifest.IdentityFiles)){
+        $path=[string]$file.Path;$input=Join-Path $Cache.Directory $file.Name;Assert-LauncherManagedPath $input $Cache.Directory;$locks.Add([IO.File]::Open($input,'Open','Read','Read'))
+        $hash=[string]$file.Hash;$length=[long]$file.Length
+        if($path -ceq 'system/users/0/settings_ssaid.xml'){
+            $moves=@();$xml=[xml]::new();$xml.XmlResolver=$null;$xml.PreserveWhitespace=$true;$xml.Load($input)
+            foreach($package in $Settings.GamePackages){$sourceUid=[long]$Cache.Manifest.Owners.$package.Uid;$targetUid=[long]($disk.ImportOwners($package))[0];if($sourceUid -gt 0 -and $sourceUid -ne $targetUid){$node=$xml.SelectSingleNode('//*[local-name()="setting" and @name="'+$sourceUid+'"]');if($node){$clone=$node.CloneNode($true);$clone.SetAttribute('name',[string]$targetUid);$moves+=@{Source=$sourceUid;Target=$targetUid;Node=$clone;Parent=$node.ParentNode}}}}
+            if($moves.Count){foreach($move in $moves){foreach($node in @($xml.SelectNodes('//*[local-name()="setting" and (@name="'+$move.Source+'" or @name="'+$move.Target+'") ]'))){$null=$node.ParentNode.RemoveChild($node)}};foreach($move in $moves){$null=$move.Parent.AppendChild($move.Node)};$input=Join-Path $Work 'mapped-scoped-identities.xml';[IO.File]::WriteAllText($input,$xml.OuterXml,[Text.UTF8Encoding]::new($false));$length=([IO.FileInfo]$input).Length;$hash=(Get-FileHash -LiteralPath $input).Hash}
+        }
+        $meta=$disk.TargetedFileMetadata($path);$rows.Add("S`t/"+$path);$rows.Add("R`t/"+$path);$rows.Add((@('F',('/'+$path),$meta.Mode,$meta.Uid,$meta.Gid,[DateTimeOffset]::UtcNow.ToUnixTimeSeconds(),$input,$hash,$length) -join "`t"))
+        $entry=[LauncherImportEntry]::new();$entry.Path=$path;$entry.Type='0';$entry.Mode=$meta.Mode;$entry.Uid=$meta.Uid;$entry.Gid=$meta.Gid;$entry.Size=$length;$entry.Hash=$hash;$entries.Add($entry);$proofs.Add(@{Path=$path;Length=$length;Hash=$hash})
+    };$disk.Dispose();$disk=$null
+        $tools=Initialize-LauncherTargetedEditor $Settings $StopPath;$ops=Join-Path $Work 'cached-identities.tsv';[IO.File]::WriteAllText($ops,($rows -join "`n")+"`n",[Text.UTF8Encoding]::new($false));$result=Invoke-LauncherOfflineTool $tools.Editor @($tools.Directory,$Data,$ops,$StopPath) $Work $StopPath
+        if($result.ExitCode){throw ('Cached identifier editing failed: '+$result.Error.Trim())};$verified=ConvertFrom-Json $result.Output;if([int]$verified.VerifiedInputFiles -ne $entries.Count){throw 'The editor did not verify every cached identity file.'}
+        $disk=[LauncherOfflineDisk]::new($Data);$disk.VerifyImported($entries.ToArray(),'cached-identity',0,0,$StopPath);Test-LauncherCopiedAndroidIdentityFiles $disk $proofs.ToArray()
+        return $proofs.ToArray()
+    }finally{if($disk){$disk.Dispose()};foreach($lock in $locks){$lock.Dispose()}}
+}
+function Test-LauncherNativeRestoredAccounts {
+    param($Settings,[string]$Data,$Backup,[string]$Work)
+    Initialize-OfflineDiskNative;$disk=[LauncherOfflineDisk]::new($Data)
+    try{foreach($package in $Settings.GamePackages){
+        $entries=[Collections.Generic.List[LauncherImportEntry]]::new()
+        foreach($file in @($Backup.Manifest.Apps.$package.CoreProof)){$entry=[LauncherImportEntry]::new();$entry.Path='data/'+$package+'/'+$file.RelativePath;$entry.Type='0';$entry.Mode=$file.Mode;$entry.Uid=$file.Uid;$entry.Gid=$file.Gid;$entry.Size=$file.Length;$entry.Hash=$file.Sha256;$entries.Add($entry)}
+        $owners=$disk.ImportOwners($package);$disk.VerifyImported($entries.ToArray(),$package,$owners[0],$owners[1],[string]$Settings.StopFilePath)
+    }}finally{$disk.Dispose()}
+    $accounts=Read-OfflineBackupAccounts $Data $Settings.GamePackages $Work
+    try{foreach($package in $Settings.GamePackages){if(@($accounts[$package].Missing).Count){throw ("Restored $package has missing login/account data.")};foreach($field in @('userId','username','displayName')){if([string]$accounts[$package].Profile[$field] -cne [string]$Backup.Manifest.Apps.$package.Profile.$field){throw "Restored account differs from the saved native backup for $package."}}}}finally{foreach($package in $Settings.GamePackages){$accounts[$package].Session=$null}}
+}
+function Clear-LauncherRestorationPiaRequest {
+    param($Settings,[int]$Id)
+    $pending=Read-LauncherPiaReconnect $Settings $Id;if(-not $pending){return}
+    $held=Enter-LauncherPiaAssignmentLock $Settings
+    try{$current=Read-LauncherPiaReconnect $Settings $Id;if($current -and $current.Token -ceq $pending.Token){[IO.File]::Delete((Get-LauncherPiaReconnectPath $Settings $Id))}}finally{if($held){$held.ReleaseMutex();$held.Dispose()}}
+}
+function Get-LauncherIdentityCache {
+    param($Settings,[string]$Token=$Settings.LauncherIdentityCacheToken,[switch]$Verify)
+    $root=Get-LauncherIdentityCacheRoot $Settings
+    if(-not $Token -and $Settings.LauncherIdentityCacheToken){$Token=[string]$Settings.LauncherIdentityCacheToken}
+    if(-not $Token){$current=Join-Path $root 'current.json';if(-not [IO.File]::Exists($current)){throw 'LDPlayer 0 identifiers and SD card have not been cached. Start the launcher again.'};$Token=[string](ConvertFrom-Json ([IO.File]::ReadAllText($current))).Token}
+    if($Token -cnotmatch '^[a-f0-9]{32}$'){throw 'Invalid template cache identity.'};$directory=Join-Path $root ('g-'+$Token);Assert-LauncherManagedPath $directory $root
+    $manifestPath=Join-Path $directory 'cache.json';if(-not [IO.File]::Exists($manifestPath)){throw 'The pinned LDPlayer 0 cache is missing. Restoration remains pending.'};$manifest=ConvertFrom-Json ([IO.File]::ReadAllText($manifestPath))
+    if($manifest.Version -ne 1 -or $manifest.Kind -cne 'TemplateIdentityCache' -or $manifest.Token -cne $Token -or $manifest.State -cne 'Ready'){throw 'The LDPlayer 0 cache is incomplete.'}
+    $seen=@{};foreach($file in @($manifest.Files)){
+        if($file.Name -cnotmatch '^(?:template\.config|template\.vbox|sdcard\.vmdk|identity-\d+\.bin)$' -or $file.Sha256 -notmatch '^[A-Fa-f0-9]{64}$'){throw 'Invalid template cache file.'}
+        if($seen.ContainsKey([string]$file.Name)){throw 'Duplicate cached template file.'};$seen[[string]$file.Name]=$file
+        $path=Join-Path $directory $file.Name;if(-not [IO.File]::Exists($path) -or ([IO.FileInfo]$path).Length -ne [long]$file.Length -or ($Verify -and (Get-FileHash -LiteralPath $path).Hash -ine $file.Sha256)){throw 'A cached template file is missing or changed. Restoration remains pending.'}
+    }
+    foreach($name in @('template.config','template.vbox','sdcard.vmdk')){if(-not $seen.ContainsKey($name)){throw 'A required template cache file is missing.'}}
+    foreach($file in @($manifest.IdentityFiles)){
+        if($file.Name -cnotmatch '^identity-\d+\.bin$' -or $file.Path -cnotmatch '^(?:system/users/0/settings_(?:secure|ssaid)\.xml|data/[A-Za-z][A-Za-z0-9_.]*/files/cloneSettings\.json)$' -or -not $seen.ContainsKey([string]$file.Name) -or $file.Hash -ine $seen[[string]$file.Name].Sha256 -or [long]$file.Length -ne [long]$seen[[string]$file.Name].Length){throw 'The cached Android identity mapping is invalid.'}
+    }
+    return @{Directory=$directory;Manifest=$manifest;Token=$Token;SdPath=(Join-Path $directory 'sdcard.vmdk')}
+}
+function Get-LauncherPinnedNativeBackup {
+    param($Settings,[int]$Id,$Journal)
+    if($Journal.BackupManifest){
+        $manifest=$Journal.BackupManifest;if($manifest.Kind -cne 'NativeInstanceBackup' -or $manifest.Version -ne 5 -or $manifest.OwnerId -ne $Id -or $manifest.Archive -cnotmatch '^g-[a-f0-9]{32}/instance\.ldbk$'){throw 'Invalid pinned instance backup.'}
+        $directory=Join-Path (Get-DiskBackupRoot $Settings) "$Id";$archive=Join-Path $directory $manifest.Archive;Assert-LauncherManagedPath $archive $directory
+        if(-not [IO.File]::Exists($archive) -or ([IO.FileInfo]$archive).Length -ne [long]$manifest.ArchiveBytes){throw 'The pinned native backup is missing or incomplete. Restoration remains pending.'}
+        return @{Directory=$directory;Manifest=$manifest;ArchivePath=$archive}
+    }
+    return (Get-DiskBackupEntry $Settings $Id)
+}
+function Initialize-LauncherIdentityCache {
+    param($Settings)
+    $inventory=Get-BootInventory $Settings;$zero=$inventory[0]
+    if(-not $zero -or $zero.ProcessId -gt 0 -or $zero.AndroidStarted -or $zero.UiProcessId -gt 0 -or $zero.VmProcessId -gt 0 -or @(Get-DataRecoveryHostProcesses $Settings 0 @() $inventory).Count){throw 'Close LDPlayer 0 and its background processes before caching its identifiers and SD card.'}
+    $template=Get-LauncherTemplateFiles $Settings;$root=Get-LauncherIdentityCacheRoot $Settings;[IO.Directory]::CreateDirectory($root)|Out-Null;Protect-DiskBackupDirectory $root;$token=[guid]::NewGuid().ToString('N');$directory=Join-Path $root ('g-'+$token);[IO.Directory]::CreateDirectory($directory)|Out-Null;Protect-DiskBackupDirectory $directory
+    $locks=[Collections.Generic.List[object]]::new();$disk=$null
+    try{
+        foreach($path in @($template.ConfigFile,$template.VmFile,(Join-Path $template.VmDirectory 'data.vmdk'),(Join-Path $template.VmDirectory 'sdcard.vmdk'))){$locks.Add([IO.File]::Open($path,'Open','Read','Read'))}
+        $configuration=ConvertFrom-Json ([IO.File]::ReadAllText($template.ConfigFile));$null=Get-LauncherRecoveryIdentity $Settings 1 $configuration -KeepTemplateMac
+        [IO.File]::Copy($template.ConfigFile,(Join-Path $directory 'template.config'));[IO.File]::Copy($template.VmFile,(Join-Path $directory 'template.vbox'));[IO.File]::Copy((Join-Path $template.VmDirectory 'sdcard.vmdk'),(Join-Path $directory 'sdcard.vmdk'));Flush-ReplacementFile (Join-Path $directory 'sdcard.vmdk')
+        Initialize-OfflineDiskNative;$disk=[LauncherOfflineDisk]::new((Join-Path $template.VmDirectory 'data.vmdk'));$identities=[Collections.Generic.List[object]]::new();$owners=@{};$index=0
+        foreach($package in $Settings.GamePackages){try{$owner=$disk.ImportOwners($package);$owners[$package]=@{Uid=$owner[0];Gid=$owner[1]}}catch{}}
+        foreach($path in (@('system/users/0/settings_secure.xml','system/users/0/settings_ssaid.xml')+@($Settings.GamePackages|ForEach-Object{'data/'+$_+'/files/cloneSettings.json'}))){$bytes=$disk.TryRead($path);if($null -eq $bytes){continue};$name='identity-'+($index++)+'.bin';[IO.File]::WriteAllBytes((Join-Path $directory $name),$bytes);$identities.Add(@{Path=$path;Name=$name;Length=$bytes.LongLength;Hash=[LauncherSessionFiles]::Hash($bytes)})}
+        $disk.Dispose();$disk=$null;$files=@(Get-ChildItem -LiteralPath $directory -File|ForEach-Object{@{Name=$_.Name;Length=$_.Length;Sha256=(Get-FileHash -LiteralPath $_.FullName).Hash}})
+        Write-TemplateStageManifest (Join-Path $directory 'cache.json') @{Version=1;Kind='TemplateIdentityCache';State='Ready';Token=$token;CreatedUtc=[datetime]::UtcNow.ToString('o');Files=$files;IdentityFiles=$identities.ToArray();Owners=$owners;SourceDataUuid=(Get-TemplateDiskDescriptor (Join-Path $template.VmDirectory 'data.vmdk')).Uuid;SourceSdUuid=(Get-TemplateDiskDescriptor (Join-Path $template.VmDirectory 'sdcard.vmdk')).Uuid}
+        $null=Get-LauncherIdentityCache $Settings $token -Verify;Write-TemplateStageManifest (Join-Path $root 'current.json') @{Version=1;Token=$token};$Settings.LauncherIdentityCacheToken=$token
+        $keep=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal);$null=$keep.Add($token)
+        $state=(Get-LauncherRecoveryPaths $Settings).State;if([IO.Directory]::Exists($state)){foreach($pending in Get-ChildItem -LiteralPath $state -File -Filter 'data-replacement-*.json'){try{$record=ConvertFrom-Json ([IO.File]::ReadAllText($pending.FullName));if($record.Phase -cne 'Completed' -and $record.CacheToken -cmatch '^[a-f0-9]{32}$'){$null=$keep.Add([string]$record.CacheToken)}}catch{throw 'A recovery record is unreadable. Template cache cleanup was stopped.'}}}
+        foreach($old in Get-ChildItem -LiteralPath $root -Directory){if($old.Name -cmatch '^g-([a-f0-9]{32})$' -and -not $keep.Contains($Matches[1])){Assert-LauncherManagedPath $old.FullName $root;[IO.Directory]::Delete($old.FullName,$true)}}
+        Write-Host 'LDPlayer 0 identifiers and SD card cached for this run.'
+    }finally{if($disk){$disk.Dispose()};foreach($lock in $locks){$lock.Dispose()}}
+}
+function Get-LauncherSessionAssetPattern {
     return '^(?:cache/rbx-storage(?:/|$)|files/(?:ota_rbxm_decompressed_cache(?:/|$)|UniversalApp_cache(?:_checksum)?$)|files/appData/(?:OTAPatchBackups(?:/|$)|rbx-storage\.(?:db(?:-(?:wal|shm|journal))?|id)$))'
+}
+function Test-LauncherCurrentSessionBackup {
+    param($Backup)
+    return ((Test-LauncherExpandedSessionBackup $Backup) -and $Backup.Manifest.Profile -ceq 'StrictAssetAppDataV2')
 }
 function Get-LauncherSessionFileNames {return @('Cookies','prefs.xml','appStorage.json')}
 function Test-LauncherRestoredSessionFiles {
@@ -42,23 +329,25 @@ function Test-LauncherRestoredSessionFiles {
     $identityDisk=[LauncherOfflineDisk]::new($DiskPath);try{Test-LauncherCopiedAndroidIdentityFiles $identityDisk $IdentityFiles}finally{$identityDisk.Dispose()}
     try{foreach($package in $Settings.GamePackages){$saved=[LauncherOfflineSession]::Read((Get-LauncherSessionCoreBackupPath $Backup $package 'Cookies'));if(-not $saved -or $accounts[$package].Session -cne $saved){throw "Restored login session differs from its backup for $package."};foreach($field in @('userId','username','displayName')){if([string]$accounts[$package].Profile[$field] -cne [string]$Backup.Manifest.Apps.$package.Profile.$field){throw 'Restored account identity differs from its backup.'}}}}finally{foreach($package in $Settings.GamePackages){$accounts[$package].Session=$null}}
 }
-function Get-LauncherLegacyBackupDisk {
-    param($Settings,[int]$Id)
-    $root=Get-DiskBackupRoot $Settings;$folder=Join-Path $root "$Id";$manifest=Join-Path $folder 'manifest.json'
-    Assert-LauncherManagedPath $folder $root
-    if(-not [IO.File]::Exists($manifest)){return ''}
-    $entry=ConvertFrom-Json ([IO.File]::ReadAllText($manifest))
-    if($entry.Kind -cne 'EmulatorDiskBackup' -or $entry.OwnerId -ne $Id){return ''}
-    $disk=Join-Path $folder 'data.vmdk';if(-not [IO.File]::Exists($disk)){throw "Legacy backup $Id has no data disk."}
-    return $disk
-}
+
 function Test-LauncherRecoveryIdentity {
     param($Settings,[int]$Id,$Plan,[string]$Directory,[string]$ConfigPath)
-    if((Get-TemplateDiskDescriptor (Join-Path $Directory 'data.vmdk')).Uuid -ine $Plan.DataUuid -or (Get-TemplateDiskDescriptor (Join-Path $Directory 'sdcard.vmdk')).Uuid -ine $Plan.SdUuid){throw 'Restored disk identifiers differ from the target ID.'}
-    $xml=[xml]::new();$xml.XmlResolver=$null;$xml.Load((Join-Path $Directory 'leidian.vbox'));$machine=$xml.SelectSingleNode('//*[local-name()="Machine"]');$data=$xml.SelectSingleNode('//*[local-name()="HardDisk" and @location="data.vmdk"]')
-    $c=ConvertFrom-Json ([IO.File]::ReadAllText($ConfigPath))
-    if($machine.name -cne "leidian$Id" -or $machine.uuid.Trim('{}') -ine $Plan.VmUuid -or -not $data -or $data.uuid.Trim('{}') -ine $Plan.DataUuid -or $c.'propertySettings.phoneAndroidId' -cne $Plan.Identity.AndroidId -or $c.'propertySettings.macAddress' -ine $Plan.Identity.Mac -or $c.'basicSettings.rootMode'){throw 'Restored VM/config identity did not verify.'}
-    foreach($name in $Plan.Identity.ConfigValues.Keys){if((ConvertTo-Json -InputObject $c.$name -Depth 40 -Compress) -cne (ConvertTo-Json -InputObject $Plan.Identity.ConfigValues[$name] -Depth 40 -Compress)){throw 'Restored Android device settings differ from LDPlayer 0.'}}
+    $unique=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach($value in @($Plan.VmUuid,$Plan.DataUuid,$Plan.SdUuid)){$parsed=[guid]::Empty;if(-not [guid]::TryParse([string]$value,[ref]$parsed) -or $parsed -eq [guid]::Empty -or -not $unique.Add($parsed.ToString())){throw 'Restored VM and disk UUIDs must be valid and distinct.'}}
+    foreach($name in @('data.vmdk','sdcard.vmdk')){$expected=if($name -ceq 'data.vmdk'){$Plan.DataUuid}else{$Plan.SdUuid};if((Get-TemplateDiskDescriptor (Join-Path $Directory $name)).Uuid -ine $expected){throw 'Restored disk UUID did not verify.'}}
+    $xml=[xml]::new();$xml.XmlResolver=$null;$xml.Load((Join-Path $Directory 'leidian.vbox'));$machine=$xml.SelectSingleNode('//*[local-name()="Machine"]')
+    if(-not $machine -or $machine.name -cne "leidian$Id" -or $machine.uuid.Trim('{}') -ine $Plan.VmUuid){throw 'Restored VM identity did not verify.'}
+    $registered=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach($disk in $machine.SelectNodes('.//*[local-name()="HardDisk"]')){if(-not $registered.Add(([string]$disk.uuid).Trim('{}'))){throw 'A disk UUID is registered twice.'}}
+    foreach($name in @('data.vmdk','sdcard.vmdk')){
+        $expected=if($name -ceq 'data.vmdk'){$Plan.DataUuid}else{$Plan.SdUuid};$disks=@($machine.SelectNodes('.//*[local-name()="HardDisk"]')|Where-Object{[string]$_.location -ceq $name});$images=@($machine.SelectNodes('.//*[local-name()="Image"]')|Where-Object{([string]$_.uuid).Trim('{}') -ieq $expected})
+        if($name -ceq 'sdcard.vmdk' -and $disks.Count -eq 0 -and $images.Count -eq 0){continue}
+        if($disks.Count -ne 1 -or ([string]$disks[0].uuid).Trim('{}') -ine $expected -or $images.Count -ne 1){throw ('Restored disk registration references did not verify for '+$name+'.')}
+    }
+    foreach($image in $machine.SelectNodes('.//*[local-name()="Image"]')){if(-not $registered.Contains(([string]$image.uuid).Trim('{}'))){throw 'A restored disk attachment refers to an unregistered UUID.'}}
+    $configuration=ConvertFrom-Json ([IO.File]::ReadAllText($ConfigPath))
+    if($configuration.'basicSettings.rootMode' -or $configuration.'basicSettings.autoRun'){throw 'Root and automatic launch must remain disabled during restoration.'}
+    foreach($name in $Plan.Identity.ConfigValues.Keys){if((ConvertTo-Json -InputObject $configuration.$name -Depth 40 -Compress) -cne (ConvertTo-Json -InputObject $Plan.Identity.ConfigValues[$name] -Depth 40 -Compress)){throw 'Restored Android device settings differ from the cached template.'}}
     foreach($adapter in $machine.SelectNodes('.//*[local-name()="Adapter"]')){if([string]$adapter.MACAddress -ine [string]$Plan.AdapterMacs[[string]$adapter.slot]){throw 'Restored network adapter MAC did not verify.'}}
 }
 function Test-LauncherSessionAssetPath {
@@ -74,7 +363,7 @@ function Test-LauncherCopiedAndroidIdentityFiles {
 }
 function Get-LauncherRecoveryIdentity {
     param($Settings,[int]$Id,$TemplateConfiguration,[switch]$KeepTemplateMac)
-    if($Id -le 0){throw 'Data replacement requires a non-template ID.'}
+    if($Id -le 0){throw 'Instance restoration requires a non-template ID.'}
     if(-not $TemplateConfiguration){$template=Get-LauncherTemplateFiles $Settings;$TemplateConfiguration=ConvertFrom-Json ([IO.File]::ReadAllText($template.ConfigFile))}
     foreach($name in @('phoneAndroidId','phoneIMEI','phoneIMSI','phoneSimSerial')){
         $value=[string]$TemplateConfiguration.('propertySettings.'+$name)
@@ -86,23 +375,10 @@ function Get-LauncherRecoveryIdentity {
     $values=@{};foreach($property in $TemplateConfiguration.PSObject.Properties){if($property.Name -like 'propertySettings.*' -and ($KeepTemplateMac -or $property.Name -cne 'propertySettings.macAddress')){$values[$property.Name]=$property.Value}}
     return @{AndroidId=[string]$TemplateConfiguration.'propertySettings.phoneAndroidId';Imei=[string]$TemplateConfiguration.'propertySettings.phoneIMEI';Imsi=[string]$TemplateConfiguration.'propertySettings.phoneIMSI';Sim=[string]$TemplateConfiguration.'propertySettings.phoneSimSerial';Phone=[string]$TemplateConfiguration.'propertySettings.phoneNumber';Mac=$mac;ConfigValues=$values}
 }
-function Import-LauncherLegacyRecoveryQueues {
-    param($Settings)
-    $root=Get-LauncherConfigRoot $Settings.ConfigFilePath
-    foreach($folder in @((Join-Path $Settings.RestoreStateDirectory 'instance-replacements'),(Join-Path $root '.instance-replacement-state'))){
-        if(-not [IO.Directory]::Exists($folder)){continue}
-        foreach($file in Get-ChildItem -LiteralPath $folder -Filter '*replacement-*.json' -File){
-            $entry=ConvertFrom-Json ([IO.File]::ReadAllText($file.FullName));if($entry.Phase -in @('Completed','Cancelled')){continue};$id=0
-            if($entry.Kind -eq 'DataReplacement'){$id=[int]$entry.Id}elseif($entry.Kind -eq 'InstanceReplacement'){$id=[int]$entry.OldId;if(($entry.Phase -in @('Installed','Ready') -or -not [IO.Directory]::Exists((Join-Path (Get-DiskBackupRoot $Settings) "$id"))) -and [IO.Directory]::Exists((Join-Path (Get-DiskBackupRoot $Settings) "$($entry.NewId)"))){$id=[int]$entry.NewId}}else{continue}
-            if($id -le 0 -or $Settings.ExcludedLdPlayerIds -contains $id -or -not (Test-LauncherServerGroupId $Settings $id)){continue}
-            Write-LauncherDataRecoveryRequest $Settings $id 'Continuing an earlier recovery as same-ID data replacement.'
-            $entry.Phase='Completed';$entry|Add-Member NoteProperty MigratedToDataReplacement $id -Force;Write-TemplateStageManifest $file.FullName $entry
-        }
-    }
-}
+
 function Test-LauncherExpandedSessionBackup {
     param($Backup)
-    return ($Backup -and [int]$Backup.Manifest.Version -eq 4 -and $Backup.Manifest.Profile -ceq 'NonAssetAppDataV1')
+    return ($Backup -and [int]$Backup.Manifest.Version -eq 4 -and $Backup.Manifest.Profile -cin @('NonAssetAppDataV1','StrictAssetAppDataV2'))
 }
 function Get-LauncherSessionCoreBackupPath {
     param($Backup,[string]$Package,[string]$Name)
@@ -114,24 +390,36 @@ function Assert-LauncherSessionRelativePath {
     param([string]$Path)
     if(-not $Path -or $Path.Length -gt 900 -or $Path -match '[\\\x00-\x1f]' -or $Path.StartsWith('/') -or @($Path.Split('/')|Where-Object{$_ -in @('','.','..')}).Count){throw 'Unsafe app-data relative path.'}
 }
+function New-LauncherStrictAssetPolicy {
+    param($Settings,[string]$Session)
+    Initialize-OfflineDiskNative
+    $tools=Initialize-LauncherOfflineImportTools $Settings ([string]$Settings.StopFilePath)
+    $policy=[LauncherStrictAssetPolicy]::new();$policy.Configure($Session,'',(Join-Path $tools 'zstd.exe'));return $policy
+}
 function Initialize-LauncherTargetedEditor {
     param($Settings,[string]$StopPath)
     $tools=Initialize-LauncherOfflineImportTools $Settings $StopPath
-    $path=Join-Path $tools 'session-editor.exe';$hash='B3D636DABD0B546D513E420B0AD0963B1761441AA702E8CF2423686D0DD60A7A'
+    $path=Join-Path $tools 'session-editor.exe';$hash='22159CA2DE16E65A6029C060ECF9CF1149687C05832CFA4940B6C1E5B232B08F'
     if(-not [IO.File]::Exists($path) -or (Get-FileHash -LiteralPath $path).Hash -cne $hash){
-        $bytes=[Convert]::FromBase64String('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KEmJw0iLRRhJicJMidFMidroSvv//0i4AAAAAAAAAADJw1VIieVIgexwCAAASIlNEEiNBUgxAABJicNIi0UQSYnCTInRTIna6IcuAABIg/gAD4QFAAAA6RIAAABIjQUwMQAASYnCTInR6GXw//9IuAAAAAAAAAAASIlEJDC4AAAAAEiJRCQouAMAAABIiUQkIEi4AAAAAAAAAABJicG4AAAAAEmJwLgAAADASYnDSItFEEmJwkyJ0UyJ2ugcLgAASIkFJUQAAEiLBR5EAABIg/j/D4USAAAASI0F6zAAAEmJwkyJ0ejp7///SI2F9Pf//0mJw0iLBfFDAABJicJMidFMidro2y0AAImF8Pf//4uF9Pf//0jB4CCLjfD3//9ICchIiQX7QwAAuAAAAABJicG4AAIAAEmJwEiNhQD+//9JicNIuAAAAAAAAAAASYnCTInRTIna6H7w//9IuAQAAAAAAAAASYnASI0FdjAAAEmJw0iNhQD+//9JicJMidFMidroZS0AAIP4AA+EEgAAAEiNBVMwAABJicJMidHoMe///0iNhQz+//9JicJMidHo/+7//0jB4AlIiQU1QwAASI2FFP7//0mJwkyJ0eji7v//SMHgCUiJBSBDAABIjYUs/v//SYnCTInR6Kbu//+JBVBDAABIjYUw/v//SYnCTInR6K3u//9IweAJSIkF+0IAAEiNhTj+//9JicJMidHokO7//0jB4AlIiQXWQgAASIsFx0IAAEiB+AACAAAPgigAAABIiwWzQgAASIH4AAAAAQ+HFAAAAIsF6EIAAIP4AA+EBQAAAOkSAAAASI0FhC8AAEmJwkyJ0ehX7v//SIsFcUIAAEiLDXJCAABIMdJI9/GLDa5CAABIAchIg+gBiw2hQgAASDHSSPfxiQWZQgAAiwWTQgAASLkIAAAAAAAAAEmJy0mJwkyJ0UyJ2ujcKwAASIkFdUIAALgAAgAASYnASI2FAPz//0mJw0i4AAAAAAAAAABJicJMidFMidroiPH//0iNhdb9//9JicJMidHoge3//0jB4AlIiQX2QQAASIsF70EAAEiBwAAEAAC5AAQAAEmJyEiNjQD4//9JictJicJMidFMidroPfH//0iNhTj4//9JicJMidHoDu3//w+3wIH4U+8AAA+EEgAAAEiNBY8uAABJicJMidHoVO3//0iNhQT4//9JicJMidHoA+3//0iNjWD4//9JicpIiYXo9///TInR6Ors//+B4IAAAACD+AAPhBsAAABIjYVQ+f//SYnCTInR6Mns//9IweAg6Q8AAABIuAAAAAAAAAAA6QAAAACLjej3//9IAcFIjYUY+P//SYnCSImN4Pf//0yJ0eiP7P//SLkABAAAAAAAAEiJjdj3//9IicFIi4XY9///SNPgSIuN4Pf//0gPr8hIiQ3nQAAASI2FYPj//0mJwkyJ0ehN7P//g+AEg/gAD4UmAAAASI2FOvj//0mJwkyJ0egH7P//D7fAg+ABg/gAD4QFAAAA6RIAAABIjQWOLQAASYnCTInR6Ejs//9IiwWKQAAASIHA//8AAEjB6BBIiQW4QAAASLgIAAAAAAAAAEmJw0iLBaRAAABJicJMidFMidro5ikAAEiJBYdAAABIuPAAAAAAAAAASYnAuAAAAABJicNIjQWTQAAASYnCTInRTIna6L0pAABIuAe3K38AAAAASIkFdEAAAEiNBTwtAABIiQVuQAAASI0Fgfj//0iJBWhAAABIjQUR+f//SIkFYkAAAEiNBR75//9IiQVcQAAASI0FPPn//0iJBYZAAABIiQVPQAAASI0Fxvn//0iJBXlAAABIiQVCQAAASI0FUPr//0iJBTxAAABIjQVd+v//SIkFNkAAAEiLBec/AABIg/gAD4Q7AAAASI0FySwAAEmJwEiNBbssAABJicNIiwXCPwAASYnCTInRTIna6LwoAABIiwWtPwAASYnCTInR6CIpAABIjQULPwAASIlEJChIjQWXPwAASIlEJCC4AAAAAEmJwbgAAAAASYnAuAEAEgBJicNIjQVrLAAASYnCTInRTInaTIsd8z0AAEH/00iNDWIsAABJictJicJMidFMidro+Or//0iLBTk/AABIg/gAD4Q7AAAASI0FXCwAAEmJwEiNBU4sAABJicNIiwUUPwAASYnCTInRTIna6A4oAABIiwX/PgAASYnCTInR6HQoAABIiwVdPgAASYnCTInRTIsdiD0AAEH/00iNDSIsAABJictJicJMidFMidrofer//0iLBb4+AABIg/gAD4Q7AAAASI0FEiwAAEmJwEiNBQQsAABJicNIiwWZPgAASYnCTInRTIna6JMnAABIiwWEPgAASYnCTInR6PknAADJw1VIieVIgexAAAAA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idFMidroEuP//0iNReBJicJMidFMix2ZNgAAQf/TSI0N5yUAAEmJy0mJwkyJ0UyJ2ujm4v//6QUAAADpL/7//8nDuECCAADo0B8AAJBIiU0QSItFEEmJwkyJ0eiN+P//iYX8ff//SI2FAID//0mJw0iLRRBJicJMidFMidrozvj//4mF+H3//0iNhQB///9JicOLhfx9//9JicJMidFMidrogvn//0iNhQB///9JicJMidHopOH//w+3wIHgAPAAAIH4AEAAALgAAAAAD5TAiYX0ff//i4X0ff//g/gAD4QFAAAA6R0AAABIjYUaf///SYnCTInR6GHh//8Pt8CD6AHpBQAAALgAAAAAZomF8n3//w+3hfJ9//9miYUaf///uAAAAABIiUQkIIuF/H3//0mJwUiNhQCA//9JicCLhfh9//9JicNIiwWHNQAASYnCTInRTInaTIsd9zQAAEH/00iNDbgkAABJictJicJMidFMidropOH//w+3hfJ9//+D+AAPhAUAAADpVAEAAEiNhQB///9JicCLhfx9//9JicNIiwUtNQAASYnCTInRTInaTIsdvTQAAEH/00iNDXgkAABJictJicJMidFMidroSuH//0iNhQB///9JicNIiwXxNAAASYnCTInRTInaTIsdcTQAAEH/04P4AA+EcAAAAEi4//////////9IiUQkKEi4AAAAAAAAAABIiUQkIEi4AAAAAAAAAABJicFIjYUAf///SYnAi4X8ff//SYnDSIsFkDQAAEmJwkyJ0UyJ2kyLHRg0AABB/9NIjQ34IwAASYnLSYnCTInRTIna6K3g//9IuAAAAAAAAAAASYnCTInR6BscAACJhRR///9IjYUAf///SYnDi4X8ff//SYnCTInRTIna6Nz3//+LhfR9//9JicG4/////0mJwIuF/H3//0mJw0iLBQs0AABJicJMidFMidpMix2DMwAAQf/T6R4AAABIjYUAf///SYnDi4X8ff//SYnCTInRTIna6IX3//+LhfR9//+D+AAPhG4AAABIjYUAfv//SYnDi4X4ff//SYnCTInRTIna6Pz2//9IjYUafv//SYnCTInR6B7f//8Pt8CD+AEPjhQAAAAPt4Uafv//SInBg8D/ZomFGn7//0iNhQB+//9JicOLhfh9//9JicJMidFMidroCPf//8nDuICBAADolBwAAJBIiU0QSIlVGEiLRRBIg8AISIsISIlN+EiNhfh///9JicNIi0X4SYnCTInRTIna6JT1//+JhfR+//9Ii0UQSIsID74BiYXkfv//SItFEEiDwBC5CgAAAEmJyEi5AAAAAAAAAABJictIiwhJicpMidFMidroHB0AAImF4H7//0iLRRBIg8AYuQoAAABJichIuQAAAAAAAAAASYnLSIsISYnKTInRTIna6OgcAACJhdx+//9Ii0UQSIPAILkKAAAASYnISLkAAAAAAAAAAEmJy0iLCEmJykyJ0UyJ2ui0HAAAiYXYfv//SItFEEiDwCi5CgAAAEmJyEi5AAAAAAAAAABJictIiwhJicpMidFMidrogBwAAImF1H7//4uF5H7//4P4RA+FRAEAAEiNhfB+//9IiUQkIEiLRfhJicG4AgAAAEmJwLgCAAAASYnDSIsF+TEAAEmJwkyJ0UyJ2kyLHSkxAABB/9NIg/gAD4T4AAAASI2F+H///0mJwbgAAAAASYnAi4X0fv//SYnDSIsFujEAAEmJwkyJ0UyJ2kyLHQoxAABB/9NIiYXofv//SIuF6H7//0iD+AAPhHcAAACLhfR+//9JicNIiwV/MQAASYnCTInRTInaTIsd1zAAAEH/00iNDfogAABJictJicJMidFMidronN3//0iNhfh///9JicG4AAAAAEmJwIuF9H7//0mJw0iLBTIxAABJicJMidFMidpMix2CMAAAQf/TSImF6H7//0iNBb4gAABJicNIi4Xofv//SYnCTInRTIna6EHd//9Ii0X4SYnCTInR6APz//+JhfB+///ptQQAAIuF5H7//4P4TA+FdwAAAEiLRRBIg8AwSIsISIlMJCBIjYX4f///SYnBuAAAAABJicCLhfR+//9JicNIiwWeMAAASYnCTInRTInaTIsdNjAAAEH/00iNDUYgAABJictJicJMidFMidrou9z//0iLRfhJicJMidHoffL//4mF8H7//+kvBAAASI2F8H7//0iJRCQgSLgAAAAAAAAAAEmJwbiAgQAASYnAi4X0fv//SYnDSIsFKDAAAEmJwkyJ0UyJ2kyLHYgvAABB/9NIjQ3fHwAASYnLSYnCTInRTIna6EXc//+4AQAAAEiJRCQgi4Xwfv//SYnBSI2F+H///0mJwIuF9H7//0mJw0iLBdAvAABJicJMidFMidpMix04LwAAQf/TSImF6H7//0iLheh+//9Ig/gAD4SCAAAAi4X0fv//SYnDSIsFlS8AAEmJwkyJ0UyJ2kyLHe0uAABB/9NIjQ1eHwAASYnLSYnCTInRTIna6LLb//+4AQAAAEiJRCQgi4Xwfv//SYnBSI2F+H///0mJwIuF9H7//0mJw0iLBT0vAABJicJMidFMidpMix2lLgAAQf/TSImF6H7//0iNBRIfAABJicNIi4Xofv//SYnCTInRTIna6Ezb//+4AAAAAEmJwbgBAAAASYnAi4Xwfv//SYnDSIsF5C4AAEmJwkyJ0UyJ2kyLHVwuAABB/9NIuAABAAAAAAAASYnAuAAAAABJicNIjYX4fv//SYnCTInRTIna6HcYAAC4gIEAAGaJhfh+//+4AQAAAGaJhRJ///+4AAAIAImFGH///7gK8wAAZomFIH///7gEAAAAZomFJH///0iNhfh+//9JicCLhfB+//9JicNIiwVSLgAASYnCTInRTInaTIsdmi0AAEH/00iNDUAeAABJictJicJMidFMidrob9r//0iLRRBIg8AwSI0NOh4AAEmJy0iLCEmJykyJ0UyJ2uhUGAAASImFwH7//0iLhcB+//9Ig/gAD4QFAAAA6RIAAABIjQUFHgAASYnCTInR6MTZ//9IjYXIfv//SYnBuAEAAABJicCLhfB+//9JicNIiwWzLQAASYnCTInRTInaTIsdUy0AAEH/00iNDdUdAABJictJicJMidFMidro0Nn//0i4AAAQAAAAAABJicJMidHoUxcAAEiJhbh+//9Ii4XAfv//SYnBSLgAABAAAAAAAEmJwEi4AQAAAAAAAABJicNIi4W4fv//SYnCTInRTIna6IsXAACJhbR+//+D+AAPhHoAAABIjYWwfv//SYnBi4W0fv//SYnASIuFuH7//0mJw0iLhch+//9JicJMidFMidpMix2oLAAAQf/TSI0NPB0AAEmJy0mJwkyJ0UyJ2ugd2f//i4Wwfv//i420fv//OcgPhBIAAABIjQUnHQAASYnCTInR6J7Y///pPv///0iLhcB+//9JicJMidHo+BYAAIP4AA+EEgAAAEiNBQodAABJicJMidHobNj//0iLhbh+//9JicJMidHoQxYAAEiLhcB+//9JicJMidHowRYAAEiLhch+//9JicJMidFMix0FLAAAQf/TSI0N1BwAAEmJy0mJwkyJ0UyJ2uhy2P//SI2F+H7//0mJw4uF8H7//0mJwkyJ0UyJ2uhg7///i4Xkfv//g/hEuAAAAAAPlMCD+AAPhAUAAADpMwAAAIuF5H7//4P4TLgAAAAAD5TAg/gAD4QFAAAA6QoAAAC4AIAAAOkFAAAAuACgAADpBQAAALgAQAAAi43gfv//CcGB4f//AABmiY34fv//i4Xcfv//geD//wAAZomF+n7//4uF3H7//8HoEIHg//8AAGaJhXB///+Lhdh+//+B4P//AABmiYUQf///i4XYfv//wegQgeD//wAAZomFcn///4uF1H7//4mFCH///0iNhfh+//9JicOLhfB+//9JicJMidFMidro1O7//0iLRfhJicOLhfB+//9JicJMidFMidrodPL//8nDuGCBAADoRRQAAJBIiU0QSIlVGItFEIP4BQ+EKwAAAOhrFAAASIPAYEiNDYwbAABJictJicJMidFMidroXxQAALgCAAAA6YYSAABIi0UYSIPAGEiLCEmJyEiNBZ0bAABJicNIjYUAgP//SYnCTInRTIna6AAVAABIjQWHGwAASYnDSI2FAID//0mJwkyJ0UyJ2ujBFAAASIkF+ioAAEiLBfMqAABIg/gAD4Q7AAAASI0FVxsAAEmJwEiNBUkbAABJicNIiwXOKgAASYnCTInRTIna6MgTAABIiwW5KgAASYnCTInR6C4UAABIjQUxGwAASYnCTInR6IQUAABIjQ0sGwAASYnLSYnCTInRTIna6HQUAABIi00YSIPBCEiLEUmJ0kiJhfh///9MidFMi534f///Qf/TSI0FAxsAAEmJwkyJ0ehIFAAASImF8H///0iLhfB///9Ig/gAD4QFAAAA6RIAAABIjQXgGgAASYnCTInR6IDV//9IjQXaGgAASYnDSIuF8H///0mJwkyJ0UyJ2ujyEwAASImF6H///0yLneh///9B/9NIjQW6GgAASYnCTInR6NcTAABIiYXgf///SIuF4H///0iD+AAPhAUAAADpEgAAAEiNBZsaAABJicJMidHoD9X//0iNBZUaAABJicNIi4Xgf///SYnCTInRTIna6IETAABIiQUiKAAASIsFGygAAEiD+AAPhAUAAADpEgAAAEiNBWUaAABJicJMidHowdT//0iNBXcaAABJicNIi4Xgf///SYnCTInRTIna6DMTAABIiQXcJwAASIsF1ScAAEiD+AAPhAUAAADpEgAAAEiNBUgaAABJicJMidHoc9T//0iNBVsaAABJicNIi4Xgf///SYnCTInRTIna6OUSAABIiQWWJwAASIsFjycAAEiD+AAPhAUAAADpEgAAAEiNBTMaAABJicJMidHoJdT//0iNBU0aAABJicNIi4Xgf///SYnCTInRTIna6JcSAABIiQVQJwAASIsFSScAAEiD+AAPhAUAAADpEgAAAEiNBR4aAABJicJMidHo19P//0iNBTEaAABJicNIi4Xgf///SYnCTInRTIna6EkSAABIiQUKJwAASIsFAycAAEiD+AAPhAUAAADpEgAAAEiNBQwaAABJicJMidHoidP//0iNBSkaAABJicNIi4Xgf///SYnCTInRTIna6PsRAABIiQXEJgAASIsFvSYAAEiD+AAPhAUAAADpEgAAAEiNBQUaAABJicJMidHoO9P//0iNBSMaAABJicNIi4Xgf///SYnCTInRTIna6K0RAABIiQV+JgAASIsFdyYAAEiD+AAPhAUAAADpEgAAAEiNBf4ZAABJicJMidHo7dL//0iNBRsaAABJicNIi4Xgf///SYnCTInRTIna6F8RAABIiQU4JgAASIsFMSYAAEiD+AAPhAUAAADpEgAAAEiNBewZAABJicJMidHon9L//0iNBf8ZAABJicNIi4Xgf///SYnCTInRTIna6BERAABIiQXyJQAASIsF6yUAAEiD+AAPhAUAAADpEgAAAEiNBdUZAABJicJMidHoUdL//0iNBe0ZAABJicNIi4Xgf///SYnCTInRTIna6MMQAABIiQWsJQAASIsFpSUAAEiD+AAPhAUAAADpEgAAAEiNBcIZAABJicJMidHoA9L//0iNBdkZAABJicNIi4Xgf///SYnCTInRTIna6HUQAABIiQVmJQAASIsFXyUAAEiD+AAPhAUAAADpEgAAAEiNBakZAABJicJMidHotdH//0iNBbsZAABJicNIi4Xgf///SYnCTInRTIna6CcQAABIiQUgJQAASIsFGSUAAEiD+AAPhAUAAADpEgAAAEiNBY0ZAABJicJMidHoZ9H//0iNBaEZAABJicNIi4Xgf///SYnCTInRTIna6NkPAABIiQXaJAAASIsF0yQAAEiD+AAPhAUAAADpEgAAAEiNBX8ZAABJicJMidHoGdH//0iNBZ8ZAABJicNIi4Xgf///SYnCTInRTIna6IsPAABIiQWUJAAASIsFjSQAAEiD+AAPhAUAAADpEgAAAEiNBYIZAABJicJMidHoy9D//0iNBacZAABJicNIi4Xgf///SYnCTInRTIna6D0PAABIiQVOJAAASIsFRyQAAEiD+AAPhAUAAADpEgAAAEiNBXgZAABJicJMidHofdD//0iNBYsZAABJicNIi4Xgf///SYnCTInRTIna6O8OAABIiQUIJAAASIsFASQAAEiD+AAPhAUAAADpEgAAAEiNBWQZAABJicJMidHoL9D//0iNBX8ZAABJicNIi4Xgf///SYnCTInRTIna6KEOAABIiQXCIwAASIsFuyMAAEiD+AAPhAUAAADpEgAAAEiNBVIZAABJicJMidHo4c///0iNBWcZAABJicNIi4Xgf///SYnCTInRTIna6FMOAABIiQV8IwAASIsFdSMAAEiD+AAPhAUAAADpEgAAAEiNBTwZAABJicJMidHok8///0iNBVMZAABJicNIi4Xgf///SYnCTInRTIna6AUOAABIiQU2IwAASIsFLyMAAEiD+AAPhAUAAADpEgAAAEiNBSkZAABJicJMidHoRc///0iNBUEZAABJicNIi4Xgf///SYnCTInRTIna6LcNAABIiQXwIgAASIsF6SIAAEiD+AAPhAUAAADpEgAAAEiNBRcZAABJicJMidHo987//0iNBS8ZAABJicNIi4Xgf///SYnCTInRTIna6GkNAABIiQWqIgAASIsFoyIAAEiD+AAPhAUAAADpEgAAAEiNBQYZAABJicJMidHoqc7//0iNBR8ZAABJicNIi4Xgf///SYnCTInRTIna6BsNAABIiQVkIgAASIsFXSIAAEiD+AAPhAUAAADpEgAAAEiNBfYYAABJicJMidHoW87//0iNBQ8ZAABJicNIi4Xgf///SYnCTInRTIna6M0MAABIiQUeIgAASIsFFyIAAEiD+AAPhAUAAADpEgAAAEiNBecYAABJicJMidHoDc7//0iNBQEZAABJicNIi4Xgf///SYnCTInRTIna6H8MAABIiQXYIQAASIsF0SEAAEiD+AAPhAUAAADpEgAAAEiNBdkYAABJicJMidHov83//0iNBfMYAABJicNIi4Xgf///SYnCTInRTIna6DEMAABIiQWSIQAASIsFiyEAAEiD+AAPhAUAAADpEgAAAEiNBcgYAABJicJMidHocc3//0iNBd8YAABJicNIi4Xgf///SYnCTInRTIna6OMLAABIiQVMIQAASIsFRSEAAEiD+AAPhAUAAADpEgAAAEiNBbQYAABJicJMidHoI83//0iNBcsYAABJicNIi4Xgf///SYnCTInRTIna6JULAABIiQUGIQAASIsF/yAAAEiD+AAPhAUAAADpEgAAAEiNBZ8YAABJicJMidHo1cz//0iLBW8hAABIg/gAD4Q7AAAASI0FqBgAAEmJwEiNBZoYAABJicNIiwVKIQAASYnCTInRTIna6EQKAABIiwU1IQAASYnCTInR6KoKAABIi0UYSIPAIEiLCEiJDRAhAABIi0UYSIPAEEiLCEmJykyJ0eiw2///SItFGEiDwBhIjQ1TGAAASYnLSIsISYnKTInRTIna6J8KAABIiYXYf///SIuF2H///0iD+AAPhAUAAADpEgAAAEiNBR4YAABJicJMidHoD8z//0i4AAAEAAAAAABJicJMidHo6wkAAEiJhdB///+4AAAAAImFzH///0iLhdh///9JicC4AAAEAEmJw0iLhdB///9JicJMidFMidroYgoAAEiD+AAPhG4CAADobcz//7gAAAAAiYVsf///SI0FuBcAAEmJw0iLhdB///9JicJMidFMidroMQoAAEiLjdB///9IAcG4AAAAAIgBSI0FixcAAEmJw0iLhdB///9JicJMidFMidroCQoAAEiJhXB///9Ii4Vwf///SIP4AA+EZwAAAIuFbH///4P4Cg+NWAAAAIuFbH///0iJwYPAAYmFbH///0hjyUjB4QNIjYV4f///SAHISIuNcH///0iJCEiNBRoXAABJicNIuAAAAAAAAAAASYnCTInRTIna6JMJAABIiYVwf///64iLhWx///+D+AAPhAUAAADpBQAAAOnY/v//i4XMf///uWQAAACZ9/mD+gAPhXQAAACLhcx///9JicBIjQW4FgAASYnDSI2FCH///0mJwkyJ0UyJ2ugCCQAASIsFGx8AAEiD+AAPhDsAAABIjYUIf///SYnASI0FixYAAEmJw0iLBfYeAABJicJMidFMidro8AcAAEiLBeEeAABJicJMidHoVggAAEiLhXh///8PvgiD+VMPhTgAAACLhWx///+D+AIPhBIAAABIjQU8FgAASYnCTInR6AHK//9Ii4WAf///SYnCTInR6Azi///pigAAAEiLhXh///8PvgiD+VIPhTgAAACLhWx///+D+AIPhBIAAABIjQUPFgAASYnCTInR6LbJ//9Ii4WAf///SYnCTInR6CPn///pPwAAAIuFbH///4P4Bg+NEgAAAEiNBe4VAABJicJMidHofsn//4uFbH///0mJw0iNhXh///9JicJMidFMidroG+r//4uFzH///0iJwYPAAYmFzH///+lh/f//SIuF2H///0mJwkyJ0eiwBwAASIsFQR0AAEmJwkyJ0UyLHWQcAABB/9NIjQ2TFQAASYnLSYnCTInRTIna6GHJ//9IuAAAAAAAAAAASIkFCB0AAEi4AAAAAAAAAABIiYUAf///SIuFAH///0iLDWEdAABIOcgPg0UBAADpFwAAAEiLhQB///9IicFIg8ABSImFAH///+vNSIuFAH///0jB4ANIiw0iHQAASAHBSIsBSIP4AA+EAgEAAOhHyf//SIuFAH///0jB4BBIiw3DHAAASCnBSIH5AAABALgAAAAAD5LAg/gAD4QaAAAASIuFAH///0jB4BBIiw2WHAAASCnB6QoAAAC4AAABAOkDAAAASInIiYX8fv//SIuFAH///0jB4BBIiw1hHAAASAHBSIuFAH///0jB4ANIixWMHAAASAHCi4X8fv//SYnASIsCSYnDSYnKTInRTIna6OzO//+Lhfx+//9Iiw1HHAAASAHBSIkNPRwAAEiLhQB///9IweADSIsNQxwAAEgBwUiLAUmJwkyJ0eiaBQAASIuFAH///0jB4ANIiw0gHAAASAHBSLgAAAAAAAAAAEiJAenA/v//SIsFnBsAAEmJwkyJ0egxBgAAg/gAD4QFAAAA6RIAAABIjQX1EwAASYnCTInR6FjH//9IjQViGwAASIlEJChIjQXuGwAASIlEJCC4AAAAAEmJwbgAAAAASYnAuAAAEgBJicNIjQXFEwAASYnCTInRTInaTIsdShoAAEH/00iNDcETAABJictJicJMidFMidroT8f//0i4AAAAAAAAAABIiYUAf///iwVAHQAASGPASIuNAH///0g5wQ+DFwIAAOkXAAAASIuFAH///0iJwUiDwAFIiYUAf///68tIi4UAf///SLkQBAAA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aW9uIHJlYWQgcmFuZ2UAUGFydGl0aW9uIHdyaXRlIHJhbmdlAERpcnR5IGNhY2hlIGxpbWl0AHNlc3Npb24tcmVjb3ZlcnkALnNlc3Npb24tcmVjb3ZlcnktAE9ubHkgb3duZWQgc2Vzc2lvbi1yZWNvdmVyeSBzdGFnaW5nIGNvcGllcyBhcmUgYWxsb3dlZABPcGVuIHRhcmdldGVkIHN0YWdpbmcgZGlzawBLRE1WAFZNREsgbWFnaWMAVk1ESyBnZW9tZXRyeQBleHQ0IG1hZ2ljAFRlbXBsYXRlIG5lZWRzIGpvdXJuYWwvb3JwaGFuIHJlY292ZXJ5IGJlZm9yZSBkaXJlY3QgZWRpdGluZwBsYXVuY2hlci1zZXNzaW9uLWVkaXRvcgAlcwoAT3BlbmluZyBleHQ0AHNlc3Npb24tcmVjb3ZlcnkAT3BlbiBleHQ0IHRocm91Z2ggVk1ESyBhZGFwdGVyACVzCgBSZWFkaW5nIGFsbG9jYXRpb24gbWFwcwBSZWFkIGFsbG9jYXRpb24gbWFwcwAlcwoARGlzayBvcGVuAFBhdGggbWlzc2luZyBwYXJlbnQALwBSZWFkIGlub2RlAFdyaXRlIGlub2RlAE1pc3NpbmcgbGFiZWwgYW5jZXN0b3IALwBUYXJnZXRlZCBzZWN1cml0eS1sYWJlbCBsaW1pdABBbGxvY2F0ZSB0YXJnZXRlZCBsYWJlbHMAT3BlbiBzZWN1cml0eSBsYWJlbABSZWFkIHNlY3VyaXR5IGxhYmVsAHNlY3VyaXR5LnNlbGludXgAR2V0IHNlY3VyaXR5IGxhYmVsAENsb3NlIHNlY3VyaXR5IGxhYmVsAE9wZW4gdGFyZ2V0IGxhYmVscwBSZWFkIHRhcmdldCBsYWJlbHMAc2VjdXJpdHkuc2VsaW51eABTZXQgdGFyZ2V0IGxhYmVsAFdyaXRlIHRhcmdldCBsYWJlbABDbG9zZSB0YXJnZXQgbGFiZWwAVW5saW5rIG9sZCB0ZW1wbGF0ZSBlbnRyeQBGcmVlIG9sZCBleHRlbmRlZCBhdHRyaWJ1dGVzAFJlbGVhc2Ugb2xkIGJsb2NrcwBFeHBhbmQgcGFyZW50IGRpcmVjdG9yeQBDcmVhdGUgYXBwIGRpcmVjdG9yeQBDcmVhdGUgc3ltbGluawBBbGxvY2F0ZSBhcHAgZmlsZQBFeHBhbmQgZmlsZSBwYXJlbnQATGluayBuZXcgYXBwIGZpbGUASW5pdGlhbGl6ZSBhcHAgZmlsZSBpbm9kZQByYgBPcGVuIHByZXBhcmVkIGFwcCBmaWxlAE9wZW4gZGVzdGluYXRpb24gYXBwIGZpbGUAV3JpdGUgYXBwIGZpbGUgY29udGVudABTaG9ydCBhcHAgZmlsZSB3cml0ZQBSZWFkIHByZXBhcmVkIGFwcCBmaWxlAENsb3NlIGRlc3RpbmF0aW9uIGFwcCBmaWxlAHVzYWdlOiBzZXNzaW9uLWVkaXRvci5leGUgdG9vbHMgc3RhZ2VkLnZtZGsgb3BlcmF0aW9ucyBzdG9wZmlsZQoAJXMudHJhY2UAd2IAJXMKAFN0YXJ0aW5nIG5hdGl2ZSBob3N0AGtlcm5lbDMyLmRsbABTZXREbGxEaXJlY3RvcnlBAGN5Z3dpbjEuZGxsAExvYWQgQ3lnd2luAGN5Z3dpbl9kbGxfaW5pdABjeWdleHQyZnMtMi5kbGwATG9hZCBleHQyZnMAZXh0MmZzX29wZW4ATWlzc2luZyBuYXRpdmUgZnVuY3Rpb24gZXh0MmZzX29wZW4AZXh0MmZzX2Nsb3NlAE1pc3NpbmcgbmF0aXZlIGZ1bmN0aW9uIGV4dDJmc19jbG9zZQBleHQyZnNfcmVhZF9iaXRtYXBzAE1pc3NpbmcgbmF0aXZlIGZ1bmN0aW9uIGV4dDJmc19yZWFkX2JpdG1hcHMAZXh0MmZzX25hbWVpAE1pc3NpbmcgbmF0aXZlIGZ1bmN0aW9uIGV4dDJmc19uYW1laQBleHQyZnNfcmVhZF9pbm9kZV9mdWxsAE1pc3NpbmcgbmF0aXZlIGZ1bmN0aW9uIGV4dDJmc19yZWFkX2lub2RlX2Z1bGwAZXh0MmZzX3dyaXRlX2lub2RlX2Z1bGwATWlzc2luZyBuYXRpdmUgZnVuY3Rpb24gZXh0MmZzX3dyaXRlX2lub2RlX2Z1bGwAZXh0MmZzX3dyaXRlX25ld19pbm9kZQBNaXNzaW5nIG5hdGl2ZSBmdW5jdGlvbiBleHQyZnNfd3JpdGVfbmV3X2lub2RlAGV4dDJmc19ta2RpcgBNaXNzaW5nIG5hdGl2ZSBmdW5jdGlvbiBleHQyZnNfbWtkaXIAZXh0MmZzX2V4cGFuZF9kaXIATWlzc2luZyBuYXRpdmUgZnVuY3Rpb24gZXh0MmZzX2V4cGFuZF9kaXIAZXh0MmZzX25ld19pbm9kZQBNaXNzaW5nIG5hdGl2ZSBmdW5jdGlvbiBleHQyZnNfbmV3X2lub2RlAGV4dDJmc19saW5rAE1pc3NpbmcgbmF0aXZlIGZ1bmN0aW9uIGV4dDJmc19saW5rAGV4dDJmc191bmxpbmsATWlzc2luZyBuYXRpdmUgZnVuY3Rpb24gZXh0MmZzX3VubGluawBleHQyZnNfaW5vZGVfYWxsb2Nfc3RhdHMyAE1pc3NpbmcgbmF0aXZlIGZ1bmN0aW9uIGV4dDJmc19pbm9kZV9hbGxvY19zdGF0czIAZXh0MmZzX2lub2RlX2hhc192YWxpZF9ibG9ja3MyAE1pc3NpbmcgbmF0aXZlIGZ1bmN0aW9uIGV4dDJmc19pbm9kZV9oYXNfdmFsaWRfYmxvY2tzMgBleHQyZnNfcHVuY2gATWlzc2luZyBuYXRpdmUgZnVuY3Rpb24gZXh0MmZzX3B1bmNoAGV4dDJmc19mcmVlX2V4dF9hdHRyAE1pc3NpbmcgbmF0aXZlIGZ1bmN0aW9uIGV4dDJmc19mcmVlX2V4dF9hdHRyAGV4dDJmc19zeW1saW5rAE1pc3NpbmcgbmF0aXZlIGZ1bmN0aW9uIGV4dDJmc19zeW1saW5rAGV4dDJmc19maWxlX29wZW4ATWlzc2luZyBuYXRpdmUgZnVuY3Rpb24gZXh0MmZzX2ZpbGVfb3BlbgBleHQyZnNfZmlsZV93cml0ZQBNaXNzaW5nIG5hdGl2ZSBmdW5jdGlvbiBleHQyZnNfZmlsZV93cml0ZQBleHQyZnNfZmlsZV9jbG9zZQBNaXNzaW5nIG5hdGl2ZSBmdW5jdGlvbiBleHQyZnNfZmlsZV9jbG9zZQBleHQyZnNfeGF0dHJzX29wZW4ATWlzc2luZyBuYXRpdmUgZnVuY3Rpb24gZXh0MmZzX3hhdHRyc19vcGVuAGV4dDJmc194YXR0cnNfcmVhZABNaXNzaW5nIG5hdGl2ZSBmdW5jdGlvbiBleHQyZnNfeGF0dHJzX3JlYWQAZXh0MmZzX3hhdHRyc193cml0ZQBNaXNzaW5nIG5hdGl2ZSBmdW5jdGlvbiBleHQyZnNfeGF0dHJzX3dyaXRlAGV4dDJmc194YXR0cnNfY2xvc2UATWlzc2luZyBuYXRpdmUgZnVuY3Rpb24gZXh0MmZzX3hhdHRyc19jbG9zZQBleHQyZnNfeGF0dHJfZ2V0AE1pc3NpbmcgbmF0aXZlIGZ1bmN0aW9uIGV4dDJmc194YXR0cl9nZXQAZXh0MmZzX3hhdHRyX3NldABNaXNzaW5nIG5hdGl2ZSBmdW5jdGlvbiBleHQyZnNfeGF0dHJfc2V0AGV4dDJmc19mcmVlX21lbQBNaXNzaW5nIG5hdGl2ZSBmdW5jdGlvbiBleHQyZnNfZnJlZV9tZW0AJXMKAExpYnJhcmllcyBpbml0aWFsaXplZAByYgBPcGVuIG9wZXJhdGlvbiBwbGFuAA0KAAkACQBPcGVyYXRpb24gJWQAJXMKAE1hbGZvcm1lZCBzZWN1cml0eS1sYWJlbCBwbGFuAE1hbGZvcm1lZCByZW1vdmFsIHBsYW4ATWFsZm9ybWVkIGVudHJ5IHBsYW4AQ2xvc2UgZWRpdGVkIGZpbGVzeXN0ZW0ARmx1c2ggZWRpdGVkIFZNREsAdGFyZ2V0ZWQtdmVyaWZpY2F0aW9uAFJlb3BlbiB0YXJnZXRlZCBjaGFuZ2VzAFZlcmlmeSBsYWJlbCBvcGVuAFZlcmlmeSBsYWJlbCByZWFkAHNlY3VyaXR5LnNlbGludXgAVmVyaWZ5IHN0b3JlZCBsYWJlbABUYXJnZXRlZCBzZWN1cml0eSBsYWJlbCBkaWZmZXJzAEZyZWUgdmVyaWZpY2F0aW9uIHZhbHVlAENsb3NlIHZlcmlmaWNhdGlvbiBsYWJlbABDbG9zZSB2ZXJpZmljYXRpb24AeyJPcGVyYXRpb25zIjolZCwiUmVhZEJ5dGVzIjolbGx1LCJXcml0ZUJ5dGVzIjolbGx1LCJDb21taXRCeXRlcyI6JWxsdSwiRGlydHlDaHVua3MiOiVkfQoA/F8AAAAAAAAAAAAAfGEAAHxeAAAUYQAAAAAAAAAAAADUYgAAlF8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAh2EAAAAAAACUYQAAAAAAAJ5hAAAAAAAApWEAAAAAAACuYQAAAAAAALdhAAAAAAAAvmEAAAAAAADHYQAAAAAAANBhAAAAAAAA2WEAAAAAAADiYQAAAAAAAOthAAAAAAAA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');$temp=$path+'.'+[guid]::NewGuid().ToString('N')+'.tmp'
+        $bytes=[Convert]::FromBase64String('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KEmJw0iLRRhJicJMidFMidroSvv//0i4AAAAAAAAAADJw1VIieVIgexwCAAASIlNEEiNBUhBAABJicNIi0UQSYnCTInRTIna6Pc0AABIg/gAD4QFAAAA6RIAAABIjQUwQQAASYnCTInR6GXw//9IuAAAAAAAAAAASIlEJDC4AAAAAEiJRCQouAMAAABIiUQkIEi4AAAAAAAAAABJicG4AAAAAEmJwLgAAADASYnDSItFEEmJwkyJ0UyJ2uiMNAAASIkFdVYAAEiLBW5WAABIg/j/D4USAAAASI0F60AAAEmJwkyJ0ejp7///SI2F9Pf//0mJw0iLBUFWAABJicJMidFMidroSzQAAImF8Pf//4uF9Pf//0jB4CCLjfD3//9ICchIiQVLVgAAuAAAAABJicG4AAIAAEmJwEiNhQD+//9JicNIuAAAAAAAAAAASYnCTInRTIna6H7w//9IuAQAAAAAAAAASYnASI0FdkAAAEmJw0iNhQD+//9JicJMidFMidro1TMAAIP4AA+EEgAAAEiNBVNAAABJicJMidHoMe///0iNhQz+//9JicJMidHo/+7//0jB4AlIiQWFVQAASI2FFP7//0mJwkyJ0eji7v//SMHgCUiJBXBVAABIjYUs/v//SYnCTInR6Kbu//+JBaBVAABIjYUw/v//SYnCTInR6K3u//9IweAJSIkFS1UAAEiNhTj+//9JicJMidHokO7//0jB4AlIiQUmVQAASIsFF1UAAEiB+AACAAAPgigAAABIiwUDVQAASIH4AAAAAQ+HFAAAAIsFOFUAAIP4AA+EBQAAAOkSAAAASI0FhD8AAEmJwkyJ0ehX7v//SIsFwVQAAEiLDcJUAABIMdJI9/GLDf5UAABIAchIg+gBiw3xVAAASDHSSPfxiQXpVAAAiwXjVAAASLkIAAAAAAAAAEmJy0mJwkyJ0UyJ2uhMMgAASIkFxVQAALgAAgAASYnASI2FAPz//0mJw0i4AAAAAAAAAABJicJMidFMidroiPH//0iNhdb9//9JicJMidHoge3//0jB4AlIiQVGVAAASIsFP1QAAEiBwAAEAAC5AAQAAEmJyEiNjQD4//9JictJicJMidFMidroPfH//0iNhTj4//9JicJMidHoDu3//w+3wIH4U+8AAA+EEgAAAEiNBY8+AABJicJMidHoVO3//0iNhQT4//9JicJMidHoA+3//0iNjWD4//9JicpIiYXo9///TInR6Ors//+B4IAAAACD+AAPhBsAAABIjYVQ+f//SYnCTInR6Mns//9IweAg6Q8AAABIuAAAAAAAAAAA6QAAAACLjej3//9IAcFIjYUY+P//SYnCSImN4Pf//0yJ0eiP7P//SLkABAAAAAAAAEiJjdj3//9IicFIi4XY9///SNPgSIuN4Pf//0gPr8hIiQ03UwAASI2FYPj//0mJwkyJ0ehN7P//g+AEg/gAD4UmAAAASI2FOvj//0mJwkyJ0egH7P//D7fAg+ABg/gAD4QFAAAA6RIAAABIjQWOPQAASYnCTInR6Ejs//9IiwXaUgAASIHA//8AAEjB6BBIiQUIUwAASLgIAAAAAAAAAEmJw0iLBfRSAABJicJMidFMidroVjAAAEiJBddSAABIuPAAAAAAAAAASYnAuAAAAABJicNIjQUrUwAASYnCTInRTIna6C0wAABIuAe3K38AAAAASIkFDFMAAEiNBTw9AABIiQUGUwAASI0Fgfj//0iJBQBTAABIjQUR+f//SIkF+lIAAEiNBR75//9IiQX0UgAASI0FPPn//0iJBR5TAABIiQXnUgAASI0Fxvn//0iJBRFTAABIiQXaUgAASI0FUPr//0iJBdRSAABIjQVd+v//SIkFzlIAAEiLBTdSAABIg/gAD4Q7AAAASI0FyTwAAEmJwEiNBbs8AABJicNIiwUSUgAASYnCTInRTIna6CwvAABIiwX9UQAASYnCTInR6JIvAABIjQVbUQAASIlEJChIjQUvUgAASIlEJCC4AAAAAEmJwbgAAAAASYnAuAEAEgBJicNIjQVrPAAASYnCTInRTInaTIsdQ1AAAEH/00iNDWI8AABJictJicJMidFMidro+Or//0iLBYlRAABIg/gAD4Q7AAAASI0FXDwAAEmJwEiNBU48AABJicNIiwVkUQAASYnCTInRTIna6H4uAABIiwVPUQAASYnCTInR6OQuAABIiwWtUAAASYnCTInRTIsd2E8AAEH/00iNDSI8AABJictJicJMidFMidrofer//0iLBQ5RAABIg/gAD4Q7AAAASI0FEjwAAEmJwEiNBQQ8AABJicNIiwXpUAAASYnCTInRTIna6AMuAABIiwXUUAAASYnCTInR6GkuAADJw1VIieVIgexAAAAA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idFMidroEuP//0iNReBJicJMidFMix3pSAAAQf/TSI0N5zUAAEmJy0mJwkyJ0UyJ2ujm4v//6QUAAADpL/7//8nDuECCAADoQCYAAJBIiU0QSItFEEmJwkyJ0eiN+P//iYX8ff//SI2FAID//0mJw0iLRRBJicJMidFMidrozvj//4mF+H3//0iNhQB///9JicOLhfx9//9JicJMidFMidrogvn//0iNhQB///9JicJMidHopOH//w+3wIHgAPAAAIH4AEAAALgAAAAAD5TAiYX0ff//i4X0ff//g/gAD4QFAAAA6R0AAABIjYUaf///SYnCTInR6GHh//8Pt8CD6AHpBQAAALgAAAAAZomF8n3//w+3hfJ9//9miYUaf///uAAAAABIiUQkIIuF/H3//0mJwUiNhQCA//9JicCLhfh9//9JicNIiwXXRwAASYnCTInRTInaTIsdR0cAAEH/00iNDbg0AABJictJicJMidFMidropOH//w+3hfJ9//+D+AAPhAUAAADpVAEAAEiNhQB///9JicCLhfx9//9JicNIiwV9RwAASYnCTInRTInaTIsdDUcAAEH/00iNDXg0AABJictJicJMidFMidroSuH//0iNhQB///9JicNIiwVBRwAASYnCTInRTInaTIsdwUYAAEH/04P4AA+EcAAAAEi4//////////9IiUQkKEi4AAAAAAAAAABIiUQkIEi4AAAAAAAAAABJicFIjYUAf///SYnAi4X8ff//SYnDSIsF4EYAAEmJwkyJ0UyJ2kyLHWhGAABB/9NIjQ34MwAASYnLSYnCTInRTIna6K3g//9IuAAAAAAAAAAASYnCTInR6I8iAACJhRR///9IjYUAf///SYnDi4X8ff//SYnCTInRTIna6Nz3//+LhfR9//9JicG4/////0mJwIuF/H3//0mJw0iLBVtGAABJicJMidFMidpMix3TRQAAQf/T6R4AAABIjYUAf///SYnDi4X8ff//SYnCTInRTIna6IX3//+LhfR9//+D+AAPhG4AAABIjYUAfv//SYnDi4X4ff//SYnCTInRTIna6Pz2//9IjYUafv//SYnCTInR6B7f//8Pt8CD+AEPjhQAAAAPt4Uafv//SInBg8D/ZomFGn7//0iNhQB+//9JicOLhfh9//9JicJMidFMidroCPf//8nDuDCCAADoBCMAAJBIiU0QSIlVGEiLRRBIg8AISIsISIlN+EiNhfh///9JicNIi0X4SYnCTInRTIna6JT1//+JhfR+//9Ii0UQSIsID74BiYXkfv//SItFEEiDwBC5CgAAAEmJyEi5AAAAAAAAAABJictIiwhJicpMidFMidrojCMAAImF4H7//0iLRRBIg8AYuQoAAABJichIuQAAAAAAAAAASYnLSIsISYnKTInRTIna6FgjAACJhdx+//9Ii0UQSIPAILkKAAAASYnISLkAAAAAAAAAAEmJy0iLCEmJykyJ0UyJ2ugkIwAAiYXYfv//SItFEEiDwCi5CgAAAEmJyEi5AAAAAAAAAABJictIiwhJicpMidFMidro8CIAAImF1H7//4uF5H7//4P4RA+FRAEAAEiNhfB+//9IiUQkIEiLRfhJicG4AgAAAEmJwLgCAAAASYnDSIsFSUQAAEmJwkyJ0UyJ2kyLHXlDAABB/9NIg/gAD4T4AAAASI2F+H///0mJwbgAAAAASYnAi4X0fv//SYnDSIsFCkQAAEmJwkyJ0UyJ2kyLHVpDAABB/9NIiYXofv//SIuF6H7//0iD+AAPhHcAAACLhfR+//9JicNIiwXPQwAASYnCTInRTInaTIsdJ0MAAEH/00iNDfowAABJictJicJMidFMidronN3//0iNhfh///9JicG4AAAAAEmJwIuF9H7//0mJw0iLBYJDAABJicJMidFMidpMix3SQgAAQf/TSImF6H7//0iNBb4wAABJicNIi4Xofv//SYnCTInRTIna6EHd//9Ii0X4SYnCTInR6APz//+JhfB+///pFAkAAIuF5H7//4P4TA+FdwAAAEiLRRBIg8AwSIsISIlMJCBIjYX4f///SYnBuAAAAABJicCLhfR+//9JicNIiwXuQgAASYnCTInRTInaTIsdhkIAAEH/00iNDUYwAABJictJicJMidFMidrou9z//0iLRfhJicJMidHoffL//4mF8H7//+mOCAAASI2F8H7//0iJRCQgSLgAAAAAAAAAAEmJwbiAgQAASYnAi4X0fv//SYnDSIsFeEIAAEmJwkyJ0UyJ2kyLHdhBAABB/9NIjQ3fLwAASYnLSYnCTInRTIna6EXc//+4AQAAAEiJRCQgi4Xwfv//SYnBSI2F+H///0mJwIuF9H7//0mJw0iLBSBCAABJicJMidFMidpMix2IQQAAQf/TSImF6H7//0iLheh+//9Ig/gAD4SCAAAAi4X0fv//SYnDSIsF5UEAAEmJwkyJ0UyJ2kyLHT1BAABB/9NIjQ1eLwAASYnLSYnCTInRTIna6LLb//+4AQAAAEiJRCQgi4Xwfv//SYnBSI2F+H///0mJwIuF9H7//0mJw0iLBY1BAABJicJMidFMidpMix31QAAAQf/TSImF6H7//0iNBRIvAABJicNIi4Xofv//SYnCTInRTIna6Ezb//+4AAAAAEmJwbgBAAAASYnAi4Xwfv//SYnDSIsFNEEAAEmJwkyJ0UyJ2kyLHaxAAABB/9NIuAABAAAAAAAASYnAuAAAAABJicNIjYX4fv//SYnCTInRTIna6OceAAC4gIEAAGaJhfh+//+4AQAAAGaJhRJ///+4AAAIAImFGH///7gK8wAAZomFIH///7gEAAAAZomFJH///0iNhfh+//9JicCLhfB+//9JicNIiwWiQAAASYnCTInRTInaTIsd6j8AAEH/00iNDUAuAABJictJicJMidFMidrob9r//0i4AAAAAAAAAABIiYWofv//uCAAAACJhTB+//+LRRiD+AkPhbkAAABIi0UQSIPAOEiLCEmJykyJ0eiJHgAASIP4QA+FmQAAAEiLRRBIg8A4SI0N8i0AAEmJy0iLCEmJykyJ0UyJ2uh8HgAASIP4QA+FbAAAAEiLRRBIg8BASIsID74Bg/gAD4RVAAAASItFEEiDwEBIjQ3FLQAASYnLSIsISYnKTInRTIna6DgeAABIi00QSIPBQEiLEUmJ0kiJhSB+//9MidHo+x0AAEiLjSB+//9IOcEPhQUAAADpEgAAAEiNBYMtAABJicJMidHoI9n//0iLRRBIg8BAuQoAAABJichIuQAAAAAAAAAASYnLSIsISYnKTInRTIna6M4dAABIiYWgfv//SItFEEiDwDBIuQAAAAAAAAAASIlMJDC5AAAACEiJTCQouQMAAABIiUwkIEi5AAAAAAAAAABJicm5AQAAAEmJyLkAAACASYnLSIsISYnKTInRTIna6A4dAABIiYXAfv//SIuFwH7//0iD+P8PhRIAAABIjQXyLAAASYnCTInR6GvY//+4AAAAAEmJwkyJ0eg8HQAASI2FHH7//0mJw0iLhcB+//9JicJMidFMidrovRwAAImFGH7//4uFGH7//4P4/w+FIAAAAOgzHAAAg/gAD4QSAAAASI0FrywAAEmJwkyJ0egH2P//i4Ucfv//SMHgIIuNGH7//0gJyEiJhbB+//9Ii4Wwfv//SIuNoH7//0g5yA+EEgAAAEiNBYIsAABJicJMidHoxNf//0iNhbh+//9IiUQkILgAAAAASYnBSLgAAAAAAAAAAEmJwLgMgAAASYnDSIsFjT4AAEmJwkyJ0UyJ2kyLHY0+AABB/9OD+AAPhAUAAADpEgAAAEiNBUgsAABJicJMidHoYdf//0iNhch+//9JicG4AQAAAEmJwIuF8H7//0mJw0iLBaA9AABJicJMidFMidpMix1APQAAQf/TSI0NFiwAAEmJy0mJwkyJ0UyJ2uht1///6MrX//9IuAAAAAAAAAAASIlEJCBIjYWcfv//SYnBuAAAEABJicBIiwUQPgAASYnDSIuFwH7//0mJwkyJ0UyJ2ugQGwAAg/gAD4QFAAAA6RIAAABIjQXFKwAASYnCTInR6K/W//+LhZx+//+D+AAPhAUAAADpBQAAAOkPAQAAuAAAAABJicGLhZx+//9JicBIiwWnPQAASYnDSIuFuH7//0mJwkyJ0UyJ2kyLHXU9AABB/9OD+AAPhAUAAADpEgAAAEiNBW4rAABJicJMidHoQdb//4uFnH7//0iLjah+//9IAcFIiY2ofv//SIuFqH7//0iLjaB+//9IOcgPhhIAAABIjQVCKwAASYnCTInR6AHW//9IjYWYfv//SYnBi4Wcfv//SYnASIsFED0AAEmJw0iLhch+//9JicJMidFMidpMix3mOwAAQf/TSI0NGSsAAEmJy0mJwkyJ0UyJ2ugL1v//i4WYfv//i42cfv//OcgPhBIAAABIjQUEKwAASYnCTInR6IzV///pc/7//0iLhah+//9Ii42gfv//SDnID4VdAAAAuAAAAABIiUQkIEiNhTB+//9JicFIjYV4fv//SYnAuAIAAABJicNIi4W4fv//SYnCTInRTInaTIsdTDwAAEH/04P4AA+EFAAAAIuFMH7//4P4IA+FBQAAAOkSAAAASI0FjioAAEmJwkyJ0egB1f//uAAAAACJhSx+//+LhSx+//+D+CAPjWIAAADpFAAAAIuFLH7//0iJwYPAAYmFLH7//+vYi4Usfv//weABSGPASI2NN37//0gBwYuFLH7//0hjwEiNlXh+//9IAcIPtgJJicBIjQU1KgAASYnDSYnKTInRTIna6HAZAADro7gAAAAAiIV3fv//SItFEEiDwDhIiwhJictIjYU3fv//SYnCTInRTIna6EgZAACD+AAPhBIAAABIjQXpKQAASYnCTInR6DzU//9Ii4W4fv//SYnCTInRTIsdSTsAAEH/00iLhcB+//9JicJMidHoDBkAAEiLhch+//9JicJMidFMix0gOgAAQf/TSI0NwSkAAEmJy0mJwkyJ0UyJ2ug91P//iwUXOwAASInBg8ABiQULOwAASIsF/DoAAEiLjah+//9IAchIiQXrOgAASI2F+H7//0mJw4uF8H7//0mJwkyJ0UyJ2ugB6///i4Xkfv//g/hEuAAAAAAPlMCD+AAPhAUAAADpMwAAAIuF5H7//4P4TLgAAAAAD5TAg/gAD4QFAAAA6QoAAAC4AIAAAOkFAAAAuACgAADpBQAAALgAQAAAi43gfv//CcGB4f//AABmiY34fv//i4Xcfv//geD//wAAZomF+n7//4uF3H7//8HoEIHg//8AAGaJhXB///+Lhdh+//+B4P//AABmiYUQf///i4XYfv//wegQgeD//wAAZomFcn///4uF1H7//4mFCH///0iNhfh+//9JicOLhfB+//9JicJMidFMidroder//0iLRfhJicOLhfB+//9JicJMidFMidroFe7//8nDuHCBAADoVhYAAJBIiU0QSIlVGItFEIP4BQ+EKwAAAOh8FgAASIPAYEiNDU8oAABJictJicJMidFMidrocBYAALgCAAAA6ZsUAABIi0UYSIPAGEiLCEmJyEiNBWAoAABJicNIjYUAgP//SYnCTInRTIna6AkXAABIjQVKKAAASYnDSI2FAID//0mJwkyJ0UyJ2ugCFwAASIkF6zgAAEiLBeQ4AABIg/gAD4Q7AAAASI0FGigAAEmJwEiNBQwoAABJicNIiwW/OAAASYnCTInRTIna6NkVAABIiwWqOAAASYnCTInR6D8WAABIjQX0JwAASYnCTInR6KUWAABIiYX4f///SIuF+H///0iD+AAPhAUAAADpEgAAAEiNBdInAABJicJMidHobdH//0iNBeEnAABJicNIi4X4f///SYnCTInRTIna6F8WAABIiQVIOAAASI0F0CcAAEmJw0iLhfh///9JicJMidFMidroORYAAEiJBSo4AABIjQW6JwAASYnDSIuF+H///0mJwkyJ0UyJ2ugTFgAASIkFDDgAAEiNBaInAABJicNIi4X4f///SYnCTInRTIna6O0VAABIiQXuNwAASI0FjicAAEmJw0iLhfh///9JicJMidFMidroxxUAAEiJBdA3AABIiwWpNwAASIP4AA+EmAAAAEiLBaA3AABIg/gAD4SHAAAASIsFlzcAAEiD+AAPhHYAAABIiwWONwAASIP4AA+EZQAAAEiLBYU3AABIg/gAD4RUAAAAuAAAAPBIiUQkILgYAAAASYnBSLgAAAAAAAAAAEmJwEi4AAAAAAAAAABJicNIjQUgNwAASYnCTInRTInaTIsdGDcAAEH/04P4AA+EBQAAAOkSAAAASI0F0CYAAEmJwkyJ0ej0z///SLgAABAAAAAAAEmJwkyJ0ehAFAAASIkFATcAAEiLBfo2AABIg/gAD4QFAAAA6RIAAABIjQWqJgAASYnCTInR6LDP//9IjQWuJgAASYnCTInR6LcUAABIjQ2pJgAASYnLSYnCTInRTIna6JcUAABIi00YSIPBCEiLEUmJ0kiJhfB///9MidFMi53wf///Qf/TSI0FgCYAAEmJwkyJ0ehbFAAASImF6H///0iLheh///9Ig/gAD4QFAAAA6RIAAABIjQVdJgAASYnCTInR6CPP//9IjQVXJgAASYnDSIuF6H///0mJwkyJ0UyJ2ugVFAAASImF4H///0yLneB///9B/9NIjQU3JgAASYnCTInR6OoTAABIiYXYf///SIuF2H///0iD+AAPhAUAAADpEgAAAEiNBRgmAABJicJMidHoss7//0iNBRImAABJicNIi4XYf///SYnCTInRTIna6KQTAABIiQUVNAAASIsFDjQAAEiD+AAPhAUAAADpEgAAAEiNBeIlAABJicJMidHoZM7//0iNBfQlAABJicNIi4XYf///SYnCTInRTIna6FYTAABIiQXPMwAASIsFyDMAAEiD+AAPhAUAAADpEgAAAEiNBcUlAABJicJMidHoFs7//0iNBdglAABJicNIi4XYf///SYnCTInRTIna6AgTAABIiQWJMwAASIsFgjMAAEiD+AAPhAUAAADpEgAAAEiNBbAlAABJicJMidHoyM3//0iNBcolAABJicNIi4XYf///SYnCTInRTIna6LoSAABIiQVDMwAASIsFPDMAAEiD+AAPhAUAAADpEgAAAEiNBZslAABJicJMidHoes3//0iNBa4lAABJicNIi4XYf///SYnCTInRTIna6GwSAABIiQX9MgAASIsF9jIAAEiD+AAPhAUAAADpEgAAAEiNBYklAABJicJMidHoLM3//0iNBaYlAABJicNIi4XYf///SYnCTInRTIna6B4SAABIiQW3MgAASIsFsDIAAEiD+AAPhAUAAADpEgAAAEiNBYIlAABJicJMidHo3sz//0iNBaAlAABJicNIi4XYf///SYnCTInRTIna6NARAABIiQVxMgAASIsFajIAAEiD+AAPhAUAAADpEgAAAEiNBXslAABJicJMidHokMz//0iNBZglAABJicNIi4XYf///SYnCTInRTIna6IIRAABIiQUrMgAASIsFJDIAAEiD+AAPhAUAAADpEgAAAEiNBWklAABJicJMidHoQsz//0iNBXwlAABJicNIi4XYf///SYnCTInRTIna6DQRAABIiQXlMQAASIsF3jEAAEiD+AAPhAUAAADpEgAAAEiNBVIlAABJicJMidHo9Mv//0iNBWolAABJicNIi4XYf///SYnCTInRTIna6OYQAABIiQWfMQAASIsFmDEAAEiD+AAPhAUAAADpEgAAAEiNBT8lAABJicJMidHopsv//0iNBVYlAABJicNIi4XYf///SYnCTInRTIna6JgQAABIiQVZMQAASIsFUjEAAEiD+AAPhAUAAADpEgAAAEiNBSYlAABJicJMidHoWMv//0iNBTglAABJicNIi4XYf///SYnCTInRTIna6EoQAABIiQUTMQAASIsFDDEAAEiD+AAPhAUAAADpEgAAAEiNBQolAABJicJMidHoCsv//0iNBR4lAABJicNIi4XYf///SYnCTInRTIna6PwPAABIiQXNMAAASIsFxjAAAEiD+AAPhAUAAADpEgAAAEiNBfwkAABJicJMidHovMr//0iNBRwlAABJicNIi4XYf///SYnCTInRTIna6K4PAABIiQWHMAAASIsFgDAAAEiD+AAPhAUAAADpEgAAAEiNBf8kAABJicJMidHobsr//0iNBSQlAABJicNIi4XYf///SYnCTInRTIna6GAPAABIiQVBMAAASIsFOjAAAEiD+AAPhAUAAADpEgAAAEiNBfUkAABJicJMidHoIMr//0iNBQglAABJicNIi4XYf///SYnCTInRTIna6BIPAABIiQX7LwAASIsF9C8AAEiD+AAPhAUAAADpEgAAAEiNBeEkAABJicJMidHo0sn//0iNBfwkAABJicNIi4XYf///SYnCTInRTIna6MQOAABIiQW1LwAASIsFri8AAEiD+AAPhAUAAADpEgAAAEiNBc8kAABJicJMidHohMn//0iNBeQkAABJicNIi4XYf///SYnCTInRTIna6HYOAABIiQVvLwAASIsFaC8AAEiD+AAPhAUAAADpEgAAAEiNBbkkAABJicJMidHoNsn//0iNBdAkAABJicNIi4XYf///SYnCTInRTIna6CgOAABIiQUpLwAASIsFIi8AAEiD+AAPhAUAAADpEgAAAEiNBaYkAABJicJMidHo6Mj//0iNBb4kAABJicNIi4XYf///SYnCTInRTIna6NoNAABIiQXjLgAASIsF3C4AAEiD+AAPhAUAAADpEgAAAEiNBZQkAABJicJMidHomsj//0iNBawkAABJicNIi4XYf///SYnCTInRTIna6IwNAABIiQWdLgAASIsFli4AAEiD+AAPhAUAAADpEgAAAEiNBYMkAABJicJMidHoTMj//0iNBZwkAABJicNIi4XYf///SYnCTInRTIna6D4NAABIiQVXLgAASIsFUC4AAEiD+AAPhAUAAADpEgAAAEiNBXMkAABJicJMidHo/sf//0iNBYwkAABJicNIi4XYf///SYnCTInRTIna6PAMAABIiQURLgAASIsFCi4AAEiD+AAPhAUAAADpEgAAAEiNBWQkAABJicJMidHosMf//0iNBX4kAABJicNIi4XYf///SYnCTInRTIna6KIMAABIiQXLLQAASIsFxC0AAEiD+AAPhAUAAADpEgAAAEiNBVYkAABJicJMidHoYsf//0iNBXAkAABJicNIi4XYf///SYnCTInRTIna6FQMAABIiQWFLQAASIsFfi0AAEiD+AAPhAUAAADpEgAAAEiNBUUkAABJicJMidHoFMf//0iNBVwkAABJicNIi4XYf///SYnCTInRTIna6AYMAABIiQU/LQAASIsFOC0AAEiD+AAPhAUAAADpEgAAAEiNBTEkAABJicJMidHoxsb//0iNBUgkAABJicNIi4XYf///SYnCTInRTIna6LgLAABIiQX5LAAASIsF8iwAAEiD+AAPhAUAAADpEgAAAEiNBRwkAABJicJMidHoeMb//0iLBWItAABIg/gAD4Q7AAAASI0FJSQAAEmJwEiNBRckAABJicNIiwU9LQAASYnCTInRTIna6FcKAABIiwUoLQAASYnCTInR6L0KAABIi0UYSIPAIEiLCEiJDQMtAABIi0UYSIPAEEiLCEmJykyJ0ehT1f//SItFGEiDwBhIjQ3QIwAASYnLSIsISYnKTInRTIna6OIKAABIiYXQf///SIuF0H///0iD+AAPhAUAAADpEgAAAEiNBZsjAABJicJMidHossX//0i4AAAEAAAAAABJicJMidHo/gkAAEiJhch///+4AAAAAImFxH///0iLhdB///9JicC4AAAEAEmJw0iLhch///9JicJMidFMidrohQoAAEiD+AAPhG4CAADoEMb//7gAAAAAiYVkf///SI0FNSMAAEmJw0iLhch///9JicJMidFMidroVAoAAEiLjch///9IAcG4AAAAAIgBSI0FCCMAAEmJw0iLhch///9JicJMidFMidroLAoAAEiJhWh///9Ii4Vof///SIP4AA+EZwAAAIuFZH///4P4Cg+NWAAAAIuFZH///0iJwYPAAYmFZH///0hjyUjB4QNIjYVwf///SAHISIuNaH///0iJCEiNBZciAABJicNIuAAAAAAAAAAASYnCTInRTIna6LYJAABIiYVof///64iLhWR///+D+AAPhAUAAADpBQAAAOnY/v//i4XEf///uWQAAACZ9/mD+gAPhXQAAACLhcR///9JicBIjQU1IgAASYnDSI2FAH///0mJwkyJ0UyJ2ugNCQAASIsFDisAAEiD+AAPhDsAAABIjYUAf///SYnASI0FCCIAAEmJw0iLBekqAABJicJMidFMidroAwgAAEiLBdQqAABJicJMidHoaQgAAEiLhXB///8PvgiD+VMPhTgAAACLhWR///+D+AIPhBIAAABIjQW5IQAASYnCTInR6KTD//9Ii4V4f///SYnCTInR6K/b///pigAAAEiLhXB///8PvgiD+VIPhTgAAACLhWR///+D+AIPhBIAAABIjQWMIQAASYnCTInR6FnD//9Ii4V4f///SYnCTInR6Mbg///pPwAAAIuFZH///4P4Bg+NEgAAAEiNBWshAABJicJMidHoIcP//4uFZH///0mJw0iNhXB///9JicJMidFMidrovuP//4uFxH///0iJwYPAAYmFxH///+lh/f//SIuF0H///0mJwkyJ0egTCAAASIsFNCkAAEmJwkyJ0UyLHVcoAABB/9NIjQ0QIQAASYnLSYnCTInRTIna6ATD//9IuAAAAAAAAAAASIkF+ygAAEi4AAAAAAAAAABIiYX4fv//SIuF+H7//0iLDVQpAABIOcgPg0UBAADpFwAAAEiLhfh+//9IicFIg8ABSImF+H7//+vNSIuF+H7//0jB4ANIiw0VKQAASAHBSIsBSIP4AA+EAgEAAOjqwv//SIuF+H7//0jB4BBIiw22KAAASCnBSIH5AAABALgAAAAAD5LAg/gAD4QaAAAASIuF+H7//0jB4BBIiw2JKAAASCnB6QoAAAC4AAABAOkDAAAASInIiYX0fv//SIuF+H7//0jB4BBIiw1UKAAASAHBSIuF+H7//0jB4ANIixV/KAAASAHCi4X0fv//SYnASIsCSYnDSYnKTInRTIna6I/I//+LhfR+//9Iiw06KAAASAHBSIkNMCgAAEiLhfh+//9IweADSIsNNigAAEgBwUiLAUmJwkyJ0eitBQAASIuF+H7//0jB4ANIiw0TKAAASAHBSLgAAAAAAAAAAEiJAenA/v//SIsFjycAAEmJwkyJ0ehcBgAAg/gAD4QFAAAA6RIAAABIjQVyHwAASYnCTInR6PvA//9IjQVVJwAASIlEJChIjQUpKAAASIlEJCC4AAAAAEmJwbgAAAAASYnAuAAAEgBJicNIjQVCHwAASYnCTInRTInaTIsdPSYAAEH/00iNDT4fAABJictJicJMidFMidro8sD//0i4AAAAAAAAAABIiYX4fv//iwV7KQAASGPASIuN+H7//0g5wQ+DFwIAAOkXAAAASIuF+H7//0iJwUiDwAFIiYX4fv//68tIi4X4fv//SLkQBAAAAAAAAEgPr8FIiw0oKQAASAHBSYnKTInR6FPW//+JhdR+//9IjYXofv//SYnAi4XUfv//SYnDSIsFaiYAAEmJwkyJ0UyJ2kyLHSImAABB/9NIjQ2bHgAASYnLSYnCTInRTIna6DfA//9Ii4Xofv//SYnCTInRTIsd+yUAAEH/00iNDX4eAABJictJicJMidFMidroCMD//0iNhdh+//9JicFIjYXgfv//SYnASI0FZB4AAEmJw0iLheh+//9JicJMidFMidpMix3DJQAAQf/TSI0NUR4AAEmJy0mJwkyJ0UyJ2ui4v///SIuF+H7//0i5EAQAAAAAAABID6/BSIsNNCgAAEgBwUiBwQgEAABIi4XYfv//SIsRSDnQD4VZAAAASIuF+H7//0i5EAQAAAAAAABID6/BSIsN+ycAAEgBwUiBwQAEAABIi4XYfv//SYnASIsBSYnDSIuF4H7//0mJwkyJ0UyJ2uhkAwAAg/gAD4UFAAAA6RIAAABIjQW7HQAASYnCTInR6Lu+//9IjYXgfv//SYnCTInRTIsdACUAAEH/00iNDbIdAABJictJicJMidFMidro5b7//0iNheh+//9JicJMidFMix25JAAAQf/TSI0Nmx0AAEmJy0mJwkyJ0UyJ2ui2vv//6e79//9IiwWyJAAASYnCTInRTIsd1SMAAEH/00iNDYAdAABJictJicJMidFMidrogr7//0iLBYskAABJicJMidHoEAMAAEiLBUElAABIiUQkOIsFPiUAAEiJRCQwiwXbJAAASIlEJChIiwWnJAAASIlEJCBIiwWTJAAASYnBSIsFgSQAAEmJwIuFxH///0mJw0iNBR4dAABJicJMidFMidroAAMAALgAAAAAycNVSInlSIHsIAAAAEiJTRBIi0UQSYnCTInR6OMCAADJwwBVSInlSIHsUAAAALgAAAAAiUX8uAEAAABJicJMidHoxQIAALgAAAMASYnDuAAAAQBJicJMidFMidrosgIAAEiLBWceAABIiw1oHgAASIsVaR4AAEiJRfBIjUX8SIlEJCCLBSomAABJicFJidBJictIi0XwSYnCTInRTIna6HcCAABIiwUkHgAASIsNJR4AAEiLFSYeAABIiUXoSIsCSYnASIsBSYnDSItF6IsASYnCTInRTIna6D7q//9JicJMidHo6wAAAMnDAAEEAgUEAwFQVUiJ5UiB7DAAAABIiU0QSIlVGEiLBcIdAACLTRCJCEiLBb4dAABIi00YSIkIuAAAAwBJicO4AAABAEmJwkyJ0UyJ2ujYAQAASIsFjR0AAEiLDY4dAABIixWPHQAASIlF+EiLAkmJwEiLAUmJw0iLRfiLAEmJwkyJ0UyJ2uin6f//ycMAAAAAAEiHLCRVSI1sJAhRSInpSGPASIHpABAAAEiFAUgtABAAAEg9ABAAAH3oSCnBSIUBSIngSInMSIsI/2AISInowwD/JRYcAAAAAP8lLh0AAAAA/yUOHAAAAAD/JQ4cAAAAAP8lHh0AAAAA/yUeHQAAAAD/JR4dAAAAAP8lHh0AAAAA/yXuGwAAAAD/Je4bAAAAAP8l7hsAAAAA/yXuGwAAAAD/Je4bAAAAAP8l7hsAAAAA/yXuHAAAAAD/Je4cAAAAAP8l3hsAAAAA/yXeGwAAAAD/Jd4bAAAAAP8l3hsAAAAA/yXeGwAAAAD/Jd4bAAAAAP8l3hsAAAAA/yXeGwAAAAD/Jd4bAAAAAP8l3hsAAAAA/yXeGwAAAAD/JZYcAAAAAP8l1hsAAAAA/yXWGwAAAAD/JYYcAAAAAP8lzhsAAAAA/yV+HAAAAAD/JX4cAAAAAP8lfhwAAAAA/yW2GwAAAAD/JbYbAAAAAP8lthsAAAAA/yW2GwAAAAD/JV4cAAAAAP8lrhsAAAAA/yWuGwAAAAD/Ja4bAAAAAP8lrhsAAAAA/yXGGwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAARkFJTDogJXMgKFdpbmRvd3MgJWx1KQoARkFJTDogJXMgKGV4dDJmcyAlbGxkKQoAVGFyZ2V0ZWQgcmVzdG9yYXRpb24gc3RvcHBlZDsgdGhlIHN0YWdpbmcgY29weSByZW1haW5zIGluY29tcGxldGUARGlzayBzZWVrAERpc2sgd3JpdGUARGlzayByZWFkAEdyYWluIGRpcmVjdG9yeSByYW5nZQBWTURLIHJlYWQgcmFuZ2UAVk1ESyB0b28gbGFyZ2UAUGFydGl0aW9uIHJlYWQgcmFuZ2UAUGFydGl0aW9uIHdyaXRlIHJhbmdlAERpcnR5IGNhY2hlIGxpbWl0AHNlc3Npb24tcmVjb3ZlcnkALnNlc3Npb24tcmVjb3ZlcnktAE9ubHkgb3duZWQgc2Vzc2lvbi1yZWNvdmVyeSBzdGFnaW5nIGNvcGllcyBhcmUgYWxsb3dlZABPcGVuIHRhcmdldGVkIHN0YWdpbmcgZGlzawBLRE1WAFZNREsgbWFnaWMAVk1ESyBnZW9tZXRyeQBleHQ0IG1hZ2ljAFRlbXBsYXRlIG5lZWRzIGpvdXJuYWwvb3JwaGFuIHJlY292ZXJ5IGJlZm9yZSBkaXJlY3QgZWRpdGluZwBsYXVuY2hlci1zZXNzaW9uLWVkaXRvcgAlcwoAT3BlbmluZyBleHQ0AHNlc3Npb24tcmVjb3ZlcnkAT3BlbiBleHQ0IHRocm91Z2ggVk1ESyBhZGFwdGVyACVzCgBSZWFkaW5nIGFsbG9jYXRpb24gbWFwcwBSZWFkIGFsbG9jYXRpb24gbWFwcwAlcwoARGlzayBvcGVuAFBhdGggbWlzc2luZyBwYXJlbnQALwBSZWFkIGlub2RlAFdyaXRlIGlub2RlAE1pc3NpbmcgbGFiZWwgYW5jZXN0b3IALwBUYXJnZXRlZCBzZWN1cml0eS1sYWJlbCBsaW1pdABBbGxvY2F0ZSB0YXJnZXRlZCBsYWJlbHMAT3BlbiBzZWN1cml0eSBsYWJlbABSZWFkIHNlY3VyaXR5IGxhYmVsAHNlY3VyaXR5LnNlbGludXgAR2V0IHNlY3VyaXR5IGxhYmVsAENsb3NlIHNlY3VyaXR5IGxhYmVsAE9wZW4gdGFyZ2V0IGxhYmVscwBSZWFkIHRhcmdldCBsYWJlbHMAc2VjdXJpdHkuc2VsaW51eABTZXQgdGFyZ2V0IGxhYmVsAFdyaXRlIHRhcmdldCBsYWJlbABDbG9zZSB0YXJnZXQgbGFiZWwAVW5saW5rIG9sZCB0ZW1wbGF0ZSBlbnRyeQBGcmVlIG9sZCBleHRlbmRlZCBhdHRyaWJ1dGVzAFJlbGVhc2Ugb2xkIGJsb2NrcwBFeHBhbmQgcGFyZW50IGRpcmVjdG9yeQBDcmVhdGUgYXBwIGRpcmVjdG9yeQBDcmVhdGUgc3ltbGluawBBbGxvY2F0ZSBhcHAgZmlsZQBFeHBhbmQgZmlsZSBwYXJlbnQATGluayBuZXcgYXBwIGZpbGUASW5pdGlhbGl6ZSBhcHAgZmlsZSBpbm9kZQAwMTIzNDU2Nzg5YWJjZGVmQUJDREVGADAxMjM0NTY3ODkATWlzc2luZyBvciBtYWxmb3JtZWQgc291cmNlIGZpbGUgcHJvb2YAT3BlbiBwcmVwYXJlZCBhcHAgZmlsZSByZWFkLW9ubHkAUmVhZCBiYWNrdXAgZmlsZSBzaXplAEJhY2t1cCBmaWxlIGxlbmd0aCBkaWZmZXJzIGZyb20gbWFuaWZlc3QAQ3JlYXRlIGlucHV0IFNIQS0yNTYAT3BlbiBkZXN0aW5hdGlvbiBhcHAgZmlsZQBSZWFkIHByZXBhcmVkIGFwcCBmaWxlAEhhc2ggaW5wdXQgYXBwIGRhdGEAQmFja3VwIGZpbGUgZ3JldyBkdXJpbmcgcmVzdG9yZQBXcml0ZSBhcHAgZmlsZSBjb250ZW50AFNob3J0IGFwcCBmaWxlIHdyaXRlAEluY29tcGxldGUgaW5wdXQgZmlsZSBoYXNoACUwMlgAQmFja3VwIGZpbGUgU0hBLTI1NiBkaWZmZXJzIGZyb20gbWFuaWZlc3QAQ2xvc2UgZGVzdGluYXRpb24gYXBwIGZpbGUAdXNhZ2U6IHNlc3Npb24tZWRpdG9yLmV4ZSB0b29scyBzdGFnZWQudm1kayBvcGVyYXRpb25zIHN0b3BmaWxlCgAlcy50cmFjZQB3YgAlcwoAU3RhcnRpbmcgbmF0aXZlIGhvc3QAYWR2YXBpMzIuZGxsAExvYWQgaW5wdXQgdmVyaWZpY2F0aW9uIHByb3ZpZGVyAENyeXB0QWNxdWlyZUNvbnRleHRBAENyeXB0Q3JlYXRlSGFzaABDcnlwdEhhc2hEYXRhAENyeXB0R2V0SGFzaFBhcmFtAENyeXB0RGVzdHJveUhhc2gASW5pdGlhbGl6ZSBpbnB1dCB2ZXJpZmljYXRpb24AQWxsb2NhdGUgaW5wdXQgYnVmZmVyAGtlcm5lbDMyLmRsbABTZXREbGxEaXJlY3RvcnlBAGN5Z3dpbjEuZGxsAExvYWQgQ3lnd2luAGN5Z3dpbl9kbGxfaW5pdABjeWdleHQyZnMtMi5kbGwATG9hZCBleHQyZnMAZXh0MmZzX29wZW4ATWlzc2luZyBuYXRpdmUgZnVuY3Rpb24gZXh0MmZzX29wZW4AZXh0MmZzX2Nsb3NlAE1pc3NpbmcgbmF0aXZlIGZ1bmN0aW9uIGV4dDJmc19jbG9zZQBleHQyZnNfcmVhZF9iaXRtYXBzAE1pc3NpbmcgbmF0aXZlIGZ1bmN0aW9uIGV4dDJmc19yZWFkX2JpdG1hcHMAZXh0MmZzX25hbWVpAE1pc3NpbmcgbmF0aXZlIGZ1bmN0aW9uIGV4dDJmc19uYW1laQBleHQyZnNfcmVhZF9pbm9kZV9mdWxsAE1pc3NpbmcgbmF0aXZlIGZ1bmN0aW9uIGV4dDJmc19yZWFkX2lub2RlX2Z1bGwAZXh0MmZzX3dyaXRlX2lub2RlX2Z1bGwATWlzc2luZyBuYXRpdmUgZnVuY3Rpb24gZXh0MmZzX3dyaXRlX2lub2RlX2Z1bGwAZXh0MmZzX3dyaXRlX25ld19pbm9kZQBNaXNzaW5nIG5hdGl2ZSBmdW5jdGlvbiBleHQyZnNfd3JpdGVfbmV3X2lub2RlAGV4dDJmc19ta2RpcgBNaXNzaW5nIG5hdGl2ZSBmdW5jdGlvbiBleHQyZnNfbWtkaXIAZXh0MmZzX2V4cGFuZF9kaXIATWlzc2luZyBuYXRpdmUgZnVuY3Rpb24gZXh0MmZzX2V4cGFuZF9kaXIAZXh0MmZzX25ld19pbm9kZQBNaXNzaW5nIG5hdGl2ZSBmdW5jdGlvbiBleHQyZnNfbmV3X2lub2RlAGV4dDJmc19saW5rAE1pc3NpbmcgbmF0aXZlIGZ1bmN0aW9uIGV4dDJmc19saW5rAGV4dDJmc191bmxpbmsATWlzc2luZyBuYXRpdmUgZnVuY3Rpb24gZXh0MmZzX3VubGluawBleHQyZnNfaW5vZGVfYWxsb2Nfc3RhdHMyAE1pc3NpbmcgbmF0aXZlIGZ1bmN0aW9uIGV4dDJmc19pbm9kZV9hbGxvY19zdGF0czIAZXh0MmZzX2lub2RlX2hhc192YWxpZF9ibG9ja3MyAE1pc3NpbmcgbmF0aXZlIGZ1bmN0aW9uIGV4dDJmc19pbm9kZV9oYXNfdmFsaWRfYmxvY2tzMgBleHQyZnNfcHVuY2gATWlzc2luZyBuYXRpdmUgZnVuY3Rpb24gZXh0MmZzX3B1bmNoAGV4dDJmc19mcmVlX2V4dF9hdHRyAE1pc3NpbmcgbmF0aXZlIGZ1bmN0aW9uIGV4dDJmc19mcmVlX2V4dF9hdHRyAGV4dDJmc19zeW1saW5rAE1pc3NpbmcgbmF0aXZlIGZ1bmN0aW9uIGV4dDJmc19zeW1saW5rAGV4dDJmc19maWxlX29wZW4ATWlzc2luZyBuYXRpdmUgZnVuY3Rpb24gZXh0MmZzX2ZpbGVfb3BlbgBleHQyZnNfZmlsZV93cml0ZQBNaXNzaW5nIG5hdGl2ZSBmdW5jdGlvbiBleHQyZnNfZmlsZV93cml0ZQBleHQyZnNfZmlsZV9jbG9zZQBNaXNzaW5nIG5hdGl2ZSBmdW5jdGlvbiBleHQyZnNfZmlsZV9jbG9zZQBleHQyZnNfeGF0dHJzX29wZW4ATWlzc2luZyBuYXRpdmUgZnVuY3Rpb24gZXh0MmZzX3hhdHRyc19vcGVuAGV4dDJmc194YXR0cnNfcmVhZABNaXNzaW5nIG5hdGl2ZSBmdW5jdGlvbiBleHQyZnNfeGF0dHJzX3JlYWQAZXh0MmZzX3hhdHRyc193cml0ZQBNaXNzaW5nIG5hdGl2ZSBmdW5jdGlvbiBleHQyZnNfeGF0dHJzX3dyaXRlAGV4dDJmc194YXR0cnNfY2xvc2UATWlzc2luZyBuYXRpdmUgZnVuY3Rpb24gZXh0MmZzX3hhdHRyc19jbG9zZQBleHQyZnNfeGF0dHJfZ2V0AE1pc3NpbmcgbmF0aXZlIGZ1bmN0aW9uIGV4dDJmc194YXR0cl9nZXQAZXh0MmZzX3hhdHRyX3NldABNaXNzaW5nIG5hdGl2ZSBmdW5jdGlvbiBleHQyZnNfeGF0dHJfc2V0AGV4dDJmc19mcmVlX21lbQBNaXNzaW5nIG5hdGl2ZSBmdW5jdGlvbiBleHQyZnNfZnJlZV9tZW0AJXMKAExpYnJhcmllcyBpbml0aWFsaXplZAByYgBPcGVuIG9wZXJhdGlvbiBwbGFuAA0KAAkACQBPcGVyYXRpb24gJWQAJXMKAE1hbGZvcm1lZCBzZWN1cml0eS1sYWJlbCBwbGFuAE1hbGZvcm1lZCByZW1vdmFsIHBsYW4ATWFsZm9ybWVkIGVudHJ5IHBsYW4AQ2xvc2UgZWRpdGVkIGZpbGVzeXN0ZW0ARmx1c2ggZWRpdGVkIFZNREsAdGFyZ2V0ZWQtdmVyaWZpY2F0aW9uAFJlb3BlbiB0YXJnZXRlZCBjaGFuZ2VzAFZlcmlmeSBsYWJlbCBvcGVuAFZlcmlmeSBsYWJlbCByZWFkAHNlY3VyaXR5LnNlbGludXgAVmVyaWZ5IHN0b3JlZCBsYWJlbABUYXJnZXRlZCBzZWN1cml0eSBsYWJlbCBkaWZmZXJzAEZyZWUgdmVyaWZpY2F0aW9uIHZhbHVlAENsb3NlIHZlcmlmaWNhdGlvbiBsYWJlbABDbG9zZSB2ZXJpZmljYXRpb24AeyJPcGVyYXRpb25zIjolZCwiUmVhZEJ5dGVzIjolbGx1LCJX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');$temp=$path+'.'+[guid]::NewGuid().ToString('N')+'.tmp'
         try{[IO.File]::WriteAllBytes($temp,$bytes);if((Get-FileHash -LiteralPath $temp).Hash -cne $hash){throw 'Targeted editor preparation did not verify.'};if([IO.File]::Exists($path)){[IO.File]::Replace($temp,$path,[NullString]::Value)}else{[IO.File]::Move($temp,$path)}}finally{if([IO.File]::Exists($temp)){[IO.File]::Delete($temp)}}
     }
     return @{Directory=$tools;Editor=$path}
 }
+function Test-LauncherTemplateAsset {
+    param($Disk,[string]$Package,$Entry,$Policy,[string]$Work,[string]$StopPath,$KnownAssets=@{})
+    if($Entry.Kind -ne 'File' -or -not $Policy.Candidate([string]$Entry.Path)){return $false}
+    $file=Join-Path $Work ('.asset-'+[guid]::NewGuid().ToString('N')+'.tmp')
+    try{$hash=$Disk.SaveSessionTreeFile(('data/'+$Package+'/'+$Entry.Path),$file,$StopPath);if($KnownAssets.ContainsKey($hash) -and [long]$KnownAssets[$hash] -eq $Entry.Length){return $true};return $Policy.IsAsset([string]$Entry.Path,$file)}finally{if([IO.File]::Exists($file)){[IO.File]::Delete($file)}}
+}
 function Get-LauncherBackedUpIds {
     param($Settings)
     $root=Get-DiskBackupRoot $Settings;if(-not [IO.Directory]::Exists($root)){return @()}
-    foreach($folder in Get-ChildItem -LiteralPath $root -Directory){$id=0;if($folder.Name -notmatch '^[1-9]\d{0,8}$' -or -not [int]::TryParse($folder.Name,[ref]$id) -or $Settings.ExcludedLdPlayerIds -contains $id){continue};if((Get-DiskBackupEntry $Settings $id) -or (Get-LauncherLegacyBackupDisk $Settings $id)){$id}}
+    foreach($folder in Get-ChildItem -LiteralPath $root -Directory){$id=0;if($folder.Name -notmatch '^[1-9]\d{0,8}$' -or -not [int]::TryParse($folder.Name,[ref]$id) -or $Settings.ExcludedLdPlayerIds -contains $id){continue};if((Get-DiskBackupEntry $Settings $id)){$id}}
 }
 function Get-LauncherRecoveryMac {
     param($Settings,[int]$Id,[string]$Salt='',[string[]]$AdditionalForbidden=@())
-    if($Id -le 0){throw 'Data replacement requires a non-template ID.'}
+    if($Id -le 0){throw 'Instance restoration requires a non-template ID.'}
     $forbidden=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach($mac in $AdditionalForbidden){if($mac){$null=$forbidden.Add(($mac -replace '[:-]',''))}}
     $folder=Join-Path $Settings.LdPlayerInstallPath 'vms\config'
@@ -158,38 +446,36 @@ function Remove-LauncherSessionRecoveryStage {
 }
 function Get-LauncherSessionBackupBytes {
     param($Entry)
-    $size=0L;foreach($app in $Entry.Manifest.Apps.PSObject.Properties){foreach($file in @(Get-LauncherSessionBackupFilePlan $Entry $app.Name|Where-Object Kind -eq 'File')){$size+=$file.Length}};return $size
+    if(Test-LauncherNativeBackup $Entry){return [long]$Entry.Manifest.ArchiveBytes};return (Get-LauncherLegacySessionBackupBytes $Entry)
 }
 function Ensure-LauncherMissingInstanceRecovery {
     param($Settings)
     $vms=Join-Path $Settings.LdPlayerInstallPath 'vms'
     foreach($id in Get-LauncherBackedUpIds $Settings){
-        if(-not (Test-LauncherServerGroupId $Settings $id)){continue}
-        $root=Join-Path $vms "leidian$id";$config=Join-Path $vms "config\leidian$id.config"
-        $missing=@(@((Join-Path $root 'data.vmdk'),(Join-Path $root 'sdcard.vmdk'),(Join-Path $root 'leidian.vbox'),$config)|Where-Object{-not [IO.File]::Exists($_)})
-        if(-not $missing.Count){continue}
-        Assert-LauncherManagedPath $root $vms;[IO.Directory]::CreateDirectory($root)|Out-Null
-        Write-LauncherDataRecoveryRequest $Settings $id 'Live emulator files are missing; restoring from its saved sessions.'
-        if(-not [IO.File]::Exists($config) -or -not [IO.File]::Exists((Join-Path $root 'leidian.vbox'))){
-            $inventory=Get-BootInventory $Settings;$row=$inventory[$id]
-            if($row -and ($row.ProcessId -gt 0 -or $row.AndroidStarted -or $row.UiProcessId -gt 0 -or $row.VmProcessId -gt 0)){continue}
-            if(@(Get-DataRecoveryHostProcesses $Settings $id @() $inventory).Count){continue}
-            $plan=New-LauncherSessionTemplatePlan $Settings $id
-            if(-not [IO.File]::Exists($config)){[IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($config))|Out-Null;Write-ReplacementTextFile $config $plan.ConfigText $vms}
-            $vm=Join-Path $root 'leidian.vbox';if(-not [IO.File]::Exists($vm)){Write-ReplacementTextFile $vm $plan.VmText $vms}
-        }
-        Write-Host "LDPlayer $id : missing live files; data replacement queued."
+        if(-not (Test-LauncherServerGroupId $Settings $id)){continue};$root=Join-Path $vms "leidian$id";$config=Join-Path $vms "config/leidian$id.config";$vm=Join-Path $root 'leidian.vbox'
+        if(-not @(@((Join-Path $root 'data.vmdk'),(Join-Path $root 'sdcard.vmdk'),$vm,$config)|Where-Object{-not [IO.File]::Exists($_)}).Count){continue}
+        Assert-LauncherManagedPath $root $vms;[IO.Directory]::CreateDirectory($root)|Out-Null;Write-LauncherDataRecoveryRequest $Settings $id 'Live instance files are missing; restoring its saved backup.'
+        $inventory=Get-BootInventory $Settings;$row=$inventory[$id];if($row -and ($row.ProcessId -gt 0 -or $row.AndroidStarted -or $row.UiProcessId -gt 0 -or $row.VmProcessId -gt 0)){continue};if(@(Get-DataRecoveryHostProcesses $Settings $id @() $inventory).Count){continue}
+        if(-not [IO.File]::Exists($config) -or -not [IO.File]::Exists($vm)){$cache=Get-LauncherIdentityCache $Settings;$plan=New-LauncherCachedRestorationPlan $Settings $id $cache '' '' ([guid]::NewGuid().ToString('N'));if(-not [IO.File]::Exists($config)){Write-ReplacementTextFile $config $plan.ConfigText $vms};if(-not [IO.File]::Exists($vm)){Write-ReplacementTextFile $vm $plan.VmText $vms}}
+        Write-Host "LDPlayer $id : missing files; instance restoration queued."
     }
 }
 function Invoke-LauncherTargetedSessionRestore {
     param($Settings,[string]$DiskPath,$Backup,$Plan,[string]$Work,[string]$StopPath)
     Initialize-OfflineDiskNative;$tools=Initialize-LauncherTargetedEditor $Settings $StopPath
-    $records=[Collections.Generic.List[object]]::new();$remove=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal);$dirs=@{};$disk=[LauncherOfflineDisk]::new($DiskPath)
+    $records=[Collections.Generic.List[object]]::new();$remove=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal);$dirs=@{};$policy=$null;$disk=[LauncherOfflineDisk]::new($DiskPath)
     try{
         $issues=@(Get-OfflineBackupPackageIssues $disk $Settings.GamePackages);if($issues.Count){throw ('Template 0: '+($issues -join '; '))}
         foreach($package in $Settings.GamePackages){
             $root='data/'+$package;$owner=$disk.ImportOwners($package);$expanded=Test-LauncherExpandedSessionBackup $Backup
-            $tree=@{};foreach($entry in @($disk.SessionTree($package,(Get-LauncherSessionAssetPattern)))){$tree[$entry.Path]=$entry}
+            $strict=Test-LauncherCurrentSessionBackup $Backup
+            $knownAssets=@{};if($strict){foreach($proof in @($Backup.Manifest.Apps.$package.ExcludedAssets)){if($proof){$knownAssets[[string]$proof.Sha256]=[long]$proof.Length}}}
+            $tree=@{};foreach($entry in @($(if($strict){$disk.SessionTree($package)}else{$disk.SessionTree($package,(Get-LauncherSessionAssetPattern))}))){$tree[$entry.Path]=$entry}
+            if($strict){
+                $templateCookie=$disk.TryRead($root+'/app_webview/Default/Cookies');$session='';$cookieFile=Join-Path $Work ('.cookie-'+[guid]::NewGuid().ToString('N')+'.tmp')
+                try{if($templateCookie){try{$session=[LauncherSessionFiles]::ConsolidateCookies($templateCookie,$disk.TryRead($root+'/app_webview/Default/Cookies-wal'),$disk.TryRead($root+'/app_webview/Default/Cookies-journal'),$cookieFile)}catch{if($_.Exception.GetBaseException().Message -notlike '*no .ROBLOSECURITY value*'){throw}}}}finally{if([IO.File]::Exists($cookieFile)){[IO.File]::Delete($cookieFile)}}
+                $policy=New-LauncherStrictAssetPolicy $Settings $session
+            }
             $desired=@{}
             foreach($entry in @(Get-LauncherSessionBackupFilePlan $Backup $package)){
                 if($Plan.KeepTemplateCloneSettings -and $entry.RelativePath -ceq 'files/cloneSettings.json'){continue}
@@ -197,16 +483,18 @@ function Invoke-LauncherTargetedSessionRestore {
                 if($entry.Kind -eq 'Directory'){$dirs[$path]=@{Uid=$owner[0];Gid=$owner[1];Mode=$entry.Mode};continue}
                 $file='';if($entry.Kind -eq 'File'){
                     $file=Join-Path $Backup.Directory "$package/$($entry.BackupName)";Assert-LauncherManagedPath $file $Backup.Directory
-                    if(([IO.FileInfo]$file).Length -ne $entry.Length -or (Get-FileHash -LiteralPath $file).Hash -ine $entry.Sha256){throw 'Saved app-data file changed before editing.'}
+                    if(([IO.FileInfo]$file).Length -ne $entry.Length -or $entry.Sha256 -notmatch '^[A-Fa-f0-9]{64}$'){throw 'Saved app-data file has invalid source metadata.'}
                 }else{Assert-LauncherSessionRelativePath $entry.Link}
                 $mode=if($expanded){$entry.Mode}elseif($tree.ContainsKey($entry.RelativePath)){$tree[$entry.RelativePath].Mode}else{384}
                 $parent=$path.Substring(0,$path.LastIndexOf('/'));while(-not $disk.ImportPathExists($parent)){if(-not $dirs.ContainsKey($parent)){$dirs[$parent]=@{Uid=$owner[0];Gid=$owner[1];Mode=448}};$parent=$parent.Substring(0,$parent.LastIndexOf('/'))}
                 $records.Add(@{Path=$path;Input=$file;Hash=$entry.Sha256;Length=$entry.Length;Mode=$mode;Uid=$owner[0];Gid=$owner[1];Modified=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds();Kind=$entry.Kind;Link=$entry.Link})
             }
             if($expanded){foreach($relative in $tree.Keys){
-                $entry=$tree[$relative];if($entry.Kind -eq 'Directory' -or (Test-LauncherSessionAssetPath $relative) -or ($Plan.KeepTemplateCloneSettings -and $relative -ceq 'files/cloneSettings.json')){continue}
+                $entry=$tree[$relative];if($entry.Kind -eq 'Directory' -or ($Plan.KeepTemplateCloneSettings -and $relative -ceq 'files/cloneSettings.json')){continue}
+                if($strict){if(-not $desired.ContainsKey($relative) -and (Test-LauncherTemplateAsset $disk $package $entry $policy $Work $StopPath $knownAssets)){continue}}elseif(Test-LauncherSessionAssetPath $relative){continue}
                 $null=$remove.Add($root+'/'+$relative)
             }}
+            if($policy){$policy.Configure('','','');$policy=$null}
             foreach($suffix in @('-wal','-shm','-journal')){$path=$root+'/app_webview/Default/Cookies'+$suffix;if($disk.ImportPathExists($path)){$null=$remove.Add($path)}}
             foreach($relative in $desired.Keys){if($tree.ContainsKey($relative) -and $tree[$relative].Kind -eq 'Directory' -and $desired[$relative].Kind -ne 'Directory'){throw 'Template directory conflicts with a saved app-data file. No edited copy was installed.'}}
         }
@@ -217,16 +505,20 @@ function Invoke-LauncherTargetedSessionRestore {
         foreach($record in $records){if($disk.ImportPathExists($record.Path)){$null=$remove.Add($record.Path)}}
         foreach($path in @($remove|Sort-Object {$_.Split('/').Count} -Descending)){$lines.Add("R`t/"+$path)}
         foreach($dir in @($dirs.Keys|Sort-Object {$_.Split('/').Count})){ $lines.Add((@('D',('/'+$dir),$dirs[$dir].Mode,$dirs[$dir].Uid,$dirs[$dir].Gid,[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()) -join "`t")) }
-        foreach($record in $records){$row=@($(if($record.Kind -eq 'Link'){'L'}else{'F'}),('/'+$record.Path),$record.Mode,$record.Uid,$record.Gid,$record.Modified,$(if($record.Kind -eq 'Link'){$record.Link}else{$record.Input}));foreach($value in $row){if([string]$value -match '[\r\n\t]'){throw 'Unsupported targeted edit path.'}};$lines.Add(($row -join "`t"))}
-    }finally{$disk.Dispose()}
+        foreach($record in $records){$row=@($(if($record.Kind -eq 'Link'){'L'}else{'F'}),('/'+$record.Path),$record.Mode,$record.Uid,$record.Gid,$record.Modified,$(if($record.Kind -eq 'Link'){$record.Link}else{$record.Input}));if($record.Kind -eq 'File'){$row+=@($record.Hash,$record.Length)};foreach($value in $row){if([string]$value -match '[\r\n\t]'){throw 'Unsupported targeted edit path.'}};$lines.Add(($row -join "`t"))}
+    }finally{if($policy){$policy.Configure('','','')};$disk.Dispose()}
     $ops=Join-Path $Work 'session-edits.tsv';[IO.File]::WriteAllText($ops,($lines -join "`n")+"`n",[Text.UTF8Encoding]::new($false))
     $result=Invoke-LauncherOfflineTool $tools.Editor @($tools.Directory,$DiskPath,$ops,$StopPath) $Work $StopPath
     if($result.ExitCode){throw ('Targeted app-data editing failed: '+$result.Error.Trim())}
-    $absent=@($remove|Where-Object{$_ -notin $records.Path})
+    $inputProof=ConvertFrom-Json $result.Output
+    $inputFiles=@($records|Where-Object Kind -eq 'File');$inputBytes=0L;foreach($inputFile in $inputFiles){$inputBytes+=$inputFile.Length}
+    if($null -eq $inputProof.VerifiedInputFiles -or [int]$inputProof.VerifiedInputFiles -ne $inputFiles.Count -or [long]$inputProof.VerifiedInputBytes -ne $inputBytes){throw 'The editor did not verify every restored input file.'}
+    $writtenPaths=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal);foreach($record in $records){$null=$writtenPaths.Add($record.Path)}
+    $absent=@($remove|Where-Object{-not $writtenPaths.Contains($_)})
     $all=[Collections.Generic.List[object]]::new();foreach($record in $records){$all.Add($record)}
     foreach($path in $dirs.Keys){$all.Add(@{Path=$path;Kind='Directory';Mode=$dirs[$path].Mode;Uid=$dirs[$path].Uid;Gid=$dirs[$path].Gid;Length=0;Hash='';Link=''})}
     Test-LauncherRestoredSessionFiles $Settings $DiskPath $Backup $all.ToArray() $absent $Plan.IdentityFiles
-    return @{Records=$all.ToArray();Removed=$absent;IdentityFiles=$Plan.IdentityFiles}
+    return @{Records=$all.ToArray();Removed=$absent;IdentityFiles=$Plan.IdentityFiles;VerifiedInputFiles=$inputProof.VerifiedInputFiles;VerifiedInputBytes=$inputProof.VerifiedInputBytes;StagedVerified=$true}
 }
 function Get-LauncherRecoveryPaths {
     param($Settings)
@@ -237,7 +529,7 @@ function Get-LauncherRecoveryPaths {
 function New-LauncherSessionTemplatePlan {
     param($Settings,[int]$Id,[switch]$KeepTemplateMac)
     $template=Get-LauncherTemplateFiles $Settings
-    $configuration=ConvertFrom-Json ([IO.File]::ReadAllText($template.ConfigFile));if($configuration.'basicSettings.standaloneSysVmdk'){throw 'Data replacement requires the shared-system LDPlayer template layout.'}
+    $configuration=ConvertFrom-Json ([IO.File]::ReadAllText($template.ConfigFile));if($configuration.'basicSettings.standaloneSysVmdk'){throw 'Instance restoration requires the shared-system LDPlayer template layout.'}
     $identity=Get-LauncherRecoveryIdentity $Settings $Id $configuration -KeepTemplateMac:$KeepTemplateMac
     $configuration|Add-Member NoteProperty 'propertySettings.macAddress' $identity.Mac -Force
     $configuration|Add-Member NoteProperty 'basicSettings.rootMode' $false -Force;$configuration|Add-Member NoteProperty 'basicSettings.autoRun' $false -Force;$configuration|Add-Member NoteProperty 'statusSettings.playerName' "LDPlayer-$Id" -Force
@@ -281,8 +573,11 @@ function Write-LauncherDataRecoveryRequest {
 }
 function Remove-LauncherLegacyBackupFiles {
     param($Settings,[int]$Id)
+    $root=Get-DiskBackupRoot $Settings;$directory=Join-Path $root "$Id";Assert-LauncherManagedPath $directory $root
+    $obsolete=@('data.vmdk','sdcard.vmdk','leidian.config','leidian.vbox','progress.json','handoff.json')
+    if(-not @($obsolete|Where-Object{[IO.File]::Exists((Join-Path $directory $_))}).Count){return}
     $backup=Get-DiskBackupEntry $Settings $Id -Verify;if(-not (Test-LauncherExpandedSessionBackup $backup)){return}
-    foreach($name in @('data.vmdk','sdcard.vmdk','leidian.config','leidian.vbox','progress.json','handoff.json')){$file=Join-Path $backup.Directory $name;Assert-LauncherManagedPath $file (Get-DiskBackupRoot $Settings);if([IO.File]::Exists($file)){[IO.File]::Delete($file)}}
+    foreach($name in $obsolete){$file=Join-Path $backup.Directory $name;Assert-LauncherManagedPath $file $root;if([IO.File]::Exists($file)){[IO.File]::Delete($file)}}
 }
 function Get-LauncherSessionRelativePath {
     param([string]$Name)
@@ -293,7 +588,7 @@ function Get-LauncherSessionBackupFilePlan {
     if(Test-LauncherExpandedSessionBackup $Backup){
         foreach($entry in @($Backup.Manifest.Apps.$Package.Entries)){
             $path=[string]$entry.RelativePath;Assert-LauncherSessionRelativePath $path
-            if(Test-LauncherSessionAssetPath $path){throw 'A game-asset path is present in the non-asset backup manifest.'}
+            if($Backup.Manifest.Profile -ceq 'NonAssetAppDataV1' -and (Test-LauncherSessionAssetPath $path)){throw 'A game-asset path is present in the legacy non-asset backup manifest.'}
             if($entry.Kind -notin @('File','Directory','Link')){throw 'Unsupported saved app-data entry type.'}
             $name=[string]$entry.BackupName;if($entry.Kind -eq 'File'){Assert-LauncherSessionRelativePath $name}
             [pscustomobject]@{RelativePath=$path;BackupName=$name;Length=[long]$entry.Length;Sha256=[string]$entry.Sha256;Mode=[int]$entry.Mode;Kind=[string]$entry.Kind;Link=[string]$entry.Link}
@@ -500,16 +795,7 @@ function ConvertTo-LauncherPiaPublicIp {
     if($bytes[0] -in @(0,10,127) -or $bytes[0] -ge 224 -or ($bytes[0] -eq 172 -and $bytes[1] -ge 16 -and $bytes[1] -le 31) -or ($bytes[0] -eq 192 -and $bytes[1] -eq 168) -or ($bytes[0] -eq 169 -and $bytes[1] -eq 254) -or ($bytes[0] -eq 100 -and $bytes[1] -ge 64 -and $bytes[1] -le 127)){throw [IO.IOException]::new('PIA returned a local address instead of a public VPN IP.')}
     return $address.ToString()
 }
-function Request-LauncherPiaReconnect {
-    param($Settings=$Config,[int]$Id=$InstanceIndex)
-    if(Read-LauncherPiaReconnect $Settings $Id){return}
-    $path=Get-LauncherPiaReconnectPath $Settings $Id
-    $null=[IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($path))
-    $record=@{Version=1;EmulatorId=$Id;Token=[guid]::NewGuid().ToString('N');Reason='Data replacement';CreatedUtc=[datetime]::UtcNow.ToString('o')}
-    Write-TemplateStageManifest $path $record
-    $confirmed=Read-LauncherPiaReconnect $Settings $Id
-    if($confirmed.Token -cne $record.Token){throw 'Pending VPN reconnect did not verify.'}
-}
+
 function Stop-LauncherUiRandomText {
     if($Ui.RandomTextTask){[IO.File]::WriteAllText($Ui.RandomTextTask.StopPath,'stop');Set-LauncherUiProperty $Ui.RandomText Text 'Cancelling typing...'}
 }
@@ -2173,7 +2459,7 @@ function Update-LauncherBatchInventory {
     $fingerprint=$settings|ConvertTo-Json -Compress
     if($fingerprint -ceq $Ui.BatchInventoryFingerprint -and [datetime]::UtcNow -lt $Ui.NextBatchInventory){return}
     $Ui.BatchInventoryFingerprint=$fingerprint;$Ui.NextBatchInventory=[datetime]::UtcNow.AddSeconds(15)
-    $names=@('Get-LauncherBatchAssignments','Get-LauncherBatchNativeListing','Get-SelectedLdPlayerIds','Test-LauncherServerGroupId','Get-LauncherBackedUpIds','Get-DiskBackupEntry','Get-LauncherLegacyBackupDisk','Get-LauncherSessionFileNames','Get-LauncherSessionRelativePath','Get-LauncherSessionBackupFilePlan','Test-LauncherExpandedSessionBackup','Test-LauncherSessionAssetPath','Get-LauncherSessionAssetPattern','Assert-LauncherSessionRelativePath','Get-LauncherSessionCoreBackupPath','Get-DiskBackupRoot','Get-LauncherConfigRoot','Assert-LauncherManagedPath')
+    $names=@('Get-LauncherBatchAssignments','Get-LauncherBatchNativeListing','Get-SelectedLdPlayerIds','Test-LauncherServerGroupId','Get-LauncherBackedUpIds','Get-DiskBackupEntry','Get-LauncherSessionFileNames','Get-LauncherSessionRelativePath','Get-LauncherSessionBackupFilePlan','Test-LauncherExpandedSessionBackup','Test-LauncherCurrentSessionBackup','Test-LauncherSessionAssetPath','Get-LauncherSessionAssetPattern','Assert-LauncherSessionRelativePath','Get-LauncherSessionCoreBackupPath','Test-LauncherNativeBackup','Assert-LauncherNativeArchive','Get-LauncherNativeArchiveTool','Invoke-LauncherOfflineTool','ConvertTo-NativeArgument','Get-DiskBackupRoot','Get-LauncherConfigRoot','Assert-LauncherManagedPath')
     $definitions=foreach($name in $names){'function '+$name+" {`n"+(Get-Command $name -CommandType Function).Definition+"`n}"}
     $worker=[Management.Automation.PowerShell]::Create()
     try{
@@ -2235,7 +2521,11 @@ function Set-LauncherLdConfigFile {
     }finally{if([IO.File]::Exists($temporary)){[IO.File]::Delete($temporary)}}
 }
 
-
+function Apply-LauncherBackupConfig {
+    param($Settings,[int]$Id)
+    if($Id -le 0){throw 'Backup settings cannot be applied to template 0.'}
+    Apply-LauncherInstanceConfig $Settings $Id 'leidian0-template-1.config' -BeforeBackup
+}
 
 function Assert-LauncherInstanceConfigClosed {
     param($Settings,[int]$Id,[switch]$InventoryOnly)
@@ -2896,7 +3186,7 @@ function Start-LauncherUiAppDataExport {
         $handle=$worker.BeginInvoke();$Ui.ExportTask=@{Worker=$worker;Handle=$handle;StopPath=$stop}
         Set-LauncherUiProperty $Ui.ExportData Text 'Cancel export'
         if($Ui.Tabs){$Ui.Tabs.SelectedTab=$Ui.LogTab}
-        Add-LauncherUiLog "Exporting saved app data; known game-asset paths are excluded.`r`n"
+        Add-LauncherUiLog "Exporting saved app data; only confirmed model/image assets are excluded.`r`n"
         Update-LauncherUi
     }catch{$worker.Dispose();throw}
 }
@@ -3153,7 +3443,7 @@ function Invoke-LauncherImportPackage {
         foreach($item in $Entries){
             if(-not $item.Path.StartsWith($prefix,[StringComparison]::Ordinal)){continue}
             $relative=$item.Path.Substring($prefix.Length);Assert-LauncherSessionRelativePath $relative
-            if((Test-LauncherSessionAssetPath $relative) -or $relative -cmatch '^app_webview/Default/Cookies-(?:wal|shm|journal)$'){continue}
+            if($relative -cmatch '^app_webview/Default/Cookies-(?:wal|shm|journal)$'){continue}
             if($relative -ceq 'shared_prefs/pref.xml' -and -not @($Entries|Where-Object Path -CEQ ($prefix+'shared_prefs/prefs.xml')).Count){$relative='shared_prefs/prefs.xml'}
             $entry=@{RelativePath=$relative;Kind=$(if($item.Type -eq '5'){'Directory'}elseif($item.Type -eq '2'){'Link'}else{'File'});Mode=$item.Mode;Length=0;Sha256='';BackupName='';Link=$item.Link}
             if($entry.Kind -eq 'Link'){Assert-LauncherSessionRelativePath $item.Link}
@@ -3169,7 +3459,7 @@ function Invoke-LauncherImportPackage {
         $cookie=Join-Path $folder 'Cookies';$null=[LauncherSessionFiles]::ConsolidateCookies([IO.File]::ReadAllBytes($cookie),$(if($wal){[IO.File]::ReadAllBytes($wal.Content)}else{$null}),$(if($journal){[IO.File]::ReadAllBytes($journal.Content)}else{$null}),$cookie)
         $files.Cookies=@{BackupName='Cookies';Length=([IO.FileInfo]$cookie).Length;Sha256=(Get-FileHash -LiteralPath $cookie).Hash};foreach($entry in $saved){if($entry.RelativePath -ceq 'app_webview/Default/Cookies'){$entry.Length=$files.Cookies.Length;$entry.Sha256=$files.Cookies.Sha256}}
         $profile=ConvertFrom-AppDataAccountPreferences ([IO.File]::ReadAllText((Join-Path $folder 'prefs.xml')))
-        $backup=@{Directory=$backupDir;Manifest=@{Version=4;Profile='NonAssetAppDataV1';Apps=@{}}};$backup.Manifest.Apps[$Package]=@{Profile=$profile;Files=$files;Entries=$saved.ToArray()}
+        $backup=@{Directory=$backupDir;Manifest=@{Version=4;Profile='StrictAssetAppDataV2';Apps=@{}}};$backup.Manifest.Apps[$Package]=@{Profile=$profile;Files=$files;Entries=$saved.ToArray()}
         $config=$Settings.Clone();$config.GamePackages=@($Package);$plan=New-LauncherSessionTemplatePlan $Settings ([int]$Settings.ImportCurrentId)
         $copy=Join-Path $stage 'data.vmdk';[IO.File]::Move($DiskPath,$copy)
         $null=Invoke-LauncherTargetedSessionRestore $config $copy $backup $plan $stage $StopPath
@@ -3178,32 +3468,25 @@ function Invoke-LauncherImportPackage {
 }
 function Invoke-LauncherAppDataExport {
     param($Settings,[string]$StopPath)
-    $Config=$Settings;Initialize-OfflineDiskNative;Assert-LauncherAppDataInstancesClosed $Settings 'exporting session backups'
-    $directory=Get-LauncherConfigRoot $Settings.ConfigFilePath;$paths=Get-LauncherRunPaths $directory;$mutex=[Threading.Mutex]::new($false,$paths.MutexName);$held=$false;$manifest=$null;$stage=''
+    $Config=$Settings;Assert-LauncherAppDataInstancesClosed $Settings 'exporting app data';$directory=Get-LauncherConfigRoot $Settings.ConfigFilePath;$paths=Get-LauncherRunPaths $directory;$mutex=[Threading.Mutex]::new($false,$paths.MutexName);$held=$false;$work=''
     try{
-        try{$held=$mutex.WaitOne(0)}catch [Threading.AbandonedMutexException]{$held=$true};if(-not $held){throw 'Stop the launcher before exporting session backups.'}
-        $ids=@(Get-LauncherBackedUpIds $Settings|Where-Object{$Settings.ExcludedLdPlayerIds -notcontains $_}|Sort-Object);if(-not $ids.Count){throw 'No included session backup was found.'}
-        foreach($id in $ids){if(-not (Test-LauncherExpandedSessionBackup (Get-DiskBackupEntry $Settings $id -Verify))){throw "Backup $id needs the expanded app-data upgrade. Start Games + VPN with its original emulator files available before exporting."}}
-        $stage=Join-Path $directory ('app-data-export-'+[DateTime]::Now.ToString('yyyyMMdd-HHmmss')+'-'+[guid]::NewGuid().ToString('N').Substring(0,8));[IO.Directory]::CreateDirectory($stage)|Out-Null;Protect-DiskBackupDirectory $stage
-        $manifest=@{Version=3;Kind='EmulatorAppDataExport';Profile='NonAssetAppDataV1';State='Exporting';StartedUtc=[DateTime]::UtcNow.ToString('o');EmulatorIds=$ids;Packages=@($Settings.GamePackages);Apps=@()};Write-TemplateStageManifest (Join-Path $stage 'export.json') $manifest
+        try{$held=$mutex.WaitOne(0)}catch [Threading.AbandonedMutexException]{$held=$true};if(-not $held){throw 'Stop the launcher before exporting app data.'}
+        $ids=@(Get-LauncherBackedUpIds $Settings|Where-Object{$Settings.ExcludedLdPlayerIds -notcontains $_});if(-not $ids.Count){throw 'No included native backup is available.'}
+        $work=Join-Path $directory ('.native-export-'+[guid]::NewGuid().ToString('N'));[IO.Directory]::CreateDirectory($work)|Out-Null;Protect-DiskBackupDirectory $work
+        $map=@{};$token=[guid]::NewGuid().ToString('N')
         foreach($id in $ids){
-            $backup=Get-DiskBackupEntry $Settings $id -Verify
-            foreach($package in $Settings.GamePackages){
-                if([IO.File]::Exists($StopPath)){throw [OperationCanceledException]::new('Session export stopped.')}
-                Assert-LauncherAppDataInstancesClosed $Settings 'exporting session backups'
-                $folder=Join-Path $stage "$id\$package";[IO.Directory]::CreateDirectory($folder)|Out-Null;$archive=Join-Path $folder 'app-data.tar'
-                $plan=@(Get-LauncherSessionBackupFilePlan $backup $package)
-                $entries=[Collections.Generic.List[LauncherImportEntry]]::new();foreach($item in $plan){$e=[LauncherImportEntry]::new();$e.Path=$item.RelativePath;$e.Content=$item.BackupName;$e.Type=if($item.Kind -eq 'Directory'){'5'}elseif($item.Kind -eq 'Link'){'2'}else{'0'};$e.Size=$item.Length;$e.Mode=$item.Mode;$e.Link=$item.Link;$entries.Add($e)}
-                $dirs=[LauncherSessionTreeArchive]::Export((Join-Path $backup.Directory $package),$package,$archive,$entries.ToArray(),$StopPath)
-                $payload=[long]($plan|Where-Object Kind -eq 'File'|Measure-Object Length -Sum).Sum
-                $manifest.Apps+=@{EmulatorId=$id;Package=$package;Archive="$id/$package/app-data.tar";Sha256=(Get-FileHash -LiteralPath $archive).Hash;Files=@($plan|Where-Object Kind -eq 'File').Count;Directories=$dirs;Links=@($plan|Where-Object Kind -eq 'Link').Count;Bytes=$payload;ArchiveBytes=([IO.FileInfo]$archive).Length}
-                Write-TemplateStageManifest (Join-Path $stage 'export.json') $manifest
-            }
+            $backup=Get-DiskBackupEntry $Settings $id;$layout=Assert-LauncherNativeArchive $Settings $backup.ArchivePath $work $StopPath;$one=Join-Path $work "$id";[IO.Directory]::CreateDirectory($one)|Out-Null
+            $source=$backup.ArchivePath;$offset=[long]$layout.DataOffset;$length=[long]$layout.DataLength
+            if($offset -lt 0){$result=Invoke-LauncherOfflineTool (Get-LauncherNativeArchiveTool $Settings) @('e','-y',('-o'+$one),'--',$source,'data.vmdk') $one $StopPath 900;if($result.ExitCode){throw 'Could not read app data from the native backup.'};$source=Join-Path $one 'data.vmdk';$offset=-1}
+            $disk=if($offset -ge 0){[LauncherOfflineDisk]::new($source,$offset,$length)}else{[LauncherOfflineDisk]::new($source)};$accounts=@{}
+            try{foreach($package in $Settings.GamePackages){$cookie=Join-Path $one ('cookie-'+[array]::IndexOf($Settings.GamePackages,$package));$prefix='data/'+$package+'/app_webview/Default/Cookies';$session=[LauncherSessionFiles]::ConsolidateCookies($disk.TryRead($prefix),$disk.TryRead($prefix+'-wal'),$disk.TryRead($prefix+'-journal'),$cookie);$accounts[$package]=@{Session=$session;Missing=@();Profile=$backup.Manifest.Apps.$package.Profile}}}finally{$disk.Dispose()}
+            $temporary=$Settings.Clone();$temporary.ConfigFilePath=Join-Path $one 'config/config.ini';$temporary.StopFilePath=$StopPath
+            Save-LauncherExportSessionBackup $temporary $id @{'data.vmdk'=$source;NativeDataOffset=$offset;NativeDataLength=$length} $accounts
+            $map[$id]=Get-LauncherLegacySessionBackupEntry $temporary $id -Verify
         }
-        $manifest.State='Complete';$manifest.CompletedUtc=[DateTime]::UtcNow.ToString('o');Write-TemplateStageManifest (Join-Path $stage 'export.json') $manifest
-        return @{Directory=$stage;Emulators=$ids.Count;Apps=($ids.Count*$Settings.GamePackages.Count)}
-    }catch{if($manifest){$manifest.State='Incomplete';$manifest.Error=$_.Exception.Message;Write-TemplateStageManifest (Join-Path $stage 'export.json') $manifest};throw}
-    finally{if($held){$mutex.ReleaseMutex()};$mutex.Dispose()}
+        $script:NativeExportBackups=@{Token=$token;Entries=$map};$exportSettings=$Settings.Clone();$exportSettings.NativeExportToken=$token
+        return (Invoke-LauncherLegacyAppDataExport $exportSettings $StopPath)
+    }finally{$script:NativeExportBackups=$null;if($work){Assert-LauncherManagedPath $work $directory;if([IO.Directory]::Exists($work)){[IO.Directory]::Delete($work,$true)}};if($held){$mutex.ReleaseMutex()};$mutex.Dispose()}
 }
 function Complete-LauncherUiAppDataExport {
     $task=$Ui.ExportTask;if(-not $task -or $task.Completing){return}
@@ -3499,56 +3782,50 @@ function Remove-LauncherQueueItem {
 }
 function Invoke-DataReplacement {
     param([switch]$FreshData)
-    Assert-PoolSetupTurn;$id=[int]$InstanceIndex;if($id -le 0 -or $Config.ExcludedLdPlayerIds -contains $id -or -not (Test-LauncherServerGroupId $Config $id)){throw 'Data replacement is outside the selected emulator IDs.'}
-    Enter-EmulatorLoadingSlot;$path=Get-DataReplacementPath;$root=Join-Path $Config.LdPlayerInstallPath "vms\leidian$id";Assert-LauncherManagedPath $root (Join-Path $Config.LdPlayerInstallPath 'vms')
-    [IO.Directory]::CreateDirectory($root)|Out-Null
-    $mutex=[Threading.Mutex]::new($false,($Config.RestoreMutexName+'-Data-'+$id));$held=$false;$journal=$null;$stage='';$locks=[Collections.Generic.List[object]]::new()
+    Assert-PoolSetupTurn;$id=[int]$InstanceIndex;if($id -le 0 -or $Config.ExcludedLdPlayerIds -contains $id -or -not (Test-LauncherServerGroupId $Config $id)){throw 'Instance restoration is outside the selected emulator IDs.'}
+    Enter-EmulatorLoadingSlot;$path=Get-DataReplacementPath;$root=Join-Path $Config.LdPlayerInstallPath "vms/leidian$id";$vms=Join-Path $Config.LdPlayerInstallPath 'vms';Assert-LauncherManagedPath $root $vms;[IO.Directory]::CreateDirectory($root)|Out-Null
+    $mutex=[Threading.Mutex]::new($false,($Config.RestoreMutexName+'-Data-'+$id));$held=$false;$journal=$null;$stage='';$locks=[Collections.Generic.List[object]]::new();$stageLocks=@{}
     try{
-        while(-not $held){if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped before data replacement.')};try{$held=$mutex.WaitOne(500)}catch [Threading.AbandonedMutexException]{$held=$true}}
-        Enter-EmulatorRestoreSlot;$script:ReplacementFileTransaction=$true
-        if(-not (Read-PendingDataReplacement)){Write-LauncherDataRecoveryRequest $Config $id ([string]$script:PendingRecoveryReason)}
-        $journal=Read-PendingDataReplacement
-        if(-not $journal){Reset-DataReplacementRuntime;return}
-        $journal.Phase='Closing';Write-TemplateStageManifest $path $journal;Set-EmulatorLiveObservation -EmulatorState DataReplacing -ResetApps
-        Close-DataRecoveryInstance -OldId $id -Settings $Config -Journal $journal -JournalPath $path
-        Assert-DataReplacementClosed $Config $id $journal
+        while(-not $held){if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped before instance restoration.')};try{$held=$mutex.WaitOne(500)}catch [Threading.AbandonedMutexException]{$held=$true}}
+        Enter-EmulatorRestoreSlot;$script:ReplacementFileTransaction=$true;if(-not (Read-PendingDataReplacement)){Write-LauncherDataRecoveryRequest $Config $id ([string]$script:PendingRecoveryReason)};$journal=Read-PendingDataReplacement;if(-not $journal){Reset-DataReplacementRuntime;return}
+        $cache=Get-LauncherIdentityCache $Config ([string]$journal.CacheToken) -Verify
+        $journal|Add-Member NoteProperty CacheToken $cache.Token -Force;$journal.Phase='Closing';Write-TemplateStageManifest $path $journal;Set-EmulatorLiveObservation -EmulatorState DataReplacing -ResetApps
+        Close-DataRecoveryInstance -OldId $id -Settings $Config -Journal $journal -JournalPath $path;Assert-DataReplacementClosed $Config $id $journal
         if($journal.StagePath){Remove-LauncherSessionRecoveryStage $journal.StagePath $root}
-        $backup=Get-DiskBackupEntry $Config $id -Verify;if(-not $backup){throw 'This emulator has no complete login-session backup.'}
-        $plan=New-LauncherSessionTemplatePlan $Config $id -KeepTemplateMac;$inventory=Get-BootInventory $Config;$zero=$inventory[0]
-        if($zero -and ($zero.ProcessId -gt 0 -or $zero.AndroidStarted -or $zero.UiProcessId -gt 0 -or $zero.VmProcessId -gt 0)){throw 'Close LDPlayer 0 before data replacement uses its template.'}
-        foreach($source in @($plan.Template.ConfigFile,$plan.Template.VmFile,(Join-Path $plan.Template.VmDirectory 'data.vmdk'),(Join-Path $plan.Template.VmDirectory 'sdcard.vmdk'))){$locks.Add([IO.File]::Open($source,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read))}
-        $stage=Join-Path $root ('.session-recovery-'+[guid]::NewGuid().ToString('N'));[IO.Directory]::CreateDirectory($stage)|Out-Null
-        $journal|Add-Member NoteProperty StagePath $stage -Force;$journal.Phase='Preparing';$journal|Add-Member NoteProperty AttemptToken ([guid]::NewGuid().ToString('N')) -Force;Write-TemplateStageManifest $path $journal
-        Write-FlowStatus 'Copying a fresh template and restoring saved app data...' -Key DataRecovery -Emulator
-        foreach($name in @('data.vmdk','sdcard.vmdk')){
-            if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped while preparing fresh template disks.')}
-            $source=Join-Path $plan.Template.VmDirectory $name;$dest=Join-Path $stage $name;[IO.File]::Copy($source,$dest);Flush-ReplacementFile $dest
-            if(([IO.FileInfo]$source).Length -ne ([IO.FileInfo]$dest).Length){throw 'Fresh template disk copy was incomplete.'}
+        $backup=Get-LauncherPinnedNativeBackup $Config $id $journal;if(-not $backup){throw 'This instance has no complete saved backup.'};$native=Test-LauncherNativeBackup $backup
+        if(-not $native){throw 'Create a native instance backup before using instance restoration.'}
+        if($native -and -not $journal.BackupManifest){$journal|Add-Member NoteProperty BackupManifest $backup.Manifest -Force}
+        foreach($file in @($cache.Manifest.Files)){$locks.Add([IO.File]::Open((Join-Path $cache.Directory $file.Name),'Open','Read','Read'))}
+        $attempt=[guid]::NewGuid().ToString('N');$stage=Join-Path $root ('.session-recovery-'+$attempt);[IO.Directory]::CreateDirectory($stage)|Out-Null;Protect-DiskBackupDirectory $stage
+        $journal|Add-Member NoteProperty AttemptToken $attempt -Force;$journal|Add-Member NoteProperty StagePath $stage -Force;$journal|Add-Member NoteProperty NativeRestoration $native -Force;$journal|Add-Member NoteProperty Step 'Preparing' -Force
+        $targetConfig=Join-Path $vms "config/leidian$id.config";$targetVm=Join-Path $root 'leidian.vbox'
+        if($native){
+            $archiveLock=[IO.File]::Open($backup.ArchivePath,'Open','Read','Read');$locks.Add($archiveLock);$nativeWork=[IO.Path]::GetDirectoryName($path);$null=Assert-LauncherNativeArchive $Config $backup.ArchivePath $nativeWork ([string]$Config.StopFilePath)
+            if(-not [IO.File]::Exists($targetConfig) -or -not [IO.File]::Exists($targetVm)){$bootstrap=New-LauncherCachedRestorationPlan $Config $id $cache '' '' $attempt;if(-not [IO.File]::Exists($targetConfig)){Write-ReplacementTextFile $targetConfig $bootstrap.ConfigText $vms};if(-not [IO.File]::Exists($targetVm)){Write-ReplacementTextFile $targetVm $bootstrap.VmText $vms}}
+            $journal.Phase='Installing';$journal.Step='RestoringArchive';Write-TemplateStageManifest $path $journal
+            Write-FlowStatus 'Restoring saved instance through LDPlayer...' -Key DataRecovery -Emulator
+            $null=Invoke-LauncherNativeArchiveCommand $Config restore $id $backup.ArchivePath $nativeWork ([string]$Config.StopFilePath);Assert-DataReplacementClosed $Config $id $journal;[IO.Directory]::CreateDirectory($stage)|Out-Null;Protect-DiskBackupDirectory $stage
+            foreach($name in @('data.vmdk','sdcard.vmdk','leidian.vbox','leidian.config')){$source=if($name -ceq 'leidian.config'){$targetConfig}else{Join-Path $root $name};if(-not [IO.File]::Exists($source)){throw ('Native restore did not create '+$name+'.')};[IO.File]::Move($source,(Join-Path $stage $name))}
         }
-        $data=Join-Path $stage 'data.vmdk';$edited=Invoke-LauncherTargetedSessionRestore $Config $data $backup $plan $stage ([string]$Config.StopFilePath)
-        Set-TemplateDiskHostUuid $data $plan.DataUuid;Set-TemplateDiskHostUuid (Join-Path $stage 'sdcard.vmdk') $plan.SdUuid
-        Write-ReplacementTextFile (Join-Path $stage 'leidian.vbox') $plan.VmText $root;Write-ReplacementTextFile (Join-Path $stage 'leidian.config') $plan.ConfigText $root
-        Test-LauncherRecoveryIdentity $Config $id $plan $stage (Join-Path $stage 'leidian.config')
-        Assert-DataReplacementClosed $Config $id $journal
-        $targetConfig=Join-Path $Config.LdPlayerInstallPath "vms\config\leidian$id.config"
-        foreach($file in @((Join-Path $root 'data.vmdk'),(Join-Path $root 'sdcard.vmdk'),(Join-Path $root 'leidian.vbox'),$targetConfig)){Assert-LauncherManagedPath $file (Join-Path $Config.LdPlayerInstallPath 'vms');if([IO.File]::Exists($file)){$lock=[IO.File]::Open($file,[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None);$lock.Dispose()}}
-        Request-LauncherPiaReconnect $Config $id
-        $journal.Phase='Installing';Write-TemplateStageManifest $path $journal
+        $journal.Step='ApplyingCachedIdentity';Write-TemplateStageManifest $path $journal;Write-FlowStatus 'Applying cached LDPlayer 0 identifiers and SD card...' -Key DataRecovery -Emulator
+        $data=Join-Path $stage 'data.vmdk';$plan=New-LauncherCachedRestorationPlan $Config $id $cache (Join-Path $stage 'leidian.vbox') (Join-Path $stage 'leidian.config') $attempt
+        $plan.IdentityFiles=@(Set-LauncherCachedIdentity $Config $data $cache $stage ([string]$Config.StopFilePath))
+        $sd=Join-Path $stage 'sdcard.vmdk';[IO.File]::Copy($cache.SdPath,$sd,$true);Flush-ReplacementFile $sd;$sdProof=@($cache.Manifest.Files|Where-Object Name -ceq 'sdcard.vmdk')[0];if(([IO.FileInfo]$sd).Length -ne $sdProof.Length -or (Get-FileHash -LiteralPath $sd).Hash -ine $sdProof.Sha256){throw 'The copied cached SD card did not verify.'}
+        Set-TemplateDiskHostUuid $data $plan.DataUuid;Set-TemplateDiskHostUuid $sd $plan.SdUuid;Write-ReplacementTextFile (Join-Path $stage 'leidian.vbox') $plan.VmText $root;Write-ReplacementTextFile (Join-Path $stage 'leidian.config') $plan.ConfigText $root
+        if($native){Test-LauncherNativeRestoredAccounts $Config $data $backup $stage};Test-LauncherRecoveryIdentity $Config $id $plan $stage (Join-Path $stage 'leidian.config')
+        foreach($name in @('data.vmdk','sdcard.vmdk')){$stageLocks[$name]=[IO.File]::Open((Join-Path $stage $name),'Open','Read','Read')}
+        $journal.Phase='Installing';$journal.Step='InstallingFiles';Write-TemplateStageManifest $path $journal
         foreach($name in @('data.vmdk','sdcard.vmdk','leidian.vbox','leidian.config')){
-            if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped during data replacement; continuation will start from template 0 again.')}
-            Assert-DataReplacementClosed $Config $id $journal
-            $src=Join-Path $stage $name;$dest=if($name -eq 'leidian.config'){$targetConfig}else{Join-Path $root $name};[IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($dest))|Out-Null
-            if([IO.File]::Exists($dest)){[IO.File]::Replace($src,$dest,[NullString]::Value)}else{[IO.File]::Move($src,$dest)}
+            if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped during instance restoration. The next attempt will restore its backup again.')};Assert-DataReplacementClosed $Config $id $journal
+            $source=Join-Path $stage $name;$destination=if($name -ceq 'leidian.config'){$targetConfig}else{Join-Path $root $name};if($stageLocks.ContainsKey($name)){$stageLocks[$name].Dispose();$stageLocks.Remove($name)}
+            if([IO.File]::Exists($destination)){[IO.File]::Replace($source,$destination,[NullString]::Value)}else{[IO.File]::Move($source,$destination)}
+            if($name -in @('data.vmdk','sdcard.vmdk')){$locks.Add([IO.File]::Open($destination,'Open','Read','Read'))}
         }
-        Test-LauncherRecoveryIdentity $Config $id $plan $root $targetConfig
-        Test-LauncherRestoredSessionFiles $Config (Join-Path $root 'data.vmdk') $backup $edited.Records $edited.Removed $edited.IdentityFiles
-        Assert-DataReplacementClosed $Config $id $journal
-        Remove-LauncherSessionRecoveryStage $stage $root;$stage=''
-        $journal.Phase='Completed';$journal|Add-Member NoteProperty CompletedUtc ([DateTime]::UtcNow.ToString('o')) -Force;Write-TemplateStageManifest $path $journal
-        Reset-DataReplacementRuntime
-        Write-FlowStatus 'Data replacement verified. Continuing normal startup.' -Key DataRecovery -Emulator
+        Test-LauncherRecoveryIdentity $Config $id $plan $root $targetConfig;Assert-DataReplacementClosed $Config $id $journal
+        Remove-LauncherSessionRecoveryStage $stage $root;$stage='';Clear-LauncherRestorationPiaRequest $Config $id;$journal.Phase='Completed';$journal.Step='Completed';$journal|Add-Member NoteProperty CompletedUtc ([datetime]::UtcNow.ToString('o')) -Force;Write-TemplateStageManifest $path $journal;Reset-DataReplacementRuntime
+        Write-FlowStatus 'Instance restoration verified. Continuing normal startup.' -Key DataRecovery -Emulator
     }catch{if($journal){try{$journal.Phase='Queued';$journal|Add-Member NoteProperty LastError $_.Exception.Message -Force;Write-TemplateStageManifest $path $journal}catch{}};throw}
-    finally{foreach($lock in $locks){$lock.Dispose()};if($stage){Remove-LauncherSessionRecoveryStage $stage $root};$script:ReplacementFileTransaction=$false;Exit-EmulatorRestoreSlot;if($held){$mutex.ReleaseMutex()};$mutex.Dispose()}
+    finally{foreach($lock in $stageLocks.Values){$lock.Dispose()};foreach($lock in $locks){$lock.Dispose()};if($stage){Remove-LauncherSessionRecoveryStage $stage $root};$script:ReplacementFileTransaction=$false;Exit-EmulatorRestoreSlot;if($held){$mutex.ReleaseMutex()};$mutex.Dispose()}
 }
 
 
@@ -3595,7 +3872,7 @@ function Test-DataReplacementDisk {
 
 function Assert-DataReplacementClosed {
     param($Settings,[int]$Id,$Journal)
-    $inventory=Get-BootInventory $Settings;if(-not $inventory){throw 'Emulator inventory is unavailable; data replacement will retry.'}
+    $inventory=Get-BootInventory $Settings;if(-not $inventory){throw 'Emulator inventory is unavailable; instance restoration will retry.'}
     $row=$inventory[$Id];if($row -and ($row.ProcessId -gt 0 -or $row.AndroidStarted -or $row.UiProcessId -gt 0 -or $row.VmProcessId -gt 0)){throw 'The affected emulator is still running.'}
     if(@(Get-DataRecoveryHostProcesses $Settings $Id @($Journal.SourceHostProcesses) $inventory).Count){throw 'The affected emulator still has background processes.'}
 }
@@ -3608,7 +3885,7 @@ function Read-PendingDataReplacement {
     param($Settings=$Config,[int]$Id=$InstanceIndex,[switch]$IncludeDeferred)
     $path=Get-DataReplacementPath $Settings $Id;if(-not [IO.File]::Exists($path)){return $null}
     $entry=ConvertFrom-Json ([IO.File]::ReadAllText($path))
-    if($Id -le 0 -or $entry.Kind -cne 'DataReplacement' -or $entry.Id -ne $Id -or $entry.Version -ne 2 -or $entry.Token -notmatch '^[a-f0-9]{32}$' -or $entry.Phase -notin @('Queued','Closing','Preparing','Installing','Completed')){throw 'The data-replacement journal is invalid.'}
+    if($Id -le 0 -or $entry.Kind -cne 'DataReplacement' -or $entry.Id -ne $Id -or $entry.Version -ne 2 -or $entry.Token -notmatch '^[a-f0-9]{32}$' -or $entry.Phase -notin @('Queued','Closing','Preparing','Installing','Completed')){throw 'The instance-restoration journal is invalid.'}
     if($entry.Phase -eq 'Completed'){return $null}
     if($Settings.LauncherVpnOnly -and -not $IncludeDeferred){Assert-LauncherVpnOnlyDataRecoverySafe $Settings $Id $entry;return $null}
     return $entry
@@ -4177,7 +4454,7 @@ function Assert-HybridRecoveryPrecedence {
     if($script:CurrentEmulatorInstance){Sync-AppCrashBoot -BootIdentity ([long]$script:CurrentEmulatorInstance.ProcessId)}
     if($script:AppAttemptReplacementPending){
         $Config=$Config.Clone();$Config.GamePackage=[string]$script:AppAttemptReplacementPending
-        Request-DataReplacement 'The app/game attempt limit was already reached. Completing data replacement before checking Roblox endpoint status.'
+        Request-DataReplacement 'The app/game attempt limit was already reached. Completing instance restoration before checking Roblox endpoint status.'
     }
     if($script:AppCrashRestartPending){
         $Config=$Config.Clone();$Config.GamePackage=[string]$script:AppCrashRestartPending
@@ -4423,63 +4700,36 @@ function Test-NoRootAppCrashLimit {
 }
 function Save-OfflineEmulatorBackup {
     param($Settings,[int]$Id,$Sources,$Accounts)
-    if($Id -le 0){throw 'Template 0 is not an account backup target.'}
-    foreach($package in $Settings.GamePackages){if(-not $Accounts[$package] -or @($Accounts[$package].Missing).Count){throw 'App-data backup preflight has not passed.'}}
-    Assert-AllBackupEmulatorsClosed $Settings
-    $existing=Get-DiskBackupEntry $Settings $Id -Verify;if(Test-LauncherExpandedSessionBackup $existing){Remove-LauncherLegacyBackupFiles $Settings $Id;return}
-    $root=Get-DiskBackupRoot $Settings;[IO.Directory]::CreateDirectory($root)|Out-Null;Protect-DiskBackupDirectory $root
-    $token=[guid]::NewGuid().ToString('N');$generation='g-'+$token;$target=Join-Path $root "$Id";$stage=Join-Path $root ('.s-'+$Id+'-'+$token.Substring(0,12))
-    foreach($path in @($target,$stage)){Assert-LauncherManagedPath $path $root};[IO.Directory]::CreateDirectory($stage)|Out-Null;Protect-DiskBackupDirectory $stage
-    Initialize-OfflineDiskNative;$disk=[LauncherOfflineDisk]::new($Sources['data.vmdk']);$apps=@{};$sourceInfo=[IO.FileInfo]$Sources['data.vmdk'];$sourceLength=$sourceInfo.Length;$sourceTicks=$sourceInfo.LastWriteTimeUtc.Ticks
+    if($Id -le 0){throw 'LDPlayer 0 is not an account backup target.'};Assert-AllBackupEmulatorsClosed $Settings
+    foreach($package in $Settings.GamePackages){if(-not $Accounts[$package] -or @($Accounts[$package].Missing).Count){throw 'Native backup preflight has not passed.'}}
+    $existing=Get-DiskBackupEntry $Settings $Id;if(Test-LauncherNativeBackup $existing){return}
+    $liveData=Join-Path $Settings.LdPlayerInstallPath "vms/leidian$Id/data.vmdk";if([IO.Path]::GetFullPath($liveData) -ine [IO.Path]::GetFullPath($Sources['data.vmdk'])){throw "LDPlayer $Id needs its live instance files before a native backup can be created. The earlier backup was kept."}
+    if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped before applying backup settings.')}
+    Apply-LauncherBackupConfig $Settings $Id
+    $root=Get-DiskBackupRoot $Settings;[IO.Directory]::CreateDirectory($root)|Out-Null;Protect-DiskBackupDirectory $root;$token=[guid]::NewGuid().ToString('N');$generation='g-'+$token;$stage=Join-Path $root ('.native-'+$Id+'-'+$token);$target=Join-Path $root "$Id";Assert-LauncherManagedPath $stage $root;Assert-LauncherManagedPath $target $root;[IO.Directory]::CreateDirectory($stage)|Out-Null;Protect-DiskBackupDirectory $stage
+    $apps=@{};$disk=[LauncherOfflineDisk]::new($liveData)
+    try{foreach($package in $Settings.GamePackages){$apps[$package]=@{Profile=$Accounts[$package].Profile;CoreProof=@(Get-LauncherNativeCoreProof $disk $package)}}}finally{$disk.Dispose()}
+    $archive=Join-Path $stage 'instance.ldbk';$published='';$manifestPath=Join-Path $target 'manifest.json';$previous=''
     try{
-        foreach($package in $Settings.GamePackages){
-            $folder=Join-Path $stage "$package/$generation";[IO.Directory]::CreateDirectory($folder)|Out-Null;$prefix='data/'+$package
-            $cookie=$disk.TryRead($prefix+'/app_webview/Default/Cookies');if($null -eq $cookie){throw "LDPlayer $Id / $package : cookie database missing."}
-            $saved=[LauncherSessionFiles]::ConsolidateCookies($cookie,$disk.TryRead($prefix+'/app_webview/Default/Cookies-wal'),$disk.TryRead($prefix+'/app_webview/Default/Cookies-journal'),(Join-Path $folder 'Cookies'))
-            if($saved -cne $Accounts[$package].Session){throw 'The saved login session differs from preflight.'}
-            $entries=[Collections.Generic.List[object]]::new();$core=@{};$index=0
-            try{$tree=@($disk.SessionTree($package,(Get-LauncherSessionAssetPattern)))}catch{throw ("LDPlayer $Id / $package : app-data scan failed. "+$_.Exception.GetBaseException().Message)}
-            foreach($item in $tree){
-                if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped while saving app data.')}
-                $path=[string]$item.Path
-                if($item.Kind -in @('Socket','Fifo')){Write-Host ("LDPlayer $Id / $package : skipped runtime "+$item.Kind+" at /data/$package/$path");continue}
-                try{Assert-LauncherSessionRelativePath $path}catch{throw "LDPlayer $Id / $package : unsafe backup path /data/$package/$path"}
-                if((Test-LauncherSessionAssetPath $path) -or $path -cmatch '^app_webview/Default/Cookies-(?:wal|shm|journal)$'){continue}
-                if($path -ceq 'shared_prefs/pref.xml' -and -not $disk.ImportPathExists($prefix+'/shared_prefs/prefs.xml')){$path='shared_prefs/prefs.xml'}
-                $entry=@{RelativePath=$path;Kind=$item.Kind;Mode=$item.Mode;Length=0L;Sha256='';BackupName='';Link=$item.Link}
-                if($item.Kind -eq 'Link'){Assert-LauncherSessionRelativePath $item.Link}
-                if($item.Kind -eq 'File'){
-                    $name=if($path -ceq 'app_webview/Default/Cookies'){'Cookies'}elseif($path -ceq 'shared_prefs/prefs.xml'){'prefs.xml'}elseif($path -ceq 'files/appData/LocalStorage/appStorage.json'){'appStorage.json'}else{'f'+($index++).ToString('D6')+'.bin'}
-                    $file=Join-Path $folder $name
-                    $expectedHash='';if($name -cne 'Cookies'){try{$expectedHash=$disk.SaveSessionTreeFile($prefix+'/'+$item.Path,$file,[string]$Settings.StopFilePath)}catch{if(Test-FlowStopRequested){throw};throw ("LDPlayer $Id / $package : could not save /data/$package/$path. "+$_.Exception.GetBaseException().Message)}}
-                    $entry.BackupName=$generation+'/'+$name;$entry.Length=([IO.FileInfo]$file).Length;$entry.Sha256=(Get-FileHash -LiteralPath $file).Hash
-                    if($expectedHash -and $entry.Sha256 -cne $expectedHash){throw "LDPlayer $Id / $package : saved file differs from /data/$package/$path."}
-                    if($name -in (Get-LauncherSessionFileNames)){$core[$name]=@{BackupName=$entry.BackupName;Length=$entry.Length;Sha256=$entry.Sha256}}
-                }
-                $entries.Add($entry)
-            }
-            foreach($name in Get-LauncherSessionFileNames){if(-not $core[$name] -or $core[$name].Length -le 0){throw "LDPlayer $Id / $package : $name missing."}}
-            if($entries.Count -gt 20000){throw 'App-data backup exceeds the targeted-entry limit.'}
-            $apps[$package]=@{Files=$core;Entries=$entries.ToArray();Profile=$Accounts[$package].Profile}
+        Write-Host "LDPlayer $Id : creating native instance backup..."
+        $null=Invoke-LauncherNativeArchiveCommand $Settings backup $Id $archive $stage ([string]$Settings.StopFilePath)
+        Assert-AllBackupEmulatorsClosed $Settings;$layout=Assert-LauncherNativeArchive $Settings $archive $stage ([string]$Settings.StopFilePath)
+        $backup=@{Manifest=@{Apps=$apps}};Test-LauncherNativeRestoredAccounts $Settings $liveData $backup $stage
+        if($layout.DataOffset -ge 0){$nativeDisk=[LauncherOfflineDisk]::new($archive,[long]$layout.DataOffset,[long]$layout.DataLength);try{foreach($package in $Settings.GamePackages){$actual=@(Get-LauncherNativeCoreProof $nativeDisk $package);foreach($file in $apps[$package].CoreProof){$match=@($actual|Where-Object RelativePath -ceq $file.RelativePath);if($match.Count -ne 1 -or $match[0].Length -ne $file.Length -or $match[0].Sha256 -cne $file.Sha256){throw "Native archive session verification failed for $package."}}}}finally{$nativeDisk.Dispose()}}
+        if($layout.DataOffset -lt 0){
+            $check=Join-Path $stage 'targeted-check';[IO.Directory]::CreateDirectory($check)|Out-Null
+            $result=Invoke-LauncherOfflineTool (Get-LauncherNativeArchiveTool $Settings) @('e','-y',('-o'+$check),'--',$archive,'data.vmdk') $stage ([string]$Settings.StopFilePath) 900
+            if($result.ExitCode){throw 'The native backup could not be opened for targeted session verification.'}
+            Test-LauncherNativeRestoredAccounts $Settings (Join-Path $check 'data.vmdk') $backup $check;[IO.Directory]::Delete($check,$true)
         }
-        $sourceAfter=[IO.FileInfo]$Sources['data.vmdk'];if($sourceAfter.Length -ne $sourceLength -or $sourceAfter.LastWriteTimeUtc.Ticks -ne $sourceTicks){throw 'Source disk changed during app-data backup.'}
-        $disk.Dispose();$disk=$null
-        Assert-AllBackupEmulatorsClosed $Settings
-        [IO.Directory]::CreateDirectory($target)|Out-Null;Protect-DiskBackupDirectory $target
-        foreach($package in $Settings.GamePackages){$dest=Join-Path $target $package;[IO.Directory]::CreateDirectory($dest)|Out-Null;[IO.Directory]::Move((Join-Path $stage "$package/$generation"),(Join-Path $dest $generation))}
-        $manifestPath=Join-Path $target 'manifest.json';$previousManifest=if([IO.File]::Exists($manifestPath)){[IO.File]::ReadAllText($manifestPath)}else{$null}
-        try{
-            Write-TemplateStageManifest $manifestPath @{Version=4;Kind='SessionFilesBackup';Profile='NonAssetAppDataV1';OwnerId=$Id;SourceId=$Id;SavedUtc=[datetime]::UtcNow.ToString('o');Packages=@($Settings.GamePackages);Apps=$apps}
-            if(-not (Get-DiskBackupEntry $Settings $Id -Verify)){throw 'Expanded app-data backup did not verify.'}
-        }catch{
-            $failure=$_
-            if($previousManifest){Write-TemplateStageManifest $manifestPath (ConvertFrom-Json $previousManifest)}elseif([IO.File]::Exists($manifestPath)){[IO.File]::Delete($manifestPath)}
-            foreach($package in $Settings.GamePackages){$unused=Join-Path $target "$package/$generation";Assert-LauncherManagedPath $unused $root;if([IO.Directory]::Exists($unused)){[IO.Directory]::Delete($unused,$true)}}
-            throw $failure
-        }
-        Remove-LauncherLegacyBackupFiles $Settings $Id
-        Write-Host "LDPlayer $Id : app data saved; game-asset paths excluded."
-    }finally{if($disk){$disk.Dispose()};Assert-LauncherManagedPath $stage $root;if([IO.Directory]::Exists($stage)){[IO.Directory]::Delete($stage,$true)}}
+        Flush-ReplacementFile $archive;[IO.Directory]::CreateDirectory($target)|Out-Null;Protect-DiskBackupDirectory $target;$published=Join-Path $target $generation;[IO.Directory]::Move($stage,$published)
+        $previous=if([IO.File]::Exists($manifestPath)){[IO.File]::ReadAllText($manifestPath)}else{''}
+        Write-TemplateStageManifest $manifestPath @{Version=5;Kind='NativeInstanceBackup';OwnerId=$Id;SourceId=$Id;Archive=($generation+'/instance.ldbk');ArchiveBytes=([IO.FileInfo](Join-Path $published 'instance.ldbk')).Length;SavedUtc=[datetime]::UtcNow.ToString('o');Packages=@($Settings.GamePackages);Apps=$apps}
+        $null=Get-DiskBackupEntry $Settings $Id -Verify
+        Write-Host "LDPlayer $Id : native backup saved."
+    }catch{
+        $failure=$_;if($published){if($previous){Write-TemplateStageManifest $manifestPath (ConvertFrom-Json $previous)}elseif([IO.File]::Exists($manifestPath)){[IO.File]::Delete($manifestPath)};Assert-LauncherManagedPath $published $root;if([IO.Directory]::Exists($published)){[IO.Directory]::Delete($published,$true)}};throw $failure
+    }finally{if([IO.Directory]::Exists($stage)){[IO.Directory]::Delete($stage,$true)}}
 }
 function Get-LauncherTemplateFileStatus {
     param($Settings)
@@ -4555,36 +4805,19 @@ function Set-DiskBackupNotice {
 }
 function Get-DiskBackupEntry {
     param($Settings=$Config,[int]$Id=$InstanceIndex,[switch]$Verify,[switch]$RequireHashes)
-    $root=Get-DiskBackupRoot $Settings;$directory=Join-Path $root "$Id";Assert-LauncherManagedPath $directory $root
-    $manifest=Join-Path $directory 'manifest.json';if(-not [IO.File]::Exists($manifest)){return $null}
-    $entry=ConvertFrom-Json ([IO.File]::ReadAllText($manifest));if($entry.Kind -cne 'SessionFilesBackup' -or $entry.Version -notin @(2,3,4)){return $null}
-    if($entry.OwnerId -ne $Id -or $Id -le 0){throw "Backup $Id has invalid ownership."}
-    $backup=@{Directory=$directory;Manifest=$entry}
-    if($entry.Version -eq 4 -and -not (Test-LauncherExpandedSessionBackup $backup)){throw 'Unsupported expanded app-data backup profile.'}
-    $packages=if(@($Settings.GamePackages).Count){@($Settings.GamePackages)}else{@($entry.Packages)}
-    foreach($package in $packages){
-        if($package -notmatch '^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$'){throw 'Invalid backup app package.'}
-        $app=$entry.Apps.$package;if(-not $app){return $null}
-        $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-        $plan=@(Get-LauncherSessionBackupFilePlan $backup $package);if($plan.Count -gt 20000){throw 'App-data backup exceeds the targeted-entry limit.'}
-        foreach($item in $plan){
-            if(-not $seen.Add($item.RelativePath)){throw 'A saved app-data path is duplicated.'}
-            if($item.Mode -lt 0 -or $item.Mode -gt 4095){throw 'Invalid app-data permissions.'}
-            if($item.Kind -eq 'Link'){Assert-LauncherSessionRelativePath $item.Link;continue}
-            if($item.Kind -ne 'File'){continue}
-            $file=Join-Path $directory "$package/$($item.BackupName)";Assert-LauncherManagedPath $file $directory
-            if($item.Length -lt 0 -or $item.Sha256 -notmatch '^[A-Fa-f0-9]{64}$' -or -not [IO.File]::Exists($file)){return $null}
-            if(([IO.FileInfo]$file).Length -ne $item.Length){throw "Backup $Id / $package contains an incomplete file."}
-            if(($Verify -or $RequireHashes) -and (Get-FileHash -LiteralPath $file).Hash -ine $item.Sha256){throw "Backup $Id / $package failed file verification."}
-        }
-        foreach($name in Get-LauncherSessionFileNames){
-            $record=$app.Files.$name;if(-not $record -or $record.Length -le 0){return $null}
-            $file=Get-LauncherSessionCoreBackupPath $backup $package $name
-            if(-not [IO.File]::Exists($file) -or ([IO.FileInfo]$file).Length -ne $record.Length){return $null}
-            if($entry.Version -eq 4){$core=@($plan|Where-Object{$_.Kind -eq 'File' -and $_.RelativePath -ceq (Get-LauncherSessionRelativePath $name)});if($core.Count -ne 1 -or $core[0].BackupName -cne $record.BackupName -or $core[0].Sha256 -ine $record.Sha256){throw 'Expanded backup core-file mapping is inconsistent.'}}
-        }
+    if($Settings.NativeExportToken -and $script:NativeExportBackups -and $script:NativeExportBackups.Token -ceq $Settings.NativeExportToken -and $script:NativeExportBackups.Entries.ContainsKey($Id)){return $script:NativeExportBackups.Entries[$Id]}
+    $root=Get-DiskBackupRoot $Settings;$directory=Join-Path $root "$Id";Assert-LauncherManagedPath $directory $root;$path=Join-Path $directory 'manifest.json'
+    if(-not [IO.File]::Exists($path)){return $null};$entry=ConvertFrom-Json ([IO.File]::ReadAllText($path))
+    if($entry.Kind -cne 'NativeInstanceBackup'){return $null}
+    if($entry.Version -ne 5 -or $Id -le 0 -or $entry.OwnerId -ne $Id -or $entry.Archive -cnotmatch '^g-[a-f0-9]{32}/instance\.ldbk$' -or [long]$entry.ArchiveBytes -lt 32){throw "Native backup $Id has invalid metadata."}
+    $archive=Join-Path $directory $entry.Archive;Assert-LauncherManagedPath $archive $directory
+    if(-not [IO.File]::Exists($archive) -or ([IO.FileInfo]$archive).Length -ne [long]$entry.ArchiveBytes){throw "Native backup $Id is incomplete. Existing recovery records were kept."}
+    foreach($package in @($Settings.GamePackages)){
+        if($package -notmatch '^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$' -or -not $entry.Apps.$package -or @($entry.Apps.$package.CoreProof).Count -lt 3){throw "Native backup $Id has incomplete account metadata."}
+        foreach($file in @($entry.Apps.$package.CoreProof)){Assert-LauncherSessionRelativePath ([string]$file.RelativePath);if($file.Sha256 -notmatch '^[A-Fa-f0-9]{64}$' -or [long]$file.Length -lt 0){throw 'Invalid targeted session proof in native backup.'}}
     }
-    return $backup
+    if($Verify -or $RequireHashes){$null=Assert-LauncherNativeArchive $Settings $archive $directory ([string]$Settings.StopFilePath)}
+    return @{Directory=$directory;Manifest=$entry;ArchivePath=$archive}
 }
 function Update-LauncherTemplateWarningUi {
     if(-not $Ui -or -not $Ui.Form){return}
@@ -4607,7 +4840,7 @@ function Assert-AllBackupEmulatorsClosed {
     foreach($entry in $inventory.Values){if($entry.ProcessId -gt 0 -or $entry.AndroidStarted -or $entry.UiProcessId -gt 0 -or $entry.VmProcessId -gt 0){throw 'An emulator is still running. Backup requires every instance, including excluded IDs and template 0, to be closed.'}}
 }
 function Initialize-OfflineDiskNative {
-if('LauncherSessionFiles' -as [type]){return};$gate=[string]::Intern('Launcher.SessionFiles.Native');[Threading.Monitor]::Enter($gate);try{if(-not ('LauncherSessionFiles' -as [type])){Add-Type -TypeDefinition @'
+if('LauncherSessionFiles' -as [type]){return};$gate=[string]::Intern('Launcher.SessionFiles.Native');[Threading.Monitor]::Enter($gate);try{if(-not ('LauncherSessionFiles' -as [type])){Add-Type -ReferencedAssemblies @('System.dll','System.Core.dll','System.Drawing.dll','System.IO.Compression.dll','System.IO.Compression.FileSystem.dll') -TypeDefinition @'
 using System;
 using System.IO;
 using System.Text;
@@ -4618,9 +4851,13 @@ using System.Diagnostics;
 
 public sealed partial class LauncherOfflineDisk : IDisposable {
     readonly FileStream file;
+    readonly long physicalBase,physicalLength;readonly bool boundedPhysical;
     readonly long capacity, grain, directory;
     readonly int entries;
     readonly Dictionary<long,byte[]> tables=new Dictionary<long,byte[]>();
+    readonly Dictionary<uint,byte[]> inodeCache=new Dictionary<uint,byte[]>();
+    readonly Dictionary<uint,Dictionary<string,uint>> childCache=new Dictionary<uint,Dictionary<string,uint>>();
+    readonly bool cacheMetadata;int cachedChildNames;
     long fsBase;
     int blockSize,inodeSize,descSize;
     uint inodesPerGroup;
@@ -4628,9 +4865,13 @@ public sealed partial class LauncherOfflineDisk : IDisposable {
     static uint U32(byte[] b,int p){return BitConverter.ToUInt32(b,p);}
     static long U64(byte[] b,int p){ulong n=BitConverter.ToUInt64(b,p);if(n>Int64.MaxValue)throw new IOException("Disk offset exceeds supported range.");return (long)n;}
     public LauncherOfflineDisk(string path):this(path,false){}
-    LauncherOfflineDisk(string path,bool writable){
+    LauncherOfflineDisk(string path,bool writable):this(path,writable,0,-1){}
+    public LauncherOfflineDisk(string path,long offset,long length):this(path,false,offset,length){}
+    LauncherOfflineDisk(string path,bool writable,long sliceOffset,long length){
+        cacheMetadata=!writable;
         file=new FileStream(path,FileMode.Open,writable?FileAccess.ReadWrite:FileAccess.Read,writable?FileShare.None:FileShare.Read);
         try {
+            physicalBase=sliceOffset;boundedPhysical=length>=0;physicalLength=length<0?file.Length:length;if(sliceOffset<0||physicalLength<0||sliceOffset>file.Length-physicalLength)throw new IOException("Invalid native archive disk bounds.");
             byte[] h=Physical(0,80);
             if(Encoding.ASCII.GetString(h,0,4)!="KDMV"||(U32(h,8)&0x10000)!=0)throw new IOException("Unsupported VMDK layout.");
             capacity=checked(U64(h,12)*512);grain=checked(U64(h,20)*512);entries=checked((int)U32(h,44));directory=checked(U64(h,56)*512);
@@ -4648,8 +4889,8 @@ public sealed partial class LauncherOfflineDisk : IDisposable {
         }catch{file.Dispose();throw;}
     }
     byte[] Physical(long offset,int count){
-        if(offset<0||count<0||offset>file.Length-count)throw new IOException("Incomplete disk read.");
-        byte[] b=new byte[count];file.Position=offset;int p=0;
+        if(offset<0||count<0||offset>(boundedPhysical?physicalLength:file.Length)-count)throw new IOException("Incomplete disk read.");
+        byte[] b=new byte[count];file.Position=checked(physicalBase+offset);int p=0;
         while(p<count){int n=file.Read(b,p,count-p);if(n==0)throw new IOException("Incomplete disk read.");p+=n;}return b;
     }
     byte[] Read(long offset,int count){
@@ -4670,10 +4911,12 @@ public sealed partial class LauncherOfflineDisk : IDisposable {
     byte[] Block(long number){return Read(checked(fsBase+number*blockSize),blockSize);}
     byte[] Inode(uint number){
         if(number==0)throw new IOException("Invalid inode.");
+        byte[] cached;if(cacheMetadata&&inodeCache.TryGetValue(number,out cached))return cached;
         long group=(number-1)/inodesPerGroup,index=(number-1)%inodesPerGroup;
         byte[] desc=Read(fsBase+(blockSize==1024?2:1)*(long)blockSize+group*descSize,descSize);
         long table=U32(desc,8)+(descSize>=64?(long)U32(desc,40)*4294967296L:0);
-        return Read(checked(fsBase+table*blockSize+index*inodeSize),inodeSize);
+        byte[] result=Read(checked(fsBase+table*blockSize+index*inodeSize),inodeSize);
+        if(cacheMetadata&&inodeCache.Count<32768)inodeCache[number]=result;return result;
     }
     void Extents(byte[] tree,byte[] result,int budget){
         if(budget<0||U16(tree,0)!=0xf30a)throw new IOException("Invalid extent tree.");
@@ -4709,13 +4952,17 @@ public sealed partial class LauncherOfflineDisk : IDisposable {
         }return result;
     }
     uint Child(uint number,string name){
+        Dictionary<string,uint> children;uint found;
+        if(cacheMetadata&&childCache.TryGetValue(number,out children)){if(children.TryGetValue(name,out found))return found;throw new FileNotFoundException("An account-data file is missing.");}
         if((U16(Inode(number),0)&0xf000)!=0x4000)throw new FileNotFoundException("An account-data directory is missing.");
-        byte[] b=Data(number);
+        byte[] b=Data(number);children=new Dictionary<string,uint>(StringComparer.Ordinal);
         for(int p=0;p+8<=b.Length;){
             uint ino=U32(b,p);int length=U16(b,p+4),n=b[p+6];
             if(length<8||p+length>b.Length||n>length-8)throw new IOException("Invalid directory entry.");
-            if(ino!=0&&Encoding.UTF8.GetString(b,p+8,n)==name)return ino;p+=length;
-        }throw new FileNotFoundException("An account-data file is missing.");
+            if(ino!=0){string child=Encoding.UTF8.GetString(b,p+8,n);if(children.ContainsKey(child))throw new IOException("Duplicate account-data directory entry.");children.Add(child,ino);}p+=length;
+        }
+        if(cacheMetadata&&children.Count<=200000){if(cachedChildNames+children.Count>200000){childCache.Clear();cachedChildNames=0;}childCache[number]=children;cachedChildNames+=children.Count;}
+        if(children.TryGetValue(name,out found))return found;throw new FileNotFoundException("An account-data file is missing.");
     }
     byte[] Get(string path,int depth){
         if(depth>8)throw new IOException("Too many symbolic links.");
@@ -5107,6 +5354,11 @@ public sealed class LauncherSessionTreeEntry {
  public string Path,Kind,Link;public long Length,Uid,Gid;public int Mode;
 }
 public sealed partial class LauncherOfflineDisk {
+ public LauncherSessionTreeEntry TargetedFileMetadata(string path){
+  uint number=ExportResolveWithoutFinalLink(path);byte[] inode=Inode(number);int kind=U16(inode,0)&0xf000;
+  if(kind!=0x8000)throw new IOException("Targeted identity/session path is not a regular file: /"+path);
+  return new LauncherSessionTreeEntry{Path=path,Kind="File",Length=U32(inode,4)+(long)U32(inode,108)*4294967296L,Mode=U16(inode,0)&0xfff,Uid=U16(inode,2)+(long)U16(inode,120)*65536,Gid=U16(inode,24)+(long)U16(inode,122)*65536};
+ }
  public LauncherSessionTreeEntry[] SessionTree(string package){return SessionTree(package,null);}
  public LauncherSessionTreeEntry[] SessionTree(string package,string excludedPathPattern){
   if(!System.Text.RegularExpressions.Regex.IsMatch(package,@"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$"))throw new IOException("Invalid app package.");
@@ -5159,6 +5411,147 @@ public static class LauncherSessionTreeArchive {
    }output.Write(new byte[1024],0,1024);output.Flush(true);
   }return dirs.Count;
  }
+}
+
+public sealed class LauncherStrictAssetResult {
+ public string Path,Format,Sha256;public long Bytes,DecodedBytes;public int DecodedObjects,DatabaseRows,DatabaseCells;
+ public bool ExactCookie,ExactCookieUtf16,ExactCookieBase64,ExactCookieHex,ExactUserId;
+ public System.Collections.Generic.Dictionary<string,int> Labels=new System.Collections.Generic.Dictionary<string,int>();
+ public System.Collections.Generic.Dictionary<string,int> ValueFields=new System.Collections.Generic.Dictionary<string,int>();
+ public System.Collections.Generic.List<string> Containers=new System.Collections.Generic.List<string>(),Limitations=new System.Collections.Generic.List<string>(),DatabaseTables=new System.Collections.Generic.List<string>();
+}
+public sealed class LauncherStrictAssetPolicy {
+ static readonly string[] fieldNames={".roblosecurity","roblosecurity","refreshtoken","refresh_token","accesstoken","access_token","authtoken","auth_token","accountblob","set-cookie"};
+ readonly System.Collections.Generic.List<int[]> fieldNext=new System.Collections.Generic.List<int[]>();
+ readonly System.Collections.Generic.List<System.Collections.Generic.List<int>> fieldEnds=new System.Collections.Generic.List<System.Collections.Generic.List<int>>();
+ public LauncherStrictAssetPolicy(){
+  fieldNext.Add(new int[256]);fieldEnds.Add(new System.Collections.Generic.List<int>());
+  for(int p=0;p<fieldNames.Length;p++){int state=0;foreach(char ch in fieldNames[p]){if(fieldNext[state][ch]==0){fieldNext[state][ch]=fieldNext.Count;fieldNext.Add(new int[256]);fieldEnds.Add(new System.Collections.Generic.List<int>());}state=fieldNext[state][ch];}fieldEnds[state].Add(p);}
+  int[] fail=new int[fieldNext.Count];var queue=new System.Collections.Generic.Queue<int>();for(int ch=0;ch<256;ch++)if(fieldNext[0][ch]!=0)queue.Enqueue(fieldNext[0][ch]);
+  while(queue.Count>0){int state=queue.Dequeue();for(int ch=0;ch<256;ch++){int next=fieldNext[state][ch];if(next==0){fieldNext[state][ch]=fieldNext[fail[state]][ch];continue;}fail[next]=fieldNext[fail[state]][ch];fieldEnds[next].AddRange(fieldEnds[fail[next]]);queue.Enqueue(next);}}
+ }
+ void ScanFields(string text,LauncherStrictAssetResult result){
+  int state=0;for(int i=0;i<text.Length;i++){int ch=text[i];if(ch>=65&&ch<=90)ch+=32;state=ch<256?fieldNext[state][ch]:0;if(fieldEnds[state].Count==0)continue;
+   foreach(int field in fieldEnds[state]){int at=i+1;if(at<text.Length&&(text[at]=='\"'||text[at]=='\''))at++;while(at<text.Length&&System.Char.IsWhiteSpace(text[at]))at++;if(at>=text.Length||(text[at]!=':'&&text[at]!='='))continue;at++;while(at<text.Length&&System.Char.IsWhiteSpace(text[at]))at++;if(at<text.Length&&(text[at]=='\"'||text[at]=='\''))at++;
+    int start=at;while(at<text.Length&&at-start<4096){char value=text[at];if(value<=32||value=='\"'||value=='\''||value=='<'||value=='>'||value==';'||value==','||value=='}'||value=='{')break;at++;}
+    if(at-start>=8){string value=text.Substring(start,at-start);if(!value.StartsWith("function",System.StringComparison.OrdinalIgnoreCase)&&!value.StartsWith("return",System.StringComparison.OrdinalIgnoreCase))Add(result.ValueFields,fieldNames[field]);}
+   }
+  }
+ }
+ readonly System.Text.RegularExpressions.Regex labels=new System.Text.RegularExpressions.Regex(@"(?i)\.ROBLOSECURITY|roblosecurity|authenticationticket|authticket|refreshtoken|refresh_token|accesstoken|access_token|id_token|authtoken|auth_token|accountblob|set-cookie|csrf-token|x-csrf-token|sessionid|session_id|userid|username|loggedin|isloggedin|login|authentication|session",System.Text.RegularExpressions.RegexOptions.Compiled,System.TimeSpan.FromSeconds(2));
+ readonly System.Text.Encoding single=System.Text.Encoding.GetEncoding(28591);
+ readonly System.Collections.Generic.HashSet<string> visited=new System.Collections.Generic.HashSet<string>();
+ readonly System.Collections.Generic.Dictionary<string,bool> decisions=new System.Collections.Generic.Dictionary<string,bool>(System.StringComparer.OrdinalIgnoreCase);
+ readonly System.Collections.Generic.Dictionary<string,byte[]> decoded=new System.Collections.Generic.Dictionary<string,byte[]>();long cachedDecodedBytes;
+ string cookie,cookieB64,cookieHex,userId;long decodedBudget;string zstdTool;
+ public void Configure(string session,string id,string zstd){cookie=session;cookieB64=System.Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(session));cookieHex=System.BitConverter.ToString(System.Text.Encoding.UTF8.GetBytes(session)).Replace("-","");userId=id;zstdTool=zstd;decisions.Clear();decoded.Clear();cachedDecodedBytes=0;}
+ byte[] Decode(byte[] bytes,string format){string key=Hash(bytes);byte[] found;if(decoded.TryGetValue(key,out found))return found;byte[] result=format=="Zstandard"?Zstd(bytes):Inflate(bytes,format=="gzip");if(cachedDecodedBytes+result.LongLength<=67108864){decoded[key]=result;cachedDecodedBytes+=result.LongLength;}return result;}
+ void Add(System.Collections.Generic.Dictionary<string,int> d,string k){k=k.ToLowerInvariant();int n;d.TryGetValue(k,out n);d[k]=n+1;}
+ string Hash(byte[] b){using(var s=System.Security.Cryptography.SHA256.Create())return System.BitConverter.ToString(s.ComputeHash(b)).Replace("-","");}
+ bool Has(byte[] b,int at,string s){if(at<0||b.Length-at<s.Length)return false;for(int i=0;i<s.Length;i++)if(b[at+i]!=(byte)s[i])return false;return true;}
+ public string Format(byte[] b){
+  if(Has(b,0,"RBXH"))return "RBXH cache wrapper";
+  if(Has(b,0,"SQLite format 3"))return "SQLite database";
+  if(b.Length>=4&&((b[0]==0x37&&b[1]==0x7f&&b[2]==6&&(b[3]==0x82||b[3]==0x83))))return "SQLite WAL";
+  if(Has(b,0,"<roblox!"))return "Roblox binary model";if(Has(b,0,"<roblox")||Has(b,0,"<?xml"))return "XML/text";
+  if(b.Length>3&&b[0]==0x1f&&b[1]==0x8b)return "gzip";
+  if(b.Length>3&&b[0]==0x28&&b[1]==0xb5&&b[2]==0x2f&&b[3]==0xfd)return "Zstandard";
+  if(Has(b,0,"PK\x03\x04"))return "ZIP";
+  if(b.Length>6&&(b[0]&15)==8&&(((int)b[0]*256+b[1])%31)==0)return "zlib";
+  if(b.Length>8&&Has(b,0,"\x89PNG"))return "PNG";if(b.Length>3&&b[0]==255&&b[1]==216)return "JPEG";
+  if(Has(b,0,"RIFF"))return "RIFF media";if(Has(b,0,"OggS"))return "Ogg media";if(Has(b,0,"DDS "))return "DDS texture";
+  if(b.Length==0)return "Empty";
+  int text=0;for(int i=0;i<System.Math.Min(4096,b.Length);i++)if(b[i]==9||b[i]==10||b[i]==13||(b[i]>=32&&b[i]<127))text++;
+  return text>=System.Math.Min(4096,b.Length)*0.9?"Text/JSON/source":"Other binary/container";
+ }
+ byte[] ReadStream(System.IO.Stream input,int limit){using(var output=new System.IO.MemoryStream()){var buffer=new byte[65536];int n;while((n=input.Read(buffer,0,buffer.Length))>0){if(output.Length+n>limit)throw new System.IO.IOException("Decoded object exceeds the 256 MiB audit bound.");output.Write(buffer,0,n);}return output.ToArray();}}
+ byte[] Inflate(byte[] b,bool gzip){using(var input=new System.IO.MemoryStream(b,gzip?0:2,gzip?b.Length:b.Length-6)){using(System.IO.Stream zip=gzip?(System.IO.Stream)new System.IO.Compression.GZipStream(input,System.IO.Compression.CompressionMode.Decompress):new System.IO.Compression.DeflateStream(input,System.IO.Compression.CompressionMode.Decompress)){return ReadStream(zip,268435456);}}}
+ byte[] Zstd(byte[] b){
+  var start=new System.Diagnostics.ProcessStartInfo(zstdTool,"-d -q -c");start.UseShellExecute=false;start.CreateNoWindow=true;start.RedirectStandardInput=true;start.RedirectStandardOutput=true;start.RedirectStandardError=true;
+  using(var p=System.Diagnostics.Process.Start(start)){
+   var writer=System.Threading.Tasks.Task.Run(delegate{p.StandardInput.BaseStream.Write(b,0,b.Length);p.StandardInput.Close();});
+   var reader=System.Threading.Tasks.Task.Run(delegate{return ReadStream(p.StandardOutput.BaseStream,268435456);});var err=p.StandardError.ReadToEndAsync();
+   if(!p.WaitForExit(30000)){p.Kill();throw new System.IO.IOException("Zstandard decode timed out.");}writer.GetAwaiter().GetResult();byte[] result=reader.GetAwaiter().GetResult();err.GetAwaiter().GetResult();if(p.ExitCode!=0)throw new System.IO.IOException("Zstandard decode did not complete.");return result;
+  }
+ }
+ byte[] Lz4(byte[] src,int offset,int count,int length){
+  if(length<0||length>268435456)throw new System.IO.IOException("Roblox chunk exceeds audit decode bound.");byte[] dst=new byte[length];int end=offset+count,pos=offset,outpos=0;
+  while(pos<end){int token=src[pos++],literal=token>>4;if(literal==15){int more;do{if(pos>=end)throw new System.IO.IOException("Truncated LZ4 literals.");more=src[pos++];literal=checked(literal+more);}while(more==255);}
+   if(pos+literal>end||outpos+literal>length)throw new System.IO.IOException("Invalid LZ4 literal size.");System.Buffer.BlockCopy(src,pos,dst,outpos,literal);pos+=literal;outpos+=literal;if(pos==end)break;
+   if(pos+2>end)throw new System.IO.IOException("Truncated LZ4 match.");int distance=src[pos]|src[pos+1]<<8;pos+=2;if(distance==0||distance>outpos)throw new System.IO.IOException("Invalid LZ4 match offset.");int match=(token&15)+4;if((token&15)==15){int more;do{if(pos>=end)throw new System.IO.IOException("Truncated LZ4 match length.");more=src[pos++];match=checked(match+more);}while(more==255);}
+   if(outpos+match>length)throw new System.IO.IOException("Invalid LZ4 match size.");for(int i=0;i<match;i++){dst[outpos]=dst[outpos-distance];outpos++;}
+  }if(outpos!=length)throw new System.IO.IOException("LZ4 decoded size mismatch.");return dst;
+ }
+ void ScanBytes(byte[] b,LauncherStrictAssetResult result,int depth,string location){
+  if(depth>6){result.Limitations.Add(location+": nested depth exceeds six.");return;}
+  if(depth>0){decodedBudget+=b.Length;if(decodedBudget>1073741824){result.Limitations.Add(location+": decoded total exceeds 1 GiB/file.");return;}result.DecodedObjects++;result.DecodedBytes+=b.Length;}
+  string text=single.GetString(b);
+  if(!System.String.IsNullOrEmpty(cookie)){result.ExactCookie|=text.Contains(cookie);result.ExactCookieBase64|=text.Contains(cookieB64);result.ExactCookieHex|=text.IndexOf(cookieHex,System.StringComparison.OrdinalIgnoreCase)>=0;result.ExactCookieUtf16|=text.Contains(single.GetString(System.Text.Encoding.Unicode.GetBytes(cookie)));}
+  if(!System.String.IsNullOrEmpty(userId))result.ExactUserId|=text.Contains(userId);
+  
+  ScanFields(text,result);
+  string format=Format(b);
+  try{
+   if(format=="RBXH cache wrapper"){
+    if(b.Length<37||System.BitConverter.ToInt32(b,4)!=2)throw new System.IO.IOException("Unrecognized RBXH wrapper geometry.");
+    long url=System.BitConverter.ToUInt32(b,8);if(url>b.Length-37)throw new System.IO.IOException("Unrecognized RBXH URL bounds.");
+    long headers=System.BitConverter.ToUInt32(b,(int)(17+url)),payload=System.BitConverter.ToUInt32(b,(int)(25+url)),offset=37+url+headers;
+    if(offset>b.Length||payload!=b.Length-offset)throw new System.IO.IOException("Unrecognized RBXH payload bounds.");
+    byte[] output=new byte[(int)payload];System.Buffer.BlockCopy(b,(int)offset,output,0,output.Length);result.Containers.Add(location+": RBXH v2 cache payload");ScanBytes(output,result,depth+1,location+"/cache-payload");
+   }else if(format=="gzip"||format=="zlib"||format=="Zstandard"){
+    string key=Hash(b);if(!visited.Add(key))return;result.Containers.Add(location+": "+format);byte[] output=Decode(b,format);ScanBytes(output,result,depth+1,location+"/decoded");
+   }else if(format=="ZIP"){
+    result.Containers.Add(location+": ZIP");using(var mem=new System.IO.MemoryStream(b))using(var zip=new System.IO.Compression.ZipArchive(mem,System.IO.Compression.ZipArchiveMode.Read)){
+     int index=0;foreach(var entry in zip.Entries){if(entry.FullName.EndsWith("/"))continue;using(var stream=entry.Open()){ScanBytes(ReadStream(stream,268435456),result,depth+1,location+"/ZIP-entry-"+(index++));}}
+    }
+   }else if(format=="Roblox binary model"){
+    int at=32,index=0;while(at+16<=b.Length){string tag=System.Text.Encoding.ASCII.GetString(b,at,4);int compressed=System.BitConverter.ToInt32(b,at+4),plain=System.BitConverter.ToInt32(b,at+8);at+=16;
+     if(compressed<0||plain<0||at+(long)(compressed>0?compressed:plain)>b.Length)throw new System.IO.IOException("Invalid Roblox chunk bounds.");int n=compressed>0?compressed:plain;byte[] output;
+     if(compressed>0){if(n>=4&&b[at]==0x28&&b[at+1]==0xb5&&b[at+2]==0x2f&&b[at+3]==0xfd){byte[] packed=new byte[n];System.Buffer.BlockCopy(b,at,packed,0,n);output=Zstd(packed);}else output=Lz4(b,at,n,plain);}else{output=new byte[n];System.Buffer.BlockCopy(b,at,output,0,n);}
+     result.Containers.Add(location+": Roblox chunk "+index+" "+tag.TrimEnd('\0')+(compressed>0?" compressed":" uncompressed"));ScanBytes(output,result,depth+1,location+"/chunk-"+index);index++;at+=n;if(tag=="END\0")break;
+    }
+   }else if(format=="Other binary/container"){
+    int found=0;for(int at=1;at<System.Math.Min(b.Length-4,4096)&&found<16;at++){
+     bool zstd=b[at]==0x28&&b[at+1]==0xb5&&b[at+2]==0x2f&&b[at+3]==0xfd,gzip=b[at]==0x1f&&b[at+1]==0x8b&&b[at+2]==8;
+     if(!zstd&&!gzip)continue;byte[] packed=new byte[b.Length-at];System.Buffer.BlockCopy(b,at,packed,0,packed.Length);
+     try{byte[] output=zstd?Zstd(packed):Inflate(packed,true);result.Containers.Add(location+": embedded "+(zstd?"Zstandard":"gzip")+" at "+at);ScanBytes(output,result,depth+1,location+"/embedded-"+at);found++;}catch(System.Exception){result.Limitations.Add(location+": embedded compressed signature at "+at+" could not be decoded.");}
+    }
+   }
+  }catch(System.Exception e){result.Limitations.Add(location+": "+e.GetType().Name+" while decoding "+format+".");}
+ }
+ public LauncherStrictAssetResult Scan(string file,string path){
+  byte[] b=System.IO.File.ReadAllBytes(file);var result=new LauncherStrictAssetResult{Path=path,Bytes=b.LongLength,Format=Format(b),Sha256=Hash(b)};decodedBudget=0;visited.Clear();ScanBytes(b,result,0,"file");return result;
+ }
+ public bool IsAsset(string path,string file){return IsAsset(path,file,null);}
+ public bool IsAsset(string path,string file,string knownHash){
+  if(!Candidate(path))return false;
+  try{
+   var info=new System.IO.FileInfo(file);if(info.Length==0||info.Length>268435456)return false;
+   bool decision;if(!System.String.IsNullOrEmpty(knownHash)&&decisions.TryGetValue(knownHash,out decision))return decision;
+   byte[] bytes=System.IO.File.ReadAllBytes(file);string hash=System.String.IsNullOrEmpty(knownHash)?Hash(bytes):knownHash;decodedBudget=0;visited.Clear();decoded.Clear();cachedDecodedBytes=0;
+   decision=false;if(Proof(bytes,0)){var scan=new LauncherStrictAssetResult{Path=path,Bytes=bytes.LongLength,Format=Format(bytes),Sha256=hash};ScanBytes(bytes,scan,0,"file");decision=scan.Limitations.Count==0&&!scan.ExactCookie&&!scan.ExactCookieUtf16&&!scan.ExactCookieBase64&&!scan.ExactCookieHex&&scan.ValueFields.Count==0;}
+   if(decisions.Count<20000)decisions[hash]=decision;return decision;
+  }catch(System.Exception){return false;}finally{decoded.Clear();cachedDecodedBytes=0;}
+ }
+ public bool Candidate(string path){return System.Text.RegularExpressions.Regex.IsMatch(path,@"^(?:cache/rbx-storage(?:/|$)|files/(?:ota_rbxm_decompressed_cache(?:/|$)|UniversalApp_cache(?:_checksum)?$)|files/appData/(?:OTAPatchBackups(?:/|$)|rbx-storage\.(?:db(?:-(?:wal|shm|journal))?|id)$))",System.Text.RegularExpressions.RegexOptions.CultureInvariant);}
+ bool Proof(byte[] b,int depth){
+  if(depth>3)return false;string format=Format(b);
+  if(format=="RBXH cache wrapper"){
+   if(b.Length<37||System.BitConverter.ToInt32(b,4)!=2)return false;
+   long url=System.BitConverter.ToUInt32(b,8);if(url>b.Length-37)return false;
+   long headers=System.BitConverter.ToUInt32(b,(int)(17+url)),size=System.BitConverter.ToUInt32(b,(int)(25+url)),offset=37+url+headers;
+   if(offset>b.Length||size!=b.Length-offset)return false;byte[] payload=new byte[(int)size];System.Buffer.BlockCopy(b,(int)offset,payload,0,payload.Length);return Proof(payload,depth+1);
+  }
+  if(format=="gzip"||format=="zlib"||format=="Zstandard")return Proof(Decode(b,format),depth+1);
+  if(format=="Roblox binary model"){
+   if(b.Length<48)return false;int at=32,chunks=0;
+   while(at+16<=b.Length){string tag=System.Text.Encoding.ASCII.GetString(b,at,4);int packed=System.BitConverter.ToInt32(b,at+4),plain=System.BitConverter.ToInt32(b,at+8);if(packed<0||plain<0)return false;at+=16;int size=packed>0?packed:plain;if((long)at+size>b.Length)return false;at+=size;chunks++;if(tag=="END\0")return at==b.Length&&chunks>=2;}
+   return false;
+  }
+  if(format=="PNG"||format=="JPEG")using(var stream=new System.IO.MemoryStream(b,false))using(var image=System.Drawing.Image.FromStream(stream,false,true))return image.Width>0&&image.Height>0;
+  return false;
+ }
+
 }
 
 '@
@@ -5376,20 +5769,20 @@ function Confirm-NoRootAdb {
 
 function Request-DataReplacement {
     param([string]$Reason,[switch]$AdbConnection)
-    if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped before queuing data replacement.')}
+    if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped before queuing instance restoration.')}
     if($Config.LauncherVpnOnly){
         Assert-PoolSetupTurn
         Assert-LauncherVpnOnlyDataRecoverySafe
         $script:PendingDataReplacement=$false;$script:PendingRecoveryKind=$null;$script:PendingEmulatorRestore=$null
         $script:PiaRecoveryPending=$true;$script:VpnConnectionFailureCount=0
-        Write-FlowStatus ($Reason+' VPN-only mode will restart the emulator and retry; no data replacement is queued.') -Key RecoveryReason -Emulator
+        Write-FlowStatus ($Reason+' VPN-only mode will restart the emulator and retry; no instance restoration is queued.') -Key RecoveryReason -Emulator
         Close-NoRootManagedInstance
         $script:NoRootReadyBoot=0;$script:NoRootAdbCheckedBoot=0;$script:VpnVerifiedBoot=0
         $failure=[OperationCanceledException]::new($Reason);$failure.Data['PoolNeedsSetup']=$true;throw $failure
     }
     Write-LauncherDataRecoveryRequest $Config $InstanceIndex $Reason
     $script:PendingDataReplacement=$true;$script:PendingRecoveryKind='Data';$script:PendingRecoveryReason=$Reason;$script:PackageCheckRestartPending=$false
-    Write-FlowStatus ($Reason+' Data replacement queued.') -Key RecoveryReason -Emulator
+    Write-FlowStatus ($Reason+' Instance restoration queued.') -Key RecoveryReason -Emulator
     $failure=[OperationCanceledException]::new($Reason);$failure.Data['PoolNeedsSetup']=$true;$failure.Data['NoRootReplacementQueued']=$true;throw $failure
 }
 function Get-NoRootRootMode {
@@ -5821,7 +6214,7 @@ function New-LdCommandTimeoutError {
     param([string]$Message)
     if($script:PoolRole -and $InstanceIndex -ge 0 -and -not $script:ReplacementFileTransaction){
         $script:PendingEmulatorRestore=$Message
-        Write-FlowStatus ('Data replacement queued: '+(Format-LauncherLogReason $Message)+'.') -Key ReplacementReason -Emulator
+        Write-FlowStatus ('Instance restoration queued: '+(Format-LauncherLogReason $Message)+'.') -Key ReplacementReason -Emulator
         $signal=[OperationCanceledException]::new($Message)
         $signal.Data['PoolNeedsSetup']=$true;$signal.Data['RestoreRequired']=$true;$signal.Data['LdCommandTimedOut']=$true
         return $signal
@@ -5880,7 +6273,7 @@ function Write-WorkerRetryStatus {
     $package=[string]$Failure.Data['GamePackage'];if(-not $package){$package=[string]$script:PoolActivePackage}
     if($package -and @($Config.GamePackages) -ccontains $package){$Config.GamePackage=$package}
     $delay=[math]::Max(1,$RetrySeconds);$reason=Format-LauncherLogReason $Failure.Message
-    $label=if($ReplacementActive -and $script:PendingRecoveryKind -ne 'AdbConnection'){'Data replacement paused'}elseif($ReplacementActive){'Data replacement paused'}elseif($Failure.Data['InstanceInventoryUnavailable']){'Emulator list unavailable'}elseif($Failure.Data['GameStatusReadFailed']){'App status unavailable'}elseif($Failure.Data['PackageCheckUnavailable']){'Package check incomplete'}elseif($Failure.Data['RestoreRequired'] -or $Failure.Data['LdCommandTimedOut']){'Recovery pending'}elseif($script:RecoveryScope -eq 'VPN'){'VPN check failed'}elseif($script:RecoveryScope -in @('Startup','Packages')){'Setup paused'}else{'App check failed'}
+    $label=if($ReplacementActive -and $script:PendingRecoveryKind -ne 'AdbConnection'){'Instance restoration paused'}elseif($ReplacementActive){'Instance restoration paused'}elseif($Failure.Data['InstanceInventoryUnavailable']){'Emulator list unavailable'}elseif($Failure.Data['GameStatusReadFailed']){'App status unavailable'}elseif($Failure.Data['PackageCheckUnavailable']){'Package check incomplete'}elseif($Failure.Data['RestoreRequired'] -or $Failure.Data['LdCommandTimedOut']){'Recovery pending'}elseif($script:RecoveryScope -eq 'VPN'){'VPN check failed'}elseif($script:RecoveryScope -in @('Startup','Packages')){'Setup paused'}else{'App check failed'}
     Write-FlowStatus "$label. Retrying every ${delay}s: $reason." -Key ("Retry|$ReplacementActive|$($script:RecoveryScope)")
 }
 
@@ -6391,7 +6784,7 @@ function Start-SelectedEmulator {
     Assert-PoolSetupTurn
     Enter-EmulatorLoadingSlot
     if($script:PendingEmulatorRestore){Invoke-PendingEmulatorRestore}
-    if($script:PendingDataReplacement){Request-DataReplacement 'An data replacement is pending.'}
+    if($script:PendingDataReplacement){Request-DataReplacement 'An instance restoration is pending.'}
     if(-not $Config.LauncherVpnOnly -and -not (Get-DiskBackupEntry $Config $InstanceIndex)){throw 'This emulator has no complete session backup. Restart the tool to run offline preflight.'}
     $instance=Get-NoRootInstance
     if(Get-NoRootRootMode){Close-NoRootManagedInstance;Set-NoRootRootMode -Enabled $false;$instance=Get-NoRootInstance}
@@ -7164,14 +7557,15 @@ function Get-GameAppDataRoot {param($Settings=$Config)return (Get-DiskBackupRoot
 function Initialize-GameAppDataStore {
     $null=Initialize-LauncherPiaGroups $Config -RequireSelection -CachedOnly
     Apply-LauncherStartupLdConfig $Config
-    if($Config.LauncherVpnOnly){Ensure-LauncherMissingInstanceRecovery $Config;Write-Host 'VPN-only launch: new session backups are skipped.';return}
-    Import-LauncherLegacyRecoveryQueues $Config
+    try{Initialize-LauncherIdentityCache $Config}catch{Set-DiskBackupNotice @($_.Exception.GetBaseException().Message);throw}
+    if($Config.LauncherVpnOnly){Ensure-LauncherMissingInstanceRecovery $Config;Write-Host 'VPN-only launch: new native backups are skipped.';return}
+
     Ensure-LauncherMissingInstanceRecovery $Config
-    $ids=@(Get-SelectedLdPlayerIds $Config);$missing=@($ids|Where-Object{$entry=Get-DiskBackupEntry $Config ([int]$_);-not $entry -or (-not (Test-LauncherExpandedSessionBackup $entry) -and -not (Read-PendingDataReplacement $Config ([int]$_)))})
-    foreach($id in $ids){if(Get-DiskBackupEntry $Config $id){Remove-LauncherLegacyBackupFiles $Config $id}}
-    if(-not $missing.Count){Write-Host 'Session backups are ready. Root stays OFF.';return}
+    $ids=@(Get-SelectedLdPlayerIds $Config);$missing=@($ids|Where-Object{$entry=Get-DiskBackupEntry $Config ([int]$_);-not $entry -or (-not (Test-LauncherNativeBackup $entry))})
+
+    if(-not $missing.Count){Write-Host 'Native instance backups are ready. Root stays OFF.';return}
     $inventory=Get-BootInventory $Config
-    Write-Host 'Preparing session backups. Closing emulators for offline account checks...'
+    Write-Host 'Preparing native backups. Closing emulators for account checks...'
     foreach($id in @($inventory.Keys|Sort-Object {[int]$_})){
         if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped before session backup preflight.')}
         $row=$inventory[$id];if($row.ProcessId -gt 0 -or $row.AndroidStarted -or $row.UiProcessId -gt 0 -or $row.VmProcessId -gt 0){$InstanceIndex=[int]$id;try{Close-NoRootManagedInstance}catch{if(Test-FlowStopRequested){throw}}}
@@ -7182,7 +7576,7 @@ function Initialize-GameAppDataStore {
     foreach($id in $ids){
         if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped during offline session preflight.')}
         if($missing -notcontains $id){continue}
-        $legacy=Get-LauncherLegacyBackupDisk $Config $id;$path=if($legacy){$legacy}else{Join-Path $Config.LdPlayerInstallPath "vms\leidian$id\data.vmdk"}
+        $path=Join-Path $Config.LdPlayerInstallPath "vms\leidian$id\data.vmdk"
         try{
             $accounts=Read-OfflineBackupAccounts $path $Config.GamePackages $Config.RestoreStateDirectory
             foreach($problem in @($accounts.PackageIssues)){$issues.Add("LDPlayer $id : $problem")}
@@ -7194,7 +7588,7 @@ function Initialize-GameAppDataStore {
     if($issues.Count){Set-DiskBackupNotice $issues.ToArray();throw ('Session preflight failed; no new backups were created. '+($issues -join '; '))}
     foreach($id in $missing){$entry=$prepared[$id];$f=[IO.FileInfo]$entry.Sources['data.vmdk'];if($f.Length -ne $entry.Length -or $f.LastWriteTimeUtc.Ticks -ne $entry.Ticks){throw 'Source disk changed after preflight.'};Save-OfflineEmulatorBackup $Config $id $entry.Sources $entry.Accounts}
     $warning=Join-Path (Get-LauncherConfigRoot $Config.ConfigFilePath) 'backup-warning.json';if([IO.File]::Exists($warning)){[IO.File]::Delete($warning)}
-    Write-Host 'App-data backups are ready; game-asset paths excluded. Root stays OFF.'
+    Write-Host 'Native instance backups are ready. Root stays OFF.'
 }
 
 
@@ -7334,7 +7728,7 @@ function Assert-LauncherManagedPath {
     if(-not $full.StartsWith($root,[StringComparison]::OrdinalIgnoreCase)){throw 'Replacement path is outside its expected directory.'}
     $current=$full
     while($current -and ($current.StartsWith($root,[StringComparison]::OrdinalIgnoreCase) -or $current -ieq $root.TrimEnd('\'))){
-        if((Test-Path -LiteralPath $current) -and ((Get-Item -LiteralPath $current).Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'Data replacement does not follow redirected directories or files.'}
+        if((Test-Path -LiteralPath $current) -and ((Get-Item -LiteralPath $current).Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'Instance restoration does not follow redirected directories or files.'}
         $current=[IO.Path]::GetDirectoryName($current)
     }
 }
@@ -7371,7 +7765,7 @@ function Assert-LauncherManagedPath {
 
 function Get-DataRecoveryHostProcesses {
     param($Settings,[int]$OldId,$Previous=@(),$Inventory=$null)
-    if($OldId -le 0){throw 'Template 0 cannot be closed by data replacement.'}
+    if($OldId -lt 0){throw 'Invalid emulator ID for process inspection.'}
     $install=[IO.Path]::GetFullPath($Settings.LdPlayerInstallPath).TrimEnd('\')+'\'
     if($null -eq $Inventory){$Inventory=Get-BootInventory $Settings}
     $nativeIds=@()
@@ -7437,7 +7831,7 @@ function Stop-DataRecoveryHostProcess {
 
 function Close-DataRecoveryInstance {
     param([int]$OldId,$Settings=$Config,$Journal=$null,[string]$JournalPath='')
-    if($OldId -le 0){throw 'Template 0 cannot be closed by data replacement.'}
+    if($OldId -le 0){throw 'Template 0 cannot be closed by instance restoration.'}
     $Config=$Settings;$InstanceIndex=$OldId
     $inventory=Get-BootInventory $Settings
     if($null -eq $inventory -or $inventory.Count -eq 0){throw 'Source shutdown is waiting for a usable LDPlayer inventory.'}
@@ -7663,7 +8057,7 @@ function Reset-PackageCheckRecovery {
 }
 
 function New-PackageCheckRestartError {
-    $failure=[InvalidOperationException]::new('Package checks reached their failure limit. A new-data replacement is pending.')
+    $failure=[InvalidOperationException]::new('Package checks reached their failure limit. A new-instance restoration is pending.')
     $failure.Data['PackageCheckUnavailable']=$true
     $failure.Data['InstanceReplacementRequired']=$true
     return $failure
@@ -7708,7 +8102,7 @@ function Get-RestoreQueueRecords {
             $records+=$record
         }catch{
             
-            throw 'Data replacement queue could not be verified. Waiting without starting another replacement.'
+            throw 'Instance restoration queue could not be verified. Waiting without starting another replacement.'
         }
     }
     return $records
@@ -7734,7 +8128,7 @@ function Enter-EmulatorRestoreSlot {
     $mutex=New-Object Threading.Mutex $false,$Config.RestoreMutexName
     try{
         while($true){
-            if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped before data replacement.')}
+            if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped before instance restoration.')}
             $held=$false
             try{
                 try{$held=$mutex.WaitOne(1000)}catch [Threading.AbandonedMutexException]{$held=$true}
@@ -8287,7 +8681,7 @@ function Get-EmulatorLiveStatusModel {
     if($snapshot.InstanceId -ne $Record.Id){$snapshot=$null}
     $boot=[string]$snapshot.EmulatorState;$apps=@($snapshot.Apps)
     $summary=switch($boot){
-        'VpnReady'{'VPN ready'};'Offline'{'Offline'};'Unresponsive'{'Unresponsive'};'Starting'{'Starting'};'Restarting'{'Restarting'};'Replacing'{'Replacing instance'};'DataReplacing'{'Replacing data'};'CloseRequested'{'Emulator close requested'};'Unknown'{'Status unavailable'};'DataMaintenance'{'App-data maintenance (root on)'};'RootOffReady'{'App data ready; root off'}
+        'VpnReady'{'VPN ready'};'Offline'{'Offline'};'Unresponsive'{'Unresponsive'};'Starting'{'Starting'};'Restarting'{'Restarting'};'Replacing'{'Replacing instance'};'DataReplacing'{'Restoring instance'};'CloseRequested'{'Emulator close requested'};'Unknown'{'Status unavailable'};'DataMaintenance'{'App-data maintenance (root on)'};'RootOffReady'{'App data ready; root off'}
         default{
             $observed=@($apps|Where-Object{$null -ne $_ -and $_.Package})
             if($observed.Count -gt 0 -and @($observed|Where-Object{$_.State -ne 'InGame'}).Count -eq 0){'InGame'}
@@ -8306,7 +8700,7 @@ function Get-EmulatorLiveStatusModel {
     }
     $queued=$Record.Status -eq 'NeedsSetup' -and $Record.BusyRole -ne 'Setup'
     if($queued){$summary=if($summary -eq 'Checking'){'Queued for setup'}else{$summary+' (queued)'}}
-    elseif($Record.BusyRole -eq 'Setup'){$summary=if($summary -eq 'Checking'){'Setting up'}elseif($summary -in @('Starting','Restarting','Replacing','Replacing instance','Replacing data')){$summary}else{$summary+' (setup)'}}
+    elseif($Record.BusyRole -eq 'Setup'){$summary=if($summary -eq 'Checking'){'Setting up'}elseif($summary -in @('Starting','Restarting','Replacing','Replacing instance','Restoring instance')){$summary}else{$summary+' (setup)'}}
     return @{Id=[int]$Record.Id;Status=[string]$summary}
 }
 
@@ -8365,7 +8759,7 @@ function Invoke-FixedEmulatorWorkerPool {
             
             if(Test-FlowStopRequested){
                 $activeRestoreIds=@()
-                try{$activeRestoreIds=@(Get-ActiveRestoreInstanceIds)}catch{Write-Host 'Waiting to verify active data replacements before stopping...';Start-Sleep -Milliseconds 500;continue}
+                try{$activeRestoreIds=@(Get-ActiveRestoreInstanceIds)}catch{Write-Host 'Waiting to verify active instance restorations before stopping...';Start-Sleep -Milliseconds 500;continue}
                 foreach($worker in $workers){
                     if($worker.Task -and $worker.Record.Id -notin $activeRestoreIds -and -not $worker.Handle.IsCompleted){
                         $worker.StopReason='Tool stopped';try{$worker.Task.Stop()}catch{}
@@ -8956,7 +9350,7 @@ function Read-LauncherUiSettings {
 
     if(-not $values.Contains('RecoveryMode')){$values['RecoveryMode']='Backup'}
     if(-not $values.Contains('RecoveryTemplateId')){$values['RecoveryTemplateId']='0'}
-    $labels=@{PiaProtectedTimeout='Wait for PIA green top bar (seconds)';VpnPollInterval='VPN check interval (seconds)';VpnFailuresBeforeDataReplacement='Consecutive VPN failures before data replacement';UniversalAdbInterval='Universal ADB interval (seconds)';RobloxEndpointProxy='Roblox endpoint proxy (login:password@host:port)';AppStateRecoveryTimeout='Unknown/hidden/closed app timeout (seconds)';AppAttemptFailureLimit='Failed app/game attempts before data replacement';GamePackages='Game app packages';MaxLoadingInstances='Emulators loading at once';MaxReplacingInstances='Concurrent data replacements';InstanceOpenTimeoutLimit='Startup timeouts before data replacement';GameOpenTimeoutLimit='Game timeouts before data replacement';RestoreBackupFile='Restore backup (.ldbk)';AutoRestartHours='Restart after (hours)';ExcludedLdPlayerIds='Excluded emulator IDs';LdPlayerInstallPath='LDPlayer installation folder';GameCheckInterval='Game check interval (seconds)';GameHomeTimeout='Home timeout after link (seconds)';GameJoinTimeout='Join timeout (seconds)';LauncherOpenTimeout='Game app opening timeout (seconds)'}
+    $labels=@{PiaProtectedTimeout='Wait for PIA green top bar (seconds)';VpnPollInterval='VPN check interval (seconds)';VpnFailuresBeforeDataReplacement='Consecutive VPN failures before instance restoration';UniversalAdbInterval='Universal ADB interval (seconds)';RobloxEndpointProxy='Roblox endpoint proxy (login:password@host:port)';AppStateRecoveryTimeout='Unknown/hidden/closed app timeout (seconds)';AppAttemptFailureLimit='Failed app/game attempts before instance restoration';GamePackages='Game app packages';MaxLoadingInstances='Emulators loading at once';MaxReplacingInstances='Concurrent instance restorations';InstanceOpenTimeoutLimit='Startup timeouts before instance restoration';GameOpenTimeoutLimit='Game timeouts before instance restoration';RestoreBackupFile='Restore backup (.ldbk)';AutoRestartHours='Restart after (hours)';ExcludedLdPlayerIds='Excluded emulator IDs';LdPlayerInstallPath='LDPlayer installation folder';GameCheckInterval='Game check interval (seconds)';GameHomeTimeout='Home timeout after link (seconds)';GameJoinTimeout='Join timeout (seconds)';LauncherOpenTimeout='Game app opening timeout (seconds)'}
     $Ui.Settings.Rows.Clear()
     $labels['InstancesPerRow']='Instances per row'
     $labels['ResetInstanceCount']='Game emulators after reset (plus template 0)'
@@ -8966,7 +9360,7 @@ function Read-LauncherUiSettings {
     $labels['RestoreBackupFile']='Reset backup (.ldbk)'
     $labels['PackageCheckFailuresBeforeRestart']='Failed package checks before creating a replacement instance'
     $labels['PackageCheckRecoveryCyclesBeforeRestore']='Failed package-check loads before disk recovery'
-    $labels['AppCrashLimit']='Crashes of the same app before data replacement'
+    $labels['AppCrashLimit']='Crashes of the same app before instance restoration'
     $labels['MaxLoadingInstances']='Loading limit at/below running threshold'
     $labels['LoadingInstanceThreshold']='Running emulator threshold (0 disables)'
     $labels['MaxLoadingInstancesAboveThreshold']='Loading limit above running threshold'
@@ -8979,10 +9373,10 @@ function Read-LauncherUiSettings {
         MaxLoadingInstancesAboveThreshold='Loading limit above running threshold'
         MaxReplacingInstances='Recoveries at once (data and instance)'
         EmulatorsPerServerLink='Emulators per server link / group'
-        InstanceOpenTimeoutLimit='Startup timeouts before data replacement'
-        VpnFailuresBeforeDataReplacement='Consecutive VPN failures before data replacement'
-        AppCrashLimit='Crashes of the same app before data replacement'
-        AppAttemptFailureLimit='Failed app opens or joins before data replacement'
+        InstanceOpenTimeoutLimit='Startup timeouts before instance restoration'
+        VpnFailuresBeforeDataReplacement='Consecutive VPN failures before instance restoration'
+        AppCrashLimit='Crashes of the same app before instance restoration'
+        AppAttemptFailureLimit='Failed app opens or joins before instance restoration'
         MaxServerLinkAttempts='Server-link send attempts (0 unlimited)'
         PiaProtectedTimeout='Wait for PIA green top bar (seconds)'
         LdPlayerOpenTimeout='Android startup timeout (seconds)'
@@ -9133,7 +9527,7 @@ function Read-LauncherUiAccounts {
             $id=[int]$file.Directory.Name;$entry=Get-DiskBackupEntry $Config $id
             if(-not $entry){continue}
             $size=Get-LauncherSessionBackupBytes $entry
-            $models.Add([pscustomobject]@{Key=[string]$id;Values=[object[]]@($id,($entry.Manifest.Packages -join ', '),([math]::Round($size/1MB,2).ToString()+' MB'),$entry.Manifest.SavedUtc,'Verified backup','App data; known game-asset paths excluded')})
+            $models.Add([pscustomobject]@{Key=[string]$id;Values=[object[]]@($id,($entry.Manifest.Packages -join ', '),([math]::Round($size/1MB,2).ToString()+' MB'),$entry.Manifest.SavedUtc,'Verified backup','Native LDPlayer instance backup')})
         }
         $grid=$Ui.Accounts;$selected='';$topKey='';$oldCell=$grid.CurrentCell;$horizontal=$grid.HorizontalScrollingOffset
         if($grid.SelectedRows.Count){$selected=[string]$grid.SelectedRows[0].Tag}
@@ -9170,7 +9564,7 @@ function Read-LauncherUiAccounts {
                 if($grid.HorizontalScrollingOffset -ne $horizontal){$grid.HorizontalScrollingOffset=$horizontal}
             }catch{}
         }finally{$grid.ResumeLayout($false);$Ui.RefreshingAccounts=$false}
-        Set-LauncherUiProperty $Ui.AppDataHint Text 'Non-asset app data is stored in backup/<ID>.'
+        Set-LauncherUiProperty $Ui.AppDataHint Text 'Native LDPlayer backups are stored in backup/<ID>.'
         $Ui.AccountsFingerprint=$fingerprint
     }catch{Set-LauncherUiProperty $Ui.AppDataHint Text 'Could not read an emulator backup. Check the live log and backup folder.'}
     finally{$map=$null}
@@ -9662,7 +10056,7 @@ function Stop-LauncherUiRun {
     $path=$null
     if($Ui.Process -and -not $Ui.Process.HasExited -and $Ui.RunDirectory){$path=Join-Path $Ui.RunDirectory 'stop.request'}
     elseif($record -and (Test-LauncherRunning $Ui.Directory)){$path=$record.StopFile}
-    if($path){[IO.File]::WriteAllText($path,'stop');$Ui.StopPending=$true;Add-LauncherUiLog "Stop requested. Waiting for workers and any active data replacement to finish...`r`n"}
+    if($path){[IO.File]::WriteAllText($path,'stop');$Ui.StopPending=$true;Add-LauncherUiLog "Stop requested. Waiting for workers and any active instance restoration to finish...`r`n"}
 }
 
 function Update-LauncherUiWorkerStatus {
@@ -10093,7 +10487,7 @@ try {
     Initialize-LauncherServerGroup $Config
     if($Config.LauncherServerGroup){[IO.File]::WriteAllText((Join-Path $runDirectory 'server-group.json'),(@{Number=$Config.LauncherServerGroup;Ids=@($Config.LauncherGroupIds);Origins=@($Config.LauncherGroupOrigins)}|ConvertTo-Json -Compress),[Text.UTF8Encoding]::new($false))}
     Initialize-GameAppDataStore
-    if(@(Get-ActiveRestoreInstanceIds).Count -gt 0){Write-Host 'Waiting for an existing data replacement to finish before starting repairs or emulators...'}
+    if(@(Get-ActiveRestoreInstanceIds).Count -gt 0){Write-Host 'Waiting for an existing instance restoration to finish before starting repairs or emulators...'}
     while(@(Get-ActiveRestoreInstanceIds).Count -gt 0 -and -not (Test-FlowStopRequested)){Start-Sleep -Seconds 1}
     if (-not (Test-FlowStopRequested)) {Invoke-StartupRepairPolicy}
     if (Test-FlowStopRequested) {Write-Host 'Tool stopped. Emulators and apps were left open.';exit 0}
