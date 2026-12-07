@@ -3253,17 +3253,34 @@ function Start-LauncherUiAppDataExport {
     }catch{$worker.Dispose();throw}
 }
 function Receive-LauncherOfflineToolFile {
-    param([string]$Uri,[string]$Destination,[string]$StopPath)
-    $client=[Net.WebClient]::new()
-    try{
-        $job=$client.DownloadFileTaskAsync($Uri,$Destination);$watch=[Diagnostics.Stopwatch]::StartNew()
-        while(-not $job.IsCompleted){
-            if([IO.File]::Exists($StopPath)){$client.CancelAsync();throw [OperationCanceledException]::new('Portable tool download cancelled. No emulator was changed.')}
-            if($watch.Elapsed.TotalSeconds -gt 60){$client.CancelAsync();throw 'Portable tool download timed out. No emulator was changed.'}
-            Start-Sleep -Milliseconds 100
+    param([string]$Uri,[string]$Destination,[string]$StopPath,[string]$Hash='',[ValidateSet('SHA256','SHA512')][string]$Algorithm='SHA512')
+    $name=[IO.Path]::GetFileName(([uri]$Uri).LocalPath)
+    $sources=@(Get-LauncherOfflineDownloadUris $Uri)
+    for($attempt=1;$attempt -le 3;$attempt++){
+        if([IO.File]::Exists($StopPath)){throw [OperationCanceledException]::new('Portable tool download cancelled.')}
+        $client=[Net.WebClient]::new();$part=$Destination+'.download-'+[guid]::NewGuid().ToString('N');$job=$null;$failure=$null
+        try{
+            $source=$sources[($attempt-1)%$sources.Count]
+            $job=$client.DownloadFileTaskAsync($source,$part);$watch=[Diagnostics.Stopwatch]::StartNew();$nextProgress=60
+            while(-not $job.IsCompleted){
+                if([IO.File]::Exists($StopPath)){$client.CancelAsync();throw [OperationCanceledException]::new('Portable tool download cancelled.')}
+                if($watch.Elapsed.TotalSeconds -gt (Get-LauncherOfflineDownloadTimeout)){$client.CancelAsync();throw [TimeoutException]::new('Portable tool download exceeded its time limit.')}
+                if($watch.Elapsed.TotalSeconds -ge $nextProgress){Write-Host ("Downloading $name (attempt $attempt/3): $nextProgress seconds elapsed...");$nextProgress+=60}
+                Start-Sleep -Milliseconds 100
+            }
+            $null=$job.GetAwaiter().GetResult()
+            if($Hash -and (Get-FileHash -LiteralPath $part -Algorithm $Algorithm).Hash -ine $Hash){throw 'Portable tool package checksum did not match. The downloaded file was not used.'}
+            if([IO.File]::Exists($Destination)){[IO.File]::Replace($part,$Destination,[NullString]::Value)}else{[IO.File]::Move($part,$Destination)}
+            return
+        }catch [OperationCanceledException]{throw}
+        catch{$failure=$_}
+        finally{
+            if($job -and -not $job.IsCompleted){$client.CancelAsync();try{$null=([IAsyncResult]$job).AsyncWaitHandle.WaitOne(2000)}catch{}}
+            $client.Dispose();if([IO.File]::Exists($part)){try{[IO.File]::Delete($part)}catch{}}
         }
-        $null=$job.GetAwaiter().GetResult()
-    }finally{$client.Dispose()}
+        if($attempt -lt 3){$nextSource=[uri]$sources[$attempt%$sources.Count];Write-Host ("Portable tool download interrupted: $name. Trying $($nextSource.Host) ($($attempt+1)/3)...")}
+        else{throw ("Portable tool download failed after 3 attempts: $name. "+$failure.Exception.GetBaseException().Message+' Check Internet access or copy offline-tools from the launcher package beside the launcher, then Start again.')}
+    }
 }
 function Initialize-LauncherOfflineImportTools {
     param($Settings,[string]$StopPath)
@@ -3384,7 +3401,7 @@ function Initialize-LauncherOfflineImportTools {
                 if([IO.File]::Exists($StopPath)){throw [OperationCanceledException]::new('Import preparation cancelled.')}
                 Write-Host ('Preparing offline tool: '+$package.name)
                 $layer=Join-Path $stage $package.name;$null=[IO.Directory]::CreateDirectory($layer);$archive=Join-Path $layer ('package.tar'+[IO.Path]::GetExtension([string]$package.path))
-                Receive-LauncherOfflineToolFile ('https://mirrors.kernel.org/sourceware/cygwin/'+$package.path) $archive $StopPath
+                Receive-LauncherVerifiedToolPackage ('https://mirrors.sonic.net/cygwin/'+$package.path) $archive $tools ([string]$package.sha512) 'SHA512' $StopPath
                 if((Get-FileHash -LiteralPath $archive -Algorithm SHA512).Hash -ine $package.sha512){throw ('Portable tool package verification failed: '+$package.name)}
                 Expand-LauncherOfflineToolPackage $seven $archive $layer $tools $stage $expected $package.path $package.name $StopPath
             }
@@ -3466,7 +3483,7 @@ function Initialize-LauncherZstandardDecoder {
     if([IO.File]::Exists($decoder) -and (Get-FileHash -LiteralPath $decoder).Hash -ieq $hash){return $decoder}
     Write-Host 'Preparing Zstandard decompressor...'
     $zipPath=Join-Path $Stage 'zstd-v1.5.7-win64.zip'
-    Receive-LauncherOfflineToolFile 'https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-v1.5.7-win64.zip' $zipPath $StopPath
+    Receive-LauncherVerifiedToolPackage 'https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-v1.5.7-win64.zip' $zipPath $Tools 'ACB4E8111511749DC7A3EBEDCA9B04190E37A17AFEB73F55D4425DBF0B90FAD9' 'SHA256' $StopPath
     if((Get-FileHash -LiteralPath $zipPath).Hash -ine 'ACB4E8111511749DC7A3EBEDCA9B04190E37A17AFEB73F55D4425DBF0B90FAD9'){throw 'The standalone Zstandard package failed verification.'}
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zip=[IO.Compression.ZipFile]::OpenRead($zipPath)
@@ -3528,6 +3545,21 @@ function Invoke-LauncherImportPackage {
         Set-TemplateDiskHostUuid $copy $plan.DataUuid;[IO.File]::Move($copy,$DiskPath)
     }finally{Remove-LauncherSessionRecoveryStage $stage ([IO.Path]::GetDirectoryName($DiskPath))}
 }
+function Receive-LauncherVerifiedToolPackage {
+    param([string]$Uri,[string]$Destination,[string]$Tools,[string]$Hash,[ValidateSet('SHA256','SHA512')][string]$Algorithm,[string]$StopPath)
+    $expectedLength=if($Algorithm -eq 'SHA512'){128}else{64};if($Hash.Length -ne $expectedLength -or $Hash -notmatch '^[A-Fa-f0-9]+$'){throw 'Portable tool package checksum is invalid.'}
+    $cache=Join-Path $Tools '.packages';Assert-LauncherManagedPath $cache $Tools;[IO.Directory]::CreateDirectory($cache)|Out-Null;Protect-DiskBackupDirectory $cache
+    $cached=Join-Path $cache ($Algorithm.ToLowerInvariant()+'-'+$Hash.ToLowerInvariant()+'.pkg');$mutex=[Threading.Mutex]::new($false,('Local.Launcher.OfflinePackage.'+$Hash.Substring(0,32)));$held=$false;$part=''
+    try{
+        while(-not $held){if([IO.File]::Exists($StopPath)){throw [OperationCanceledException]::new('Portable tool preparation cancelled.')};try{$held=$mutex.WaitOne(250)}catch [Threading.AbandonedMutexException]{$held=$true}}
+        if(-not [IO.File]::Exists($cached) -or (Get-FileHash -LiteralPath $cached -Algorithm $Algorithm).Hash -ine $Hash){
+            $part=Join-Path $cache ('.package-'+[guid]::NewGuid().ToString('N'));Receive-LauncherOfflineToolFile $Uri $part $StopPath $Hash $Algorithm
+            if((Get-FileHash -LiteralPath $part -Algorithm $Algorithm).Hash -ine $Hash){throw 'Portable tool package checksum did not match. The downloaded file was not used.'}
+            if([IO.File]::Exists($cached)){[IO.File]::Replace($part,$cached,[NullString]::Value)}else{[IO.File]::Move($part,$cached)};$part=''
+        }
+        [IO.File]::Copy($cached,$Destination,$true)
+    }finally{if($part -and [IO.File]::Exists($part)){[IO.File]::Delete($part)};if($held){$mutex.ReleaseMutex()};$mutex.Dispose()}
+}
 function Invoke-LauncherAppDataExport {
     param($Settings,[string]$StopPath)
     $Config=$Settings;Assert-LauncherAppDataInstancesClosed $Settings 'exporting app data';$directory=Get-LauncherConfigRoot $Settings.ConfigFilePath;$paths=Get-LauncherRunPaths $directory;$mutex=[Threading.Mutex]::new($false,$paths.MutexName);$held=$false;$work=''
@@ -3550,6 +3582,17 @@ function Invoke-LauncherAppDataExport {
         return (Invoke-LauncherLegacyAppDataExport $exportSettings $StopPath)
     }finally{$script:NativeExportBackups=$null;if($work){Assert-LauncherManagedPath $work $directory;if([IO.Directory]::Exists($work)){[IO.Directory]::Delete($work,$true)}};if($held){$mutex.ReleaseMutex()};$mutex.Dispose()}
 }
+function Get-LauncherOfflineDownloadUris {
+    param([string]$Uri)
+    foreach($base in @('https://mirrors.kernel.org/sourceware/cygwin/','https://mirrors.sonic.net/cygwin/','https://cygwin.osuosl.org/','https://www.mirrorservice.org/sites/sourceware.org/pub/cygwin/')){
+        if($Uri.StartsWith($base,[StringComparison]::OrdinalIgnoreCase)){
+            $path=$Uri.Substring($base.Length)
+            return @('https://mirrors.sonic.net/cygwin/'+$path; 'https://cygwin.osuosl.org/'+$path; 'https://www.mirrorservice.org/sites/sourceware.org/pub/cygwin/'+$path)
+        }
+    }
+    return @($Uri)
+}
+function Get-LauncherOfflineDownloadTimeout {return 300}
 function Complete-LauncherUiAppDataExport {
     $task=$Ui.ExportTask;if(-not $task -or $task.Completing){return}
     foreach($entry in @($task.Worker.Streams.Information.ReadAll())){if($entry.MessageData){Add-LauncherUiLog ([string]$entry.MessageData+"`r`n")}}
