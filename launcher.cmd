@@ -1051,12 +1051,21 @@ function Get-LauncherPiaVisualUi {
     return $ui
 }
 function Invoke-LauncherPiaConnection {
-    Open-LauncherPia
+    param([switch]$ReuseVisibleScreen)
     $deadline=(Get-LauncherVpnTime).AddSeconds([int]$Config.CommandTimeout)
-    $screen=Wait-LauncherPiaColor {
-        param($screen)
-        return (Test-LauncherPiaReady $screen)
-    } $deadline 'waiting for the PIA top-bar color'
+    $screen=$null
+    if($ReuseVisibleScreen){
+        $current=Get-LauncherPiaVisualUi $deadline
+        if(Test-LauncherPiaReady $current){$screen=$current}
+    }
+    if(-not $screen){
+        Open-LauncherPia
+        $deadline=(Get-LauncherVpnTime).AddSeconds([int]$Config.CommandTimeout)
+        $screen=Wait-LauncherPiaColor {
+            param($screen)
+            return (Test-LauncherPiaReady $screen)
+        } $deadline 'waiting for the PIA top-bar color'
+    }
     Initialize-LauncherPiaReader
     $connectionLocation='';$connectDeadline=[datetime]::MaxValue
     while($true){
@@ -4426,9 +4435,12 @@ function Save-OfflineEmulatorBackup {
             $saved=[LauncherSessionFiles]::ConsolidateCookies($cookie,$disk.TryRead($prefix+'/app_webview/Default/Cookies-wal'),$disk.TryRead($prefix+'/app_webview/Default/Cookies-journal'),(Join-Path $folder 'Cookies'))
             if($saved -cne $Accounts[$package].Session){throw 'The saved login session differs from preflight.'}
             $entries=[Collections.Generic.List[object]]::new();$core=@{};$index=0
-            foreach($item in @($disk.SessionTree($package))){
+            try{$tree=@($disk.SessionTree($package))}catch{throw ("LDPlayer $Id / $package : app-data scan failed. "+$_.Exception.GetBaseException().Message)}
+            foreach($item in $tree){
                 if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped while saving app data.')}
-                $path=[string]$item.Path;Assert-LauncherSessionRelativePath $path
+                $path=[string]$item.Path
+                if($item.Kind -in @('Socket','Fifo')){Write-Host ("LDPlayer $Id / $package : skipped runtime "+$item.Kind+" at /data/$package/$path");continue}
+                try{Assert-LauncherSessionRelativePath $path}catch{throw "LDPlayer $Id / $package : unsafe backup path /data/$package/$path"}
                 if((Test-LauncherSessionAssetPath $path) -or $path -cmatch '^app_webview/Default/Cookies-(?:wal|shm|journal)$'){continue}
                 if($path -ceq 'shared_prefs/pref.xml' -and -not $disk.ImportPathExists($prefix+'/shared_prefs/prefs.xml')){$path='shared_prefs/prefs.xml'}
                 $entry=@{RelativePath=$path;Kind=$item.Kind;Mode=$item.Mode;Length=0L;Sha256='';BackupName='';Link=$item.Link}
@@ -4436,9 +4448,9 @@ function Save-OfflineEmulatorBackup {
                 if($item.Kind -eq 'File'){
                     $name=if($path -ceq 'app_webview/Default/Cookies'){'Cookies'}elseif($path -ceq 'shared_prefs/prefs.xml'){'prefs.xml'}elseif($path -ceq 'files/appData/LocalStorage/appStorage.json'){'appStorage.json'}else{'f'+($index++).ToString('D6')+'.bin'}
                     $file=Join-Path $folder $name
-                    $expectedHash='';if($name -cne 'Cookies'){$expectedHash=$disk.SaveSessionTreeFile($prefix+'/'+$item.Path,$file,[string]$Settings.StopFilePath)}
+                    $expectedHash='';if($name -cne 'Cookies'){try{$expectedHash=$disk.SaveSessionTreeFile($prefix+'/'+$item.Path,$file,[string]$Settings.StopFilePath)}catch{if(Test-FlowStopRequested){throw};throw ("LDPlayer $Id / $package : could not save /data/$package/$path. "+$_.Exception.GetBaseException().Message)}}
                     $entry.BackupName=$generation+'/'+$name;$entry.Length=([IO.FileInfo]$file).Length;$entry.Sha256=(Get-FileHash -LiteralPath $file).Hash
-                    if($expectedHash -and $entry.Sha256 -cne $expectedHash){throw 'A saved app-data file differs from its source.'}
+                    if($expectedHash -and $entry.Sha256 -cne $expectedHash){throw "LDPlayer $Id / $package : saved file differs from /data/$package/$path."}
                     if($name -in (Get-LauncherSessionFileNames)){$core[$name]=@{BackupName=$entry.BackupName;Length=$entry.Length;Sha256=$entry.Sha256}}
                 }
                 $entries.Add($entry)
@@ -5094,17 +5106,21 @@ public sealed class LauncherSessionTreeEntry {
 public sealed partial class LauncherOfflineDisk {
  public LauncherSessionTreeEntry[] SessionTree(string package){
   if(!System.Text.RegularExpressions.Regex.IsMatch(package,@"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$"))throw new IOException("Invalid app package.");
-  var output=new List<LauncherSessionTreeEntry>();SessionTreeWalk(ExportResolve("data/"+package,0),"",0,output,new HashSet<uint>());return output.ToArray();
+  string root="data/"+package;uint number;try{number=ExportResolve(root,0);}catch(IOException e){throw new IOException("Cannot open app-data directory /"+root+": "+e.Message,e);}
+  var output=new List<LauncherSessionTreeEntry>();SessionTreeWalk(number,"",0,output,new HashSet<uint>(),root);return output.ToArray();
  }
- void SessionTreeWalk(uint number,string path,int depth,List<LauncherSessionTreeEntry> output,HashSet<uint> active){
-  if(depth>64||output.Count>=500000)throw new IOException("App-data tree exceeds backup limits.");
-  byte[] inode=Inode(number);int kind=U16(inode,0)&0xf000;
+ void SessionTreeWalk(uint number,string path,int depth,List<LauncherSessionTreeEntry> output,HashSet<uint> active,string root){
+  string full="/"+root+(path.Length>0?"/"+path:"");
+  if(depth>64||output.Count>=500000)throw new IOException("App-data tree exceeds backup limits at "+full+".");
+  byte[] inode;try{inode=Inode(number);}catch(IOException e){throw new IOException("Cannot read app-data entry "+full+" (inode "+number+"): "+e.Message,e);}
+  int kind=U16(inode,0)&0xf000;
   if(path.Length>0){
-   if(kind!=0x8000&&kind!=0x4000&&kind!=0xa000)throw new IOException("Unsupported app-data entry type.");
-   output.Add(new LauncherSessionTreeEntry{Path=path,Kind=kind==0x4000?"Directory":kind==0xa000?"Link":"File",Length=U32(inode,4)+(kind==0x8000?(long)U32(inode,108)*4294967296L:0),Mode=U16(inode,0)&0xfff,Uid=U16(inode,2)+(long)U16(inode,120)*65536,Gid=U16(inode,24)+(long)U16(inode,122)*65536,Link=kind==0xa000?new UTF8Encoding(false,true).GetString(Data(number)):null});
+   if(kind!=0x8000&&kind!=0x4000&&kind!=0xa000&&kind!=0xc000&&kind!=0x1000)throw new IOException("Unsupported app-data entry type at "+full+" (inode "+number+", type 0x"+kind.ToString("X4")+", mode 0x"+U16(inode,0).ToString("X4")+").");
+   output.Add(new LauncherSessionTreeEntry{Path=path,Kind=kind==0x4000?"Directory":kind==0xa000?"Link":kind==0xc000?"Socket":kind==0x1000?"Fifo":"File",Length=U32(inode,4)+(kind==0x8000?(long)U32(inode,108)*4294967296L:0),Mode=U16(inode,0)&0xfff,Uid=U16(inode,2)+(long)U16(inode,120)*65536,Gid=U16(inode,24)+(long)U16(inode,122)*65536,Link=kind==0xa000?new UTF8Encoding(false,true).GetString(Data(number)):null});
   }
-  if(kind!=0x4000)return;if(!active.Add(number))throw new IOException("App-data tree contains a directory cycle.");
-  foreach(var child in ExportChildren(number))SessionTreeWalk(child.Inode,path.Length==0?child.Name:path+"/"+child.Name,depth+1,output,active);active.Remove(number);
+  if(kind!=0x4000)return;if(!active.Add(number))throw new IOException("App-data tree contains a directory cycle at "+full+" (inode "+number+").");
+  List<ExportEntry> children;try{children=ExportChildren(number);}catch(IOException e){throw new IOException("Cannot read app-data directory "+full+" (inode "+number+"): "+e.Message,e);}
+  foreach(var child in children)SessionTreeWalk(child.Inode,path.Length==0?child.Name:path+"/"+child.Name,depth+1,output,active,root);active.Remove(number);
  }
  public string SaveSessionTreeFile(string path,string target,string stop){
   ExportCheck(stop);uint number=ExportResolveWithoutFinalLink(path);byte[] inode=Inode(number);if((U16(inode,0)&0xf000)!=0x8000)throw new IOException("Backup source is not a regular file.");
@@ -6273,6 +6289,7 @@ function Ensure-SessionVpn {
     if(-not $reconnect -and -not $Force -and $script:VpnVerifiedBoot -eq $script:AppDataBootIdentity -and $script:AppDataBootIdentity -gt 0 -and $script:PiaVerifiedGroup -ceq $Config.PiaServerGroup){return}
     if(-not $script:PiaRejected){$script:PiaRejected=@{}}
     $script:RecoveryScope='VPN'
+    $reusePiaScreen=$false
     while($true){
         try{
             if(-not $reconnect -and (Test-LauncherRunningGameApp)){Set-LauncherPiaAssumedReady;$script:RecoveryScope='Game';return}
@@ -6292,11 +6309,13 @@ function Ensure-SessionVpn {
             if(-not $name){
                 if(-not $Config.LauncherVpnOnly -and [int]$script:VpnConnectionFailureCount -ge [int]$Config.VpnFailuresBeforeDataReplacement){Request-DataReplacement 'PIA reached the consecutive timeout limit.'}
                 if($script:PiaRecoveryPending){Invoke-LauncherPiaRecovery}
-                $name=Invoke-LauncherPiaConnection
+                $name=Invoke-LauncherPiaConnection -ReuseVisibleScreen:$reusePiaScreen
+                $reusePiaScreen=$false
             }
             if(-not (Test-LauncherPiaInternet)){
                 Reject-LauncherPiaLocation $name
                 $script:PiaRecoveryPending=$false;$script:PiaPendingProtected=$null;$script:VpnVerifiedBoot=0
+                $reusePiaScreen=$true
                 Write-FlowStatus 'VPN ping check failed. Reconnecting; saved assignments stay unchanged.' -Key PiaPing -Emulator
                 continue
             }
