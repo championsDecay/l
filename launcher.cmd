@@ -1002,7 +1002,15 @@ function Restore-LauncherLaunchChoices {
         elseif($Ui.PendingEmulatorGroup -lt $Ui.ServerGroup.Items.Count){$Ui.ServerGroup.SelectedIndex=$Ui.PendingEmulatorGroup;$Ui.PendingEmulatorGroup=$null}
     }finally{$Ui.RestoringLaunchChoices=$false}
 }
-
+function Assert-LauncherVpnOnlyDataRecoverySafe {
+    param($Settings=$Config,[int]$Id=$InstanceIndex,$Entry=$null)
+    if(-not $Settings.LauncherVpnOnly){return}
+    if(-not $Entry){$Entry=Read-PendingDataReplacement $Settings $Id -IncludeDeferred}
+    if(-not $Entry){return}
+    if($Entry.Phase -eq 'Installing' -or $Entry.StagePath -or $Entry.AttemptToken){throw "Finish recovery for LDPlayer $Id in Games + VPN before using VPN-only mode; its disk transaction may be incomplete."}
+    $root=Join-Path $Settings.LdPlayerInstallPath "vms/leidian$Id"
+    foreach($path in @((Join-Path $root 'data.vmdk'),(Join-Path $root 'sdcard.vmdk'),(Join-Path $root 'leidian.vbox'),(Join-Path $Settings.LdPlayerInstallPath "vms/config/leidian$Id.config"))){if(-not [IO.File]::Exists($path)){throw "Finish recovery for LDPlayer $Id in Games + VPN before using VPN-only mode; live emulator files are missing."}}
+}
 function Test-LauncherUiVpnOnly {
     return ($Ui.LaunchMode -and $Ui.LaunchMode.SelectedIndex -eq 1)
 }
@@ -1294,6 +1302,9 @@ public static class LauncherPiaColorPixels {
   if(left+width>bitmap.Width&&left+width-bitmap.Width<=2)width=bitmap.Width-left;
   if(top+height>bitmap.Height&&top+height-bitmap.Height<=2)height=bitmap.Height-top;
   if(width<8||height<8||left<0||top<0||left+width>bitmap.Width||top+height>bitmap.Height)throw new System.IO.IOException("Renderer bounds are outside the captured window client.");
+  int beforeLeft=left,beforeTop=top,beforeWidth=width,beforeHeight=height;
+  TrimCapturePadding(bitmap,ref left,ref top,ref width,ref height);
+  if(left!=beforeLeft||top!=beforeTop||width!=beforeWidth||height!=beforeHeight)detail+="; painted area "+left+","+top+" "+width+"x"+height;
   int regionLeft=left,regionTop=top,regionWidth=width,regionHeight=height;
   double scale=Math.Min(width/(double)androidWidth,height/(double)androidHeight);
   int contentWidth=Math.Max(1,(int)Math.Round(androidWidth*scale)),contentHeight=Math.Max(1,(int)Math.Round(androidHeight*scale));
@@ -1330,23 +1341,37 @@ public static class LauncherPiaColorPixels {
   if(blank)throw new System.IO.IOException("Window capture returned blank or unpainted top-bar pixels.");
   return result;
  }
+ static bool Painted(int rgb){return rgb!=0&&rgb!=0xff00ff;}
+ static bool PaintedRow(System.Drawing.Bitmap bitmap,int x,int y,int width){for(int i=0;i<=12;i++)if(Painted(bitmap.GetPixel(x+(width-1)*i/12,y).ToArgb()&0xffffff))return true;return false;}
+ static bool PaintedColumn(System.Drawing.Bitmap bitmap,int x,int y,int height){for(int i=0;i<=12;i++)if(Painted(bitmap.GetPixel(x,y+(height-1)*i/12).ToArgb()&0xffffff))return true;return false;}
+ static void TrimCapturePadding(System.Drawing.Bitmap bitmap,ref int left,ref int top,ref int width,ref int height){
+  int right=left+width-1,bottom=top+height-1,x=left,y=top;
+  while(y<=bottom&&!PaintedRow(bitmap,left,y,width))y++;
+  if(y>bottom)return;
+  while(bottom>y&&!PaintedRow(bitmap,left,bottom,width))bottom--;
+  while(x<=right&&!PaintedColumn(bitmap,x,y,bottom-y+1))x++;
+  while(right>x&&!PaintedColumn(bitmap,right,y,bottom-y+1))right--;
+  if(right-x+1>=8&&bottom-y+1>=8){left=x;top=y;width=right-x+1;height=bottom-y+1;}
+ }
  static Result InspectAdaptiveBar(System.Drawing.Bitmap bitmap,int left,int top,int width,int height,int androidWidth,int androidHeight,string detail){
   var result=new Result{Visible=true,Width=androidWidth,Height=androidHeight,Detail=detail+"; no complete PIA header pattern"};
   int[] anchors={12,22,32,42,50,58,68,78,88};int step=Math.Max(1,height/800),limit=Math.Min(height-3,Math.Max(4,height*45/100));
-  int start=-1,end=-1,candidate=0,matched=0,rows=0;double darkest=256,brightest=-1;
+  int start=-1,end=-1,candidate=0,matched=0,rows=0,edgeGap=0;double darkest=256,brightest=-1;
   for(int y=0;y<=limit;y+=step){
    int[] counts=new int[4];int[] brightness=new int[4];int padding=0;
    for(int x=0;x<anchors.Length;x++){
     int rgb=bitmap.GetPixel(left+(width-1)*anchors[x]/100,top+y).ToArgb()&0xffffff,c=Classify(rgb),r=(rgb>>16)&255,g=(rgb>>8)&255,b=rgb&255;
-    counts[c]++;brightness[c]+=Math.Max(r,Math.Max(g,b));if(Math.Max(r,Math.Max(g,b))<55||rgb==0xff00ff)padding++;
+    counts[c]++;brightness[c]+=Math.Max(r,Math.Max(g,b));int high=Math.Max(r,Math.Max(g,b)),low=Math.Min(r,Math.Min(g,b));if(high<55||rgb==0xff00ff||(high<=180&&high-low<=35))padding++;
    }
    int found=0;for(int c=1;c<=3;c++)if(counts[c]>=7)found=c;
-   if(start<0){if(found==0){if(padding<7)return result;continue;}start=y;candidate=found;}
+   if(start<0){if(found==0){if(padding>=7){edgeGap=0;continue;}if(++edgeGap<=Math.Max(2,height/100))continue;return result;}start=y;candidate=found;limit=Math.Min(height-3,start+Math.Max(4,height*35/100));}
    if(found!=candidate)break;
    end=y;rows++;matched+=counts[candidate];double shade=brightness[candidate]/(double)counts[candidate];darkest=Math.Min(darkest,shade);brightest=Math.Max(brightest,shade);
   }
   if(start<0||end<start||rows<2||brightest-darkest<6)return result;
-  int bodyMatched=0;int[] bodyY={end+step,end+step+Math.Max(1,(end-start)/5)};
+  int firstBody=end+step;while(firstBody<height&&firstBody<=end+Math.Max(3,height/100)&&NeutralRow(bitmap,left,top+firstBody,width)<7)firstBody++;
+  if(firstBody>end+Math.Max(3,height/100))return result;
+  int bodyMatched=0;int[] bodyY={firstBody,firstBody+Math.Max(1,(end-start)/5)};
   foreach(int y in bodyY){
    if(y>=height)return result;int neutral=0;
    for(int x=0;x<anchors.Length;x++){int rgb=bitmap.GetPixel(left+(width-1)*anchors[x]/100,top+y).ToArgb()&0xffffff,r=(rgb>>16)&255,g=(rgb>>8)&255,b=rgb&255;if(Math.Max(r,Math.Max(g,b))-Math.Min(r,Math.Min(g,b))<=35)neutral++;}
@@ -1355,6 +1380,7 @@ public static class LauncherPiaColorPixels {
   result.Color=candidate==1?"Green":candidate==2?"Yellow":"Red";result.BarProbesMatched=matched;result.BarProbesTotal=rows*anchors.Length;result.BackgroundProbesMatched=bodyMatched;result.BackgroundProbesTotal=18;
   result.Detail=detail+"; adaptive PIA header at "+(top+start)+".."+(top+end)+" in "+width+"x"+height+" pixels";return result;
  }
+ static int NeutralRow(System.Drawing.Bitmap bitmap,int left,int top,int width){int count=0;int[] anchors={12,22,32,42,50,58,68,78,88};foreach(int x in anchors){int rgb=bitmap.GetPixel(left+(width-1)*x/100,top).ToArgb()&0xffffff,r=(rgb>>16)&255,g=(rgb>>8)&255,b=rgb&255;if(Math.Max(r,Math.Max(g,b))-Math.Min(r,Math.Min(g,b))<=35)count++;}return count;}
  static Result CaptureWindow(long mainHandle,long renderHandle,int pid,int androidWidth,int androidHeight){
   using(var pixels=new CapturePixels()){
   var main=new IntPtr(mainHandle);var renderer=new IntPtr(renderHandle);
@@ -1377,7 +1403,12 @@ public static class LauncherPiaColorPixels {
    if(result==null||result.Color=="Unknown"){
     if(!OwnsRenderer(main,renderer,pid))throw new System.IO.IOException("PIA emulator changed during capture.");
     var origin=new Point();MapWindowPoints(renderer,main,ref origin,1);origin.X=(int)Math.Round(origin.X*pixelScale);origin.Y=(int)Math.Round(origin.Y*pixelScale);
-    try{using(var bitmap=PrintClient(main,pixelScale)){var fallback=InspectWindowBitmap(bitmap,origin.X,origin.Y,width,height,androidWidth,androidHeight,detail+"; main-window renderer crop");if(fallback.Color!="Unknown"||result==null)result=fallback;}}
+    try{using(var bitmap=PrintClient(main,pixelScale)){
+     Result fallback=null;
+     try{fallback=InspectWindowBitmap(bitmap,origin.X,origin.Y,width,height,androidWidth,androidHeight,detail+"; main-window renderer crop");}catch(System.IO.IOException){}
+     if(fallback==null||fallback.Color=="Unknown"){var full=InspectWindowBitmap(bitmap,0,0,bitmap.Width,bitmap.Height,androidWidth,androidHeight,detail+"; main-window painted area");if(full.Color!="Unknown"||fallback==null)fallback=full;}
+     if(fallback.Color!="Unknown"||result==null)result=fallback;
+    }}
     catch(System.IO.IOException failure){if(result==null)throw new System.IO.IOException("Renderer capture: "+rendererFailure+" Main-window capture: "+failure.Message);}
    }
    if(!OwnsRenderer(main,renderer,pid))throw new System.IO.IOException("PIA emulator changed during capture.");
@@ -3582,11 +3613,13 @@ function Test-EmulatorPoolReplacementQueued {
 }
 
 function Read-PendingDataReplacement {
-    param($Settings=$Config,[int]$Id=$InstanceIndex)
+    param($Settings=$Config,[int]$Id=$InstanceIndex,[switch]$IncludeDeferred)
     $path=Get-DataReplacementPath $Settings $Id;if(-not [IO.File]::Exists($path)){return $null}
     $entry=ConvertFrom-Json ([IO.File]::ReadAllText($path))
     if($Id -le 0 -or $entry.Kind -cne 'DataReplacement' -or $entry.Id -ne $Id -or $entry.Version -ne 2 -or $entry.Token -notmatch '^[a-f0-9]{32}$' -or $entry.Phase -notin @('Queued','Closing','Preparing','Installing','Completed')){throw 'The data-replacement journal is invalid.'}
-    if($entry.Phase -ne 'Completed'){return $entry};return $null
+    if($entry.Phase -eq 'Completed'){return $null}
+    if($Settings.LauncherVpnOnly -and -not $IncludeDeferred){Assert-LauncherVpnOnlyDataRecoverySafe $Settings $Id $entry;return $null}
+    return $entry
 }
 function Clear-LauncherRecoveryQueues {
     $directory=(Get-LauncherConfigRoot $Config.ConfigFilePath);$root=Join-Path $directory 'restore';$keep=''
@@ -5342,7 +5375,16 @@ function Confirm-NoRootAdb {
 function Request-DataReplacement {
     param([string]$Reason,[switch]$AdbConnection)
     if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped before queuing data replacement.')}
-    if($Config.LauncherVpnOnly -and -not $AdbConnection){$failure=[OperationCanceledException]::new($Reason);$failure.Data['PoolNeedsSetup']=$true;throw $failure}
+    if($Config.LauncherVpnOnly){
+        Assert-PoolSetupTurn
+        Assert-LauncherVpnOnlyDataRecoverySafe
+        $script:PendingDataReplacement=$false;$script:PendingRecoveryKind=$null;$script:PendingEmulatorRestore=$null
+        $script:PiaRecoveryPending=$true;$script:VpnConnectionFailureCount=0
+        Write-FlowStatus ($Reason+' VPN-only mode will restart the emulator and retry; no data replacement is queued.') -Key RecoveryReason -Emulator
+        Close-NoRootManagedInstance
+        $script:NoRootReadyBoot=0;$script:NoRootAdbCheckedBoot=0;$script:VpnVerifiedBoot=0
+        $failure=[OperationCanceledException]::new($Reason);$failure.Data['PoolNeedsSetup']=$true;throw $failure
+    }
     Write-LauncherDataRecoveryRequest $Config $InstanceIndex $Reason
     $script:PendingDataReplacement=$true;$script:PendingRecoveryKind='Data';$script:PendingRecoveryReason=$Reason;$script:PackageCheckRestartPending=$false
     Write-FlowStatus ($Reason+' Data replacement queued.') -Key RecoveryReason -Emulator
@@ -7441,7 +7483,8 @@ function Invoke-WorkerWithDataReplacement {
     $Config=$Config.Clone();$InstanceIndex=[int]$InstanceIndex
     while($true){
         try{
-            if((Read-PendingDataReplacement) -or $script:PendingDataReplacement){Assert-PoolSetupTurn;Invoke-DataReplacement}
+            if($Config.LauncherVpnOnly){Assert-LauncherVpnOnlyDataRecoverySafe;$script:PendingDataReplacement=$false;$script:PendingRecoveryKind=$null;$script:PendingEmulatorRestore=$null}
+            elseif((Read-PendingDataReplacement) -or $script:PendingDataReplacement){Assert-PoolSetupTurn;Invoke-DataReplacement}
             $action=Invoke-ResilientEmulatorFlow;if($script:PoolRole){return $action};return
         }catch [OperationCanceledException]{throw}
         catch{
