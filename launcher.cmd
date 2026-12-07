@@ -5097,8 +5097,10 @@ public sealed partial class LauncherOfflineDisk {
   ExportCheck(stop);uint number=ExportResolveWithoutFinalLink(path);byte[] inode=Inode(number);if((U16(inode,0)&0xf000)!=0x8000)throw new IOException("Backup source is not a regular file.");
   long size=U32(inode,4)+(long)U32(inode,108)*4294967296L;
   using(var sha=SHA256.Create())using(var output=new FileStream(target,FileMode.CreateNew,FileAccess.Write,FileShare.None)){
-   using(var crypto=new CryptoStream(output,sha,CryptoStreamMode.Write,true)){ExportFile(number,inode,size,new ExportState{Output=crypto,Stop=stop});crypto.FlushFinalBlock();}
-   if(output.Length!=size)throw new IOException("Incomplete app-data backup file.");output.Flush(true);return BitConverter.ToString(sha.Hash).Replace("-","");
+   using(var crypto=new CryptoStream(output,sha,CryptoStreamMode.Write)){
+    ExportFile(number,inode,size,new ExportState{Output=crypto,Stop=stop});crypto.FlushFinalBlock();
+    if(output.Length!=size)throw new IOException("Incomplete app-data backup file.");output.Flush(true);return BitConverter.ToString(sha.Hash).Replace("-","");
+   }
   }
  }
 }
