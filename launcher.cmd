@@ -427,7 +427,7 @@ function Get-LauncherUnassignedPiaCandidate {
         $null=[IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($path))
         $claims=@(foreach($claim in $claims){
             $row=$inventory[[int]$claim.EmulatorId]
-            if($row -and $row.ProcessId -gt 0 -and @($row.ProcessId,$row.UiProcessId,$row.VmProcessId) -contains [long]$claim.Boot){$claim.Boot=[long]$row.ProcessId;$claim}
+            if($row -and $row.ProcessId -gt 0 -and ([int]$claim.EmulatorId -eq $InstanceIndex -or @($row.ProcessId,$row.UiProcessId,$row.VmProcessId) -contains [long]$claim.Boot)){$claim.Boot=[long]$row.ProcessId;$claim}
         })
         $owner=$inventory[[int]$InstanceIndex]
         if(-not $owner -or $owner.ProcessId -le 0 -or ($script:AppDataBootIdentity -gt 0 -and $owner.ProcessId -ne $script:AppDataBootIdentity)){throw [TimeoutException]::new('The emulator closed or restarted before a PIA location could be reserved.')}
@@ -443,8 +443,8 @@ function Get-LauncherUnassignedPiaCandidate {
             $wait=[OperationCanceledException]::new('Waiting for an unused PIA location.');$wait.Data['PoolNeedsSetup']=$true;throw $wait
         }
         $previous=@($claims|Where-Object{[int]$_.EmulatorId -eq $InstanceIndex -and $_.Country -ceq $Config.PiaServerGroup}|ForEach-Object{[string]$_.LocationId})
-        $different=@($free|Where-Object{$previous -cnotcontains [string]$_.Id});if($different.Count){$free=$different}
-        $location=Get-Random -InputObject $free
+        $location=@($free|Where-Object{$previous -ccontains [string]$_.Id})|Select-Object -First 1
+        if(-not $location){$location=Get-Random -InputObject $free}
         $claims=@($claims|Where-Object{[int]$_.EmulatorId -ne $InstanceIndex})
         $claims+=@{EmulatorId=[int]$InstanceIndex;Boot=[long]$owner.ProcessId;Country=[string]$Config.PiaServerGroup;LocationId=[string]$location.Id;LocationName=[string]$location.Name}
         Write-TemplateStageManifest $path @{Version=1;Claims=@($claims)}
@@ -1058,8 +1058,10 @@ function Invoke-LauncherPiaConnection {
         return (Test-LauncherPiaReady $screen)
     } $deadline 'waiting for the PIA top-bar color'
     Initialize-LauncherPiaReader
+    $connectionLocation='';$connectDeadline=[datetime]::MaxValue
     while($true){
         $location=Get-LauncherPiaCandidate
+        if($connectionLocation -ceq [string]$location.Id -and (Get-LauncherVpnTime) -ge $connectDeadline){throw [TimeoutException]::new('PIA timed out connecting to '+$location.Name+'. The same location will be retried.')}
         $script:PiaSelectedLocation=[string]$location.Name
         Write-FlowStatus ('PIA location: '+$location.Name+'.') -Key PiaLocation -Emulator
         $deadline=(Get-LauncherVpnTime).AddSeconds([int]$Config.CommandTimeout)
@@ -1093,7 +1095,13 @@ function Invoke-LauncherPiaConnection {
             $null=Wait-LauncherPiaColor {param($screen)Test-LauncherPiaReady $screen} $deadline 'returning to the location selector'
             continue
         }
-        Wait-LauncherPiaProtected $location.Name
+        if($connectionLocation -cne [string]$location.Id){$connectionLocation=[string]$location.Id;$connectDeadline=(Get-LauncherVpnTime).AddSeconds([int]$Config.PiaProtectedTimeout)}
+        $connection=Wait-LauncherPiaProtected $location.Name -Deadline $connectDeadline
+        if($connection -ceq 'RetrySameLocation'){
+            $remaining=($connectDeadline-(Get-LauncherVpnTime)).TotalSeconds
+            if($remaining -gt 0){Wait-FlowPause ([math]::Min($remaining,[math]::Max(1,[int]$Config.VpnPollInterval)))}
+            continue
+        }
         return $location.Name
     }
 }
@@ -1188,7 +1196,7 @@ function Invoke-LauncherPiaRecovery {
     if($probe.Success -and $probe.Output -ceq 'LAUNCHER_PIA_ANDROID_READY'){
         if($GameCheck){Write-FlowStatus 'Game-app check unavailable; Android responds. Retrying without reopening PIA.' -Key PiaGameCheck -Emulator;return}
         if($ScreenshotCheck){Write-FlowStatus 'PIA screenshot is unavailable; Android responds. Retrying without counting a VPN failure or replacing disks.' -Key PiaCapture -Emulator;return}
-        Write-FlowStatus 'Android is responding. Restarting PIA and reconnecting; saved assignments stay unchanged.' -Key PiaRecovery -Emulator
+        Write-FlowStatus 'Android is responding. Retrying PIA at the same location.' -Key PiaRecovery -Emulator
         $script:PiaRecoveryPending=$false;$script:PiaCaptureRetryBoot=0
     }else{
         Write-FlowStatus 'Android is not responding. Restarting this emulator before retrying PIA.' -Key PiaRecovery -Emulator
@@ -1204,21 +1212,7 @@ function Open-LauncherPia {
     $script:PiaCaptureRetryBoot=0
     $script:PiaOpeningState=$null
     $script:PiaPendingProtected=$null
-    $deadline=(Get-LauncherVpnTime).AddSeconds([int]$Config.CommandTimeout);$disconnected=$false;$lastReason='VPN is still connected.'
-    while((Get-LauncherVpnTime) -lt $deadline){
-        if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped while disconnecting PIA.')}
-        $seconds=[int][math]::Ceiling(($deadline-(Get-LauncherVpnTime)).TotalSeconds)
-        $closed=Invoke-NoRootNative @('adb','--index',"$InstanceIndex",'--command','shell am force-stop com.privateinternetaccess.android') $seconds
-        if($closed.Success){
-            try{
-                if((Get-LauncherVpnTime) -lt $deadline -and -not (Test-LauncherPiaSavedVpnConnected -Deadline $deadline -IncludeConnecting)){$disconnected=$true;break}
-                $lastReason='VPN is still connected.'
-            }catch [TimeoutException]{$lastReason=$_.Exception.Message}
-        }else{$lastReason='PIA force-stop did not finish.'}
-        $remaining=[int][math]::Ceiling(($deadline-(Get-LauncherVpnTime)).TotalSeconds)
-        if($remaining -gt 0){Wait-FlowPause ([math]::Min($remaining,[math]::Max(1,[math]::Max([int]$Config.UniversalAdbInterval,[int]$Config.VpnPollInterval))))}
-    }
-    if(-not $disconnected){throw [TimeoutException]::new(('PIA was not opened: VPN disconnection was not confirmed. '+$lastReason))}
+    if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped before opening PIA.')}
     $result=Invoke-NoRootNative @('runapp','--index',"$InstanceIndex",'--packagename','com.privateinternetaccess.android') ([int]$Config.CommandTimeout)
     if(-not $result.Success){throw [TimeoutException]::new('PIA opening command did not complete. Retrying through normal recovery.')}
 }
@@ -1557,8 +1551,9 @@ function Reject-LauncherPiaLocation {
     Reject-LauncherUnassignedPiaLocation $Location
 }
 function Wait-LauncherPiaProtected {
-    param([string]$Location)
-    $deadline=(Get-LauncherVpnTime).AddSeconds([int]$Config.PiaProtectedTimeout)
+    param([string]$Location,[datetime]$Deadline=[datetime]::MaxValue)
+    $ownDeadline=$Deadline -eq [datetime]::MaxValue
+    if($ownDeadline){$Deadline=(Get-LauncherVpnTime).AddSeconds([int]$Config.PiaProtectedTimeout)}
     $connectSent=$false;$confirmationRead=$false;$checkConnect=$true;$lastColor='Unknown';$lastDetail=''
     Write-FlowStatus ("Waiting up to $($Config.PiaProtectedTimeout)s for the PIA top bar to turn green at $Location.") -Key PiaProtectedWait -Emulator
     while((Get-LauncherVpnTime) -lt $deadline){
@@ -1570,13 +1565,17 @@ function Wait-LauncherPiaProtected {
                 $confirmationRead=$true
                 if($clicked){
                     $connectSent=$true
-                    $deadline=(Get-LauncherVpnTime).AddSeconds([int]$Config.PiaProtectedTimeout)
+                    if($ownDeadline){$deadline=(Get-LauncherVpnTime).AddSeconds([int]$Config.PiaProtectedTimeout)}
                     Write-FlowStatus 'PIA Connect clicked. Waiting for the top bar to turn green.' -Key PiaConnectPrompt -Emulator
                 }
             }
             $screen=Get-LauncherPiaVisualUi $deadline
             $lastColor=Get-LauncherPiaColor $screen;$lastDetail=$screen.DocumentElement.GetAttribute('vpn-color-detail')
             if($confirmationRead -and (Test-LauncherPiaProtected $screen $Location)){return}
+            if($lastColor -ceq 'Red'){
+                Write-FlowStatus ('PIA is disconnected. Retrying '+$Location+'.') -Key PiaRedRetry -Emulator
+                return 'RetrySameLocation'
+            }
             $checkConnect=-not $connectSent -and (Get-LauncherPiaColor $screen) -cne 'Yellow'
         }catch [System.Management.Automation.PipelineStoppedException]{throw}
         catch [OperationCanceledException]{throw}
@@ -6303,9 +6302,8 @@ function Ensure-SessionVpn {
             }
             $publicIp=Get-LauncherPiaPublicIp
             if(-not (Save-LauncherPiaSuccessfulAssignment $name $publicIp)){
-                Reject-LauncherPiaLocation $name
                 $script:PiaRecoveryPending=$false;$script:PiaPendingProtected=$null;$script:VpnVerifiedBoot=0
-                Write-FlowStatus 'VPN IP is already assigned to another emulator. Reconnecting before continuing.' -Key PiaPublicIp -Emulator
+                Write-FlowStatus 'VPN IP is already assigned to another emulator. Reconnecting to the same location before continuing.' -Key PiaPublicIp -Emulator
                 continue
             }
             Write-FlowStatus ('VPN verified: 3 Google pings passed. Saved '+$name+' / '+$publicIp+'.') -Key PiaPing -Emulator
@@ -6355,8 +6353,6 @@ function Ensure-SessionVpn {
             }
             $script:VpnConnectionFailureCount=if($Config.LauncherVpnOnly){0}else{1+[int]$script:VpnConnectionFailureCount}
             $script:PiaRecoveryPending=$true;$script:PiaRecoveryBoot=$script:AppDataBootIdentity
-            foreach($location in @($Config.PiaLocations)){if($location.Name -ceq $script:PiaSelectedLocation){$script:PiaRejected[[string]$location.Id]=$true}}
-            if(@($Config.PiaLocations|Where-Object{-not $script:PiaRejected.ContainsKey([string]$_.Id)}).Count -eq 0){$script:PiaRejected=@{}}
             $message=if($Config.LauncherVpnOnly){'PIA connection timed out. Retrying: '+$_.Exception.Message}else{"PIA timeout $($script:VpnConnectionFailureCount)/$($Config.VpnFailuresBeforeDataReplacement): "+$_.Exception.Message}
             Write-FlowStatus $message -Key PiaTimeout -Emulator
         }
