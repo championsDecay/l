@@ -25,10 +25,19 @@ exit /b %flowExit%
 function Test-LauncherRestoredSessionFiles {
     param($Settings,[string]$DiskPath,$Backup,$Records,$Removed=@(),$IdentityFiles=@())
     $disk=[LauncherOfflineDisk]::new($DiskPath)
-    try{foreach($record in $Records){$bytes=$disk.TryRead($record.Path);if($null -eq $bytes -or $bytes.Length -ne $record.Length -or [LauncherSessionFiles]::Hash($bytes) -ine $record.Hash){throw 'Restored session/identity file verification failed.'};$m=$disk.SessionFileMetadata($record.Path);if($m[0] -ne $record.Mode -or $m[1] -ne $record.Uid -or $m[2] -ne $record.Gid){throw 'Restored targeted ownership or permissions differ.'}};foreach($path in $Removed){if($disk.ImportPathExists($path)){throw 'An old template session-storage file was not removed.'}}}finally{$disk.Dispose()}
+    try{
+        foreach($package in $Settings.GamePackages){
+            $entries=[Collections.Generic.List[LauncherImportEntry]]::new()
+            foreach($record in @($Records|Where-Object{$_.Path.StartsWith('data/'+$package+'/',[StringComparison]::Ordinal)})){
+                $e=[LauncherImportEntry]::new();$e.Path=$record.Path;$e.Type=if($record.Kind -eq 'Directory'){'5'}elseif($record.Kind -eq 'Link'){'2'}else{'0'};$e.Mode=$record.Mode;$e.Uid=$record.Uid;$e.Gid=$record.Gid;$e.Size=$record.Length;$e.Hash=$record.Hash;$e.Link=$record.Link;$entries.Add($e)
+            }
+            $owner=$disk.ImportOwners($package);$disk.VerifyImported($entries.ToArray(),$package,$owner[0],$owner[1],[string]$Settings.StopFilePath)
+        }
+        foreach($path in $Removed){if($disk.ImportPathExists($path)){throw 'An old template app-data file was not removed.'}}
+    }finally{$disk.Dispose()}
     $accounts=Read-OfflineBackupAccounts $DiskPath $Settings.GamePackages ([IO.Path]::GetDirectoryName($DiskPath))
     $identityDisk=[LauncherOfflineDisk]::new($DiskPath);try{Test-LauncherCopiedAndroidIdentityFiles $identityDisk $IdentityFiles}finally{$identityDisk.Dispose()}
-    try{foreach($package in $Settings.GamePackages){$saved=[LauncherOfflineSession]::Read((Join-Path $Backup.Directory "$package\Cookies"));if(-not $saved -or $accounts[$package].Session -cne $saved){throw ("Restored login session does not match its backup for $package. Missing/unreadable: "+($accounts[$package].Missing -join ', '))};foreach($field in @('userId','username','displayName')){if([string]$accounts[$package].Profile[$field] -cne [string]$Backup.Manifest.Apps.$package.Profile.$field){throw 'Restored account identity differs from its backup.'}}}}finally{foreach($package in $Settings.GamePackages){$accounts[$package].Session=$null}}
+    try{foreach($package in $Settings.GamePackages){$saved=[LauncherOfflineSession]::Read((Get-LauncherSessionCoreBackupPath $Backup $package 'Cookies'));if(-not $saved -or $accounts[$package].Session -cne $saved){throw "Restored login session differs from its backup for $package."};foreach($field in @('userId','username','displayName')){if([string]$accounts[$package].Profile[$field] -cne [string]$Backup.Manifest.Apps.$package.Profile.$field){throw 'Restored account identity differs from its backup.'}}}}finally{foreach($package in $Settings.GamePackages){$accounts[$package].Session=$null}}
 }
 function Get-LauncherLegacyBackupDisk {
     param($Settings,[int]$Id)
@@ -48,6 +57,10 @@ function Test-LauncherRecoveryIdentity {
     if($machine.name -cne "leidian$Id" -or $machine.uuid.Trim('{}') -ine $Plan.VmUuid -or -not $data -or $data.uuid.Trim('{}') -ine $Plan.DataUuid -or $c.'propertySettings.phoneAndroidId' -cne $Plan.Identity.AndroidId -or $c.'propertySettings.macAddress' -ine $Plan.Identity.Mac -or $c.'basicSettings.rootMode'){throw 'Restored VM/config identity did not verify.'}
     foreach($name in $Plan.Identity.ConfigValues.Keys){if((ConvertTo-Json -InputObject $c.$name -Depth 40 -Compress) -cne (ConvertTo-Json -InputObject $Plan.Identity.ConfigValues[$name] -Depth 40 -Compress)){throw 'Restored Android device settings differ from LDPlayer 0.'}}
     foreach($adapter in $machine.SelectNodes('.//*[local-name()="Adapter"]')){if([string]$adapter.MACAddress -ine [string]$Plan.AdapterMacs[[string]$adapter.slot]){throw 'Restored network adapter MAC did not verify.'}}
+}
+function Test-LauncherSessionAssetPath {
+    param([string]$Path)
+    return $Path -cmatch '^(?:cache/rbx-storage(?:/|$)|files/(?:ota_rbxm_decompressed_cache(?:/|$)|UniversalApp_cache(?:_checksum)?$)|files/appData/(?:OTAPatchBackups(?:/|$)|rbx-storage\.(?:db(?:-(?:wal|shm|journal))?|id)$))'
 }
 function Test-LauncherCopiedAndroidIdentityFiles {
     param($Disk,$IdentityFiles)
@@ -84,6 +97,20 @@ function Import-LauncherLegacyRecoveryQueues {
         }
     }
 }
+function Test-LauncherExpandedSessionBackup {
+    param($Backup)
+    return ($Backup -and [int]$Backup.Manifest.Version -eq 4 -and $Backup.Manifest.Profile -ceq 'NonAssetAppDataV1')
+}
+function Get-LauncherSessionCoreBackupPath {
+    param($Backup,[string]$Package,[string]$Name)
+    $relative=[string]$Backup.Manifest.Apps.$Package.Files.$Name.BackupName;if(-not $relative){$relative=$Name}
+    Assert-LauncherSessionRelativePath $relative
+    $path=Join-Path $Backup.Directory "$Package/$relative";Assert-LauncherManagedPath $path $Backup.Directory;return $path
+}
+function Assert-LauncherSessionRelativePath {
+    param([string]$Path)
+    if(-not $Path -or $Path.Length -gt 900 -or $Path -match '[\\\x00-\x1f]' -or $Path.StartsWith('/') -or @($Path.Split('/')|Where-Object{$_ -in @('','.','..')}).Count){throw 'Unsafe app-data relative path.'}
+}
 function Initialize-LauncherTargetedEditor {
     param($Settings,[string]$StopPath)
     $tools=Initialize-LauncherOfflineImportTools $Settings $StopPath
@@ -93,26 +120,6 @@ function Initialize-LauncherTargetedEditor {
         try{[IO.File]::WriteAllBytes($temp,$bytes);if((Get-FileHash -LiteralPath $temp).Hash -cne $hash){throw 'Targeted editor preparation did not verify.'};if([IO.File]::Exists($path)){[IO.File]::Replace($temp,$path,[NullString]::Value)}else{[IO.File]::Move($temp,$path)}}finally{if([IO.File]::Exists($temp)){[IO.File]::Delete($temp)}}
     }
     return @{Directory=$tools;Editor=$path}
-}
-function Remove-LauncherLegacyBackupFiles {
-    param($Settings,[int]$Id)
-    $backup=Get-DiskBackupEntry $Settings $Id -Verify;if(-not $backup){return}
-    $changed=$backup.Manifest.Version -ne 2
-    foreach($package in $Settings.GamePackages){
-        $app=$backup.Manifest.Apps.$package
-        if($app.PSObject.Properties['WebViewStorage']){$app.PSObject.Properties.Remove('WebViewStorage');$changed=$true}
-    }
-    if($changed){$backup.Manifest.Version=2;Write-TemplateStageManifest (Join-Path $backup.Directory 'manifest.json') $backup.Manifest}
-    foreach($package in $Settings.GamePackages){
-        $storage=Join-Path $backup.Directory "$package\WebViewStorage";Assert-LauncherManagedPath $storage $backup.Directory
-        if([IO.Directory]::Exists($storage)){
-            $items=@(Get-Item -LiteralPath $storage -Force)+@(Get-ChildItem -LiteralPath $storage -Force -Recurse)
-            foreach($item in $items){Assert-LauncherManagedPath $item.FullName $backup.Directory;if($item.Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'A saved WebView directory contains a linked path; no files were removed.'}}
-            [IO.Directory]::Delete($storage,$true)
-        }
-    }
-    foreach($name in @('data.vmdk','sdcard.vmdk','leidian.config','leidian.vbox','progress.json','handoff.json')){$file=Join-Path $backup.Directory $name;Assert-LauncherManagedPath $file (Get-DiskBackupRoot $Settings);if([IO.File]::Exists($file)){[IO.File]::Delete($file)}}
-    foreach($package in $Settings.GamePackages){foreach($name in @('.ROBLOSECURITY','account.json')){$file=Join-Path $backup.Directory "$package\$name";Assert-LauncherManagedPath $file (Get-DiskBackupRoot $Settings);if([IO.File]::Exists($file)){[IO.File]::Delete($file)}}}
 }
 function Get-LauncherBackedUpIds {
     param($Settings)
@@ -148,7 +155,7 @@ function Remove-LauncherSessionRecoveryStage {
 }
 function Get-LauncherSessionBackupBytes {
     param($Entry)
-    $size=0L;foreach($app in $Entry.Manifest.Apps.PSObject.Properties){foreach($name in Get-LauncherSessionFileNames){$size+=[long]$app.Value.Files.$name.Length}};return $size
+    $size=0L;foreach($app in $Entry.Manifest.Apps.PSObject.Properties){foreach($file in @(Get-LauncherSessionBackupFilePlan $Entry $app.Name|Where-Object Kind -eq 'File')){$size+=$file.Length}};return $size
 }
 function Ensure-LauncherMissingInstanceRecovery {
     param($Settings)
@@ -174,35 +181,49 @@ function Ensure-LauncherMissingInstanceRecovery {
 function Invoke-LauncherTargetedSessionRestore {
     param($Settings,[string]$DiskPath,$Backup,$Plan,[string]$Work,[string]$StopPath)
     Initialize-OfflineDiskNative;$tools=Initialize-LauncherTargetedEditor $Settings $StopPath
-    $records=[Collections.Generic.List[object]]::new();$remove=[Collections.Generic.List[string]]::new();$dirs=@{};$disk=[LauncherOfflineDisk]::new($DiskPath)
+    $records=[Collections.Generic.List[object]]::new();$remove=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal);$dirs=@{};$disk=[LauncherOfflineDisk]::new($DiskPath)
     try{
         $issues=@(Get-OfflineBackupPackageIssues $disk $Settings.GamePackages);if($issues.Count){throw ('Template 0: '+($issues -join '; '))}
         foreach($package in $Settings.GamePackages){
-            $root='data/'+$package;$owner=$disk.ImportOwners($package)
+            $root='data/'+$package;$owner=$disk.ImportOwners($package);$expanded=Test-LauncherExpandedSessionBackup $Backup
+            $tree=@{};foreach($entry in @($disk.SessionTree($package))){$tree[$entry.Path]=$entry}
+            $desired=@{}
             foreach($entry in @(Get-LauncherSessionBackupFilePlan $Backup $package)){
-                $path=$root+'/'+$entry.RelativePath;$file=Join-Path $Backup.Directory "$package\$($entry.BackupName)"
-                if(([IO.FileInfo]$file).Length -ne $entry.Length -or (Get-FileHash -LiteralPath $file).Hash -ine $entry.Sha256){throw 'Saved session file changed before editing.'}
-                $m=if($disk.ImportPathExists($path)){$disk.SessionFileMetadata($path)}else{@(384,$owner[0],$owner[1],0)}
+                if($Plan.KeepTemplateCloneSettings -and $entry.RelativePath -ceq 'files/cloneSettings.json'){continue}
+                $path=$root+'/'+$entry.RelativePath;$desired[$entry.RelativePath]=$entry
+                if($entry.Kind -eq 'Directory'){$dirs[$path]=@{Uid=$owner[0];Gid=$owner[1];Mode=$entry.Mode};continue}
+                $file='';if($entry.Kind -eq 'File'){
+                    $file=Join-Path $Backup.Directory "$package/$($entry.BackupName)";Assert-LauncherManagedPath $file $Backup.Directory
+                    if(([IO.FileInfo]$file).Length -ne $entry.Length -or (Get-FileHash -LiteralPath $file).Hash -ine $entry.Sha256){throw 'Saved app-data file changed before editing.'}
+                }else{Assert-LauncherSessionRelativePath $entry.Link}
+                $mode=if($expanded){$entry.Mode}elseif($tree.ContainsKey($entry.RelativePath)){$tree[$entry.RelativePath].Mode}else{384}
                 $parent=$path.Substring(0,$path.LastIndexOf('/'));while(-not $disk.ImportPathExists($parent)){if(-not $dirs.ContainsKey($parent)){$dirs[$parent]=@{Uid=$owner[0];Gid=$owner[1];Mode=448}};$parent=$parent.Substring(0,$parent.LastIndexOf('/'))}
-                $records.Add(@{Path=$path;Input=$file;Hash=$entry.Sha256;Length=$entry.Length;Mode=$m[0];Uid=$owner[0];Gid=$owner[1];Modified=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()})
+                $records.Add(@{Path=$path;Input=$file;Hash=$entry.Sha256;Length=$entry.Length;Mode=$mode;Uid=$owner[0];Gid=$owner[1];Modified=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds();Kind=$entry.Kind;Link=$entry.Link})
             }
-            foreach($suffix in @('-wal','-shm','-journal')){$path=$root+'/app_webview/Default/Cookies'+$suffix;if($disk.ImportPathExists($path)){$remove.Add($path)}}
+            if($expanded){foreach($relative in $tree.Keys){
+                $entry=$tree[$relative];if($entry.Kind -eq 'Directory' -or (Test-LauncherSessionAssetPath $relative) -or ($Plan.KeepTemplateCloneSettings -and $relative -ceq 'files/cloneSettings.json')){continue}
+                $null=$remove.Add($root+'/'+$relative)
+            }}
+            foreach($suffix in @('-wal','-shm','-journal')){$path=$root+'/app_webview/Default/Cookies'+$suffix;if($disk.ImportPathExists($path)){$null=$remove.Add($path)}}
+            foreach($relative in $desired.Keys){if($tree.ContainsKey($relative) -and $tree[$relative].Kind -eq 'Directory' -and $desired[$relative].Kind -ne 'Directory'){throw 'Template directory conflicts with a saved app-data file. No edited copy was installed.'}}
         }
         Test-LauncherCopiedAndroidIdentityFiles $disk $Plan.IdentityFiles
         $lines=[Collections.Generic.List[string]]::new()
         foreach($dir in @($dirs.Keys|Sort-Object {$_.Split('/').Count})){ $lines.Add("S`t/"+$dir) }
         foreach($record in $records){$lines.Add("S`t/"+$record.Path)}
-        foreach($path in $remove){$lines.Add("R`t/"+$path)}
-        foreach($record in $records){if($disk.ImportPathExists($record.Path) -and -not $remove.Contains($record.Path)){$lines.Add("R`t/"+$record.Path)}}
+        foreach($record in $records){if($disk.ImportPathExists($record.Path)){$null=$remove.Add($record.Path)}}
+        foreach($path in @($remove|Sort-Object {$_.Split('/').Count} -Descending)){$lines.Add("R`t/"+$path)}
         foreach($dir in @($dirs.Keys|Sort-Object {$_.Split('/').Count})){ $lines.Add((@('D',('/'+$dir),$dirs[$dir].Mode,$dirs[$dir].Uid,$dirs[$dir].Gid,[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()) -join "`t")) }
-        foreach($record in $records){$row=@('F',('/'+$record.Path),$record.Mode,$record.Uid,$record.Gid,$record.Modified,$record.Input);foreach($value in $row){if([string]$value -match '[\r\n\t]'){throw 'Unsupported targeted edit path.'}};$lines.Add(($row -join "`t"))}
+        foreach($record in $records){$row=@($(if($record.Kind -eq 'Link'){'L'}else{'F'}),('/'+$record.Path),$record.Mode,$record.Uid,$record.Gid,$record.Modified,$(if($record.Kind -eq 'Link'){$record.Link}else{$record.Input}));foreach($value in $row){if([string]$value -match '[\r\n\t]'){throw 'Unsupported targeted edit path.'}};$lines.Add(($row -join "`t"))}
     }finally{$disk.Dispose()}
     $ops=Join-Path $Work 'session-edits.tsv';[IO.File]::WriteAllText($ops,($lines -join "`n")+"`n",[Text.UTF8Encoding]::new($false))
     $result=Invoke-LauncherOfflineTool $tools.Editor @($tools.Directory,$DiskPath,$ops,$StopPath) $Work $StopPath
-    if($result.ExitCode){throw ('Targeted session editing failed: '+($result.Error.Trim()))}
+    if($result.ExitCode){throw ('Targeted app-data editing failed: '+$result.Error.Trim())}
     $absent=@($remove|Where-Object{$_ -notin $records.Path})
-    Test-LauncherRestoredSessionFiles $Settings $DiskPath $Backup $records $absent $Plan.IdentityFiles
-    return @{Records=$records.ToArray();Removed=$absent;IdentityFiles=$Plan.IdentityFiles}
+    $all=[Collections.Generic.List[object]]::new();foreach($record in $records){$all.Add($record)}
+    foreach($path in $dirs.Keys){$all.Add(@{Path=$path;Kind='Directory';Mode=$dirs[$path].Mode;Uid=$dirs[$path].Uid;Gid=$dirs[$path].Gid;Length=0;Hash='';Link=''})}
+    Test-LauncherRestoredSessionFiles $Settings $DiskPath $Backup $all.ToArray() $absent $Plan.IdentityFiles
+    return @{Records=$all.ToArray();Removed=$absent;IdentityFiles=$Plan.IdentityFiles}
 }
 function Get-LauncherRecoveryPaths {
     param($Settings)
@@ -238,12 +259,12 @@ function New-LauncherSessionTemplatePlan {
     }
     $vmText=$xml.OuterXml -replace '(?i)leidian0(?=[\\/."\s]|$)',("leidian$Id")
     $configText=($configuration|ConvertTo-Json -Depth 40) -replace '(?i)leidian0(?=[\\/."\s]|$)',("leidian$Id")
-    return @{Template=$template;Id=$Id;DataUuid=$dataUuid;SdUuid=$sdUuid;VmUuid=$vmUuid;Identity=$identity;IdentityFiles=@(Get-LauncherTemplateAndroidIdentityFiles $template);AdapterMacs=$adapterMacs;VmText=$vmText;ConfigText=$configText}
+    return @{Template=$template;Id=$Id;DataUuid=$dataUuid;SdUuid=$sdUuid;VmUuid=$vmUuid;Identity=$identity;IdentityFiles=@(Get-LauncherTemplateAndroidIdentityFiles $template -ClonePackages:$(if($KeepTemplateMac){@($Settings.GamePackages)}else{@()}));AdapterMacs=$adapterMacs;VmText=$vmText;ConfigText=$configText;KeepTemplateCloneSettings=[bool]$KeepTemplateMac}
 }
 function Get-LauncherTemplateAndroidIdentityFiles {
-    param($Template)
+    param($Template,[string[]]$ClonePackages=@())
     Initialize-OfflineDiskNative;$disk=[LauncherOfflineDisk]::new((Join-Path $Template.VmDirectory 'data.vmdk'))
-    try{foreach($path in @('system/users/0/settings_secure.xml','system/users/0/settings_ssaid.xml')){
+    try{foreach($path in (@('system/users/0/settings_secure.xml','system/users/0/settings_ssaid.xml')+@($ClonePackages|ForEach-Object{'data/'+$_+'/files/cloneSettings.json'}))){
         $bytes=$disk.TryRead($path)
         if($null -ne $bytes){[pscustomobject]@{Path=$path;Length=$bytes.LongLength;Hash=[LauncherSessionFiles]::Hash($bytes)}}
     }}finally{$disk.Dispose()}
@@ -255,13 +276,28 @@ function Write-LauncherDataRecoveryRequest {
     $path=Get-DataReplacementPath $Settings $Id;[IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($path))|Out-Null
     Write-TemplateStageManifest $path @{Version=2;Kind='DataReplacement';Id=$Id;Token=[guid]::NewGuid().ToString('N');Phase='Queued';Reason=$Reason;SourceHostProcesses=@();CreatedUtc=[datetime]::UtcNow.ToString('o')}
 }
+function Remove-LauncherLegacyBackupFiles {
+    param($Settings,[int]$Id)
+    $backup=Get-DiskBackupEntry $Settings $Id -Verify;if(-not (Test-LauncherExpandedSessionBackup $backup)){return}
+    foreach($name in @('data.vmdk','sdcard.vmdk','leidian.config','leidian.vbox','progress.json','handoff.json')){$file=Join-Path $backup.Directory $name;Assert-LauncherManagedPath $file (Get-DiskBackupRoot $Settings);if([IO.File]::Exists($file)){[IO.File]::Delete($file)}}
+}
 function Get-LauncherSessionRelativePath {
     param([string]$Name)
     switch -CaseSensitive ($Name){'Cookies'{'app_webview/Default/Cookies'}'prefs.xml'{'shared_prefs/prefs.xml'}'appStorage.json'{'files/appData/LocalStorage/appStorage.json'}default{throw 'Unknown session backup file.'}}
 }
 function Get-LauncherSessionBackupFilePlan {
     param($Backup,[string]$Package)
-    foreach($name in Get-LauncherSessionFileNames){$entry=$Backup.Manifest.Apps.$Package.Files.$name;[pscustomobject]@{RelativePath=(Get-LauncherSessionRelativePath $name);BackupName=$name;Length=[long]$entry.Length;Sha256=$entry.Sha256;Mode=384}}
+    if(Test-LauncherExpandedSessionBackup $Backup){
+        foreach($entry in @($Backup.Manifest.Apps.$Package.Entries)){
+            $path=[string]$entry.RelativePath;Assert-LauncherSessionRelativePath $path
+            if(Test-LauncherSessionAssetPath $path){throw 'A game-asset path is present in the non-asset backup manifest.'}
+            if($entry.Kind -notin @('File','Directory','Link')){throw 'Unsupported saved app-data entry type.'}
+            $name=[string]$entry.BackupName;if($entry.Kind -eq 'File'){Assert-LauncherSessionRelativePath $name}
+            [pscustomobject]@{RelativePath=$path;BackupName=$name;Length=[long]$entry.Length;Sha256=[string]$entry.Sha256;Mode=[int]$entry.Mode;Kind=[string]$entry.Kind;Link=[string]$entry.Link}
+        }
+        return
+    }
+    foreach($name in Get-LauncherSessionFileNames){$entry=$Backup.Manifest.Apps.$Package.Files.$name;[pscustomobject]@{RelativePath=(Get-LauncherSessionRelativePath $name);BackupName=$name;Length=[long]$entry.Length;Sha256=$entry.Sha256;Mode=384;Kind='File';Link=''}}
 }
 
 function Read-LauncherPiaAssignment {
@@ -2114,7 +2150,7 @@ function Update-LauncherBatchInventory {
     $fingerprint=$settings|ConvertTo-Json -Compress
     if($fingerprint -ceq $Ui.BatchInventoryFingerprint -and [datetime]::UtcNow -lt $Ui.NextBatchInventory){return}
     $Ui.BatchInventoryFingerprint=$fingerprint;$Ui.NextBatchInventory=[datetime]::UtcNow.AddSeconds(15)
-    $names=@('Get-LauncherBatchAssignments','Get-LauncherBatchNativeListing','Get-SelectedLdPlayerIds','Test-LauncherServerGroupId','Get-LauncherBackedUpIds','Get-DiskBackupEntry','Get-LauncherLegacyBackupDisk','Get-LauncherSessionFileNames','Get-LauncherSessionRelativePath','Get-LauncherSessionBackupFilePlan','Get-DiskBackupRoot','Get-LauncherConfigRoot','Assert-LauncherManagedPath')
+    $names=@('Get-LauncherBatchAssignments','Get-LauncherBatchNativeListing','Get-SelectedLdPlayerIds','Test-LauncherServerGroupId','Get-LauncherBackedUpIds','Get-DiskBackupEntry','Get-LauncherLegacyBackupDisk','Get-LauncherSessionFileNames','Get-LauncherSessionRelativePath','Get-LauncherSessionBackupFilePlan','Test-LauncherExpandedSessionBackup','Test-LauncherSessionAssetPath','Assert-LauncherSessionRelativePath','Get-LauncherSessionCoreBackupPath','Get-DiskBackupRoot','Get-LauncherConfigRoot','Assert-LauncherManagedPath')
     $definitions=foreach($name in $names){'function '+$name+" {`n"+(Get-Command $name -CommandType Function).Definition+"`n}"}
     $worker=[Management.Automation.PowerShell]::Create()
     try{
@@ -2837,7 +2873,7 @@ function Start-LauncherUiAppDataExport {
         $handle=$worker.BeginInvoke();$Ui.ExportTask=@{Worker=$worker;Handle=$handle;StopPath=$stop}
         Set-LauncherUiProperty $Ui.ExportData Text 'Cancel export'
         if($Ui.Tabs){$Ui.Tabs.SelectedTab=$Ui.LogTab}
-        Add-LauncherUiLog "Exporting login data and preferences from saved backups; known game assets are excluded.`r`n"
+        Add-LauncherUiLog "Exporting saved app data; known game-asset paths are excluded.`r`n"
         Update-LauncherUi
     }catch{$worker.Dispose();throw}
 }
@@ -3088,12 +3124,29 @@ function Invoke-LauncherImportPackage {
     param($Settings,[string]$DiskPath,[string]$Package,[LauncherImportEntry[]]$Entries,[string]$Work,[string]$Tools,[string]$StopPath)
     $stage=Join-Path ([IO.Path]::GetDirectoryName($DiskPath)) ('.session-recovery-'+[guid]::NewGuid().ToString('N'));[IO.Directory]::CreateDirectory($stage)|Out-Null
     $backupDir=Join-Path $stage 'sessions';$folder=Join-Path $backupDir $Package;[IO.Directory]::CreateDirectory($folder)|Out-Null;Protect-DiskBackupDirectory $backupDir
-    $files=@{}
+    $files=@{};$saved=[Collections.Generic.List[object]]::new();$prefix='data/'+$Package+'/'
     try{
-        foreach($name in Get-LauncherSessionFileNames){$path='data/'+$Package+'/'+(Get-LauncherSessionRelativePath $name);$entry=@($Entries|Where-Object {$_.Path -ceq $path -and $_.Type -eq '0'})|Select-Object -First 1;if(-not $entry -and $name -eq 'prefs.xml'){$entry=@($Entries|Where-Object {$_.Path -ceq ('data/'+$Package+'/shared_prefs/pref.xml') -and $_.Type -eq '0'})|Select-Object -First 1};if(-not $entry){throw "Export has no $name for $Package."};[IO.File]::Copy($entry.Content,(Join-Path $folder $name));$files[$name]=@{Length=$entry.Size;Sha256=$entry.Hash}}
-        $prefix='data/'+$Package+'/app_webview/Default/Cookies';$wal=@($Entries|Where-Object Path -CEQ ($prefix+'-wal'))|Select-Object -First 1;$journal=@($Entries|Where-Object Path -CEQ ($prefix+'-journal'))|Select-Object -First 1
-        $cookie=Join-Path $folder 'Cookies';$null=[LauncherSessionFiles]::ConsolidateCookies([IO.File]::ReadAllBytes($cookie),$(if($wal){[IO.File]::ReadAllBytes($wal.Content)}else{$null}),$(if($journal){[IO.File]::ReadAllBytes($journal.Content)}else{$null}),$cookie);$files.Cookies=@{Length=([IO.FileInfo]$cookie).Length;Sha256=(Get-FileHash -LiteralPath $cookie).Hash}
-        $profile=ConvertFrom-AppDataAccountPreferences ([IO.File]::ReadAllText((Join-Path $folder 'prefs.xml')));$backup=@{Directory=$backupDir;Manifest=@{Apps=@{}}};$backup.Manifest.Apps[$Package]=@{Profile=$profile;Files=$files}
+        $index=0
+        foreach($item in $Entries){
+            if(-not $item.Path.StartsWith($prefix,[StringComparison]::Ordinal)){continue}
+            $relative=$item.Path.Substring($prefix.Length);Assert-LauncherSessionRelativePath $relative
+            if((Test-LauncherSessionAssetPath $relative) -or $relative -cmatch '^app_webview/Default/Cookies-(?:wal|shm|journal)$'){continue}
+            if($relative -ceq 'shared_prefs/pref.xml' -and -not @($Entries|Where-Object Path -CEQ ($prefix+'shared_prefs/prefs.xml')).Count){$relative='shared_prefs/prefs.xml'}
+            $entry=@{RelativePath=$relative;Kind=$(if($item.Type -eq '5'){'Directory'}elseif($item.Type -eq '2'){'Link'}else{'File'});Mode=$item.Mode;Length=0;Sha256='';BackupName='';Link=$item.Link}
+            if($entry.Kind -eq 'Link'){Assert-LauncherSessionRelativePath $item.Link}
+            if($entry.Kind -eq 'File'){
+                $name=if($relative -ceq 'app_webview/Default/Cookies'){'Cookies'}elseif($relative -ceq 'shared_prefs/prefs.xml'){'prefs.xml'}elseif($relative -ceq 'files/appData/LocalStorage/appStorage.json'){'appStorage.json'}else{'f'+($index++).ToString('D6')+'.bin'}
+                $target=Join-Path $folder $name;[IO.File]::Copy($item.Content,$target);$entry.BackupName=$name;$entry.Length=$item.Size;$entry.Sha256=$item.Hash
+                if($name -in (Get-LauncherSessionFileNames)){$files[$name]=@{BackupName=$name;Length=$item.Size;Sha256=$item.Hash}}
+            }
+            $saved.Add($entry)
+        }
+        foreach($name in Get-LauncherSessionFileNames){if(-not $files[$name]){throw "Export has no $name for $Package."}}
+        $cookiePrefix=$prefix+'app_webview/Default/Cookies';$wal=@($Entries|Where-Object Path -CEQ ($cookiePrefix+'-wal'))|Select-Object -First 1;$journal=@($Entries|Where-Object Path -CEQ ($cookiePrefix+'-journal'))|Select-Object -First 1
+        $cookie=Join-Path $folder 'Cookies';$null=[LauncherSessionFiles]::ConsolidateCookies([IO.File]::ReadAllBytes($cookie),$(if($wal){[IO.File]::ReadAllBytes($wal.Content)}else{$null}),$(if($journal){[IO.File]::ReadAllBytes($journal.Content)}else{$null}),$cookie)
+        $files.Cookies=@{BackupName='Cookies';Length=([IO.FileInfo]$cookie).Length;Sha256=(Get-FileHash -LiteralPath $cookie).Hash};foreach($entry in $saved){if($entry.RelativePath -ceq 'app_webview/Default/Cookies'){$entry.Length=$files.Cookies.Length;$entry.Sha256=$files.Cookies.Sha256}}
+        $profile=ConvertFrom-AppDataAccountPreferences ([IO.File]::ReadAllText((Join-Path $folder 'prefs.xml')))
+        $backup=@{Directory=$backupDir;Manifest=@{Version=4;Profile='NonAssetAppDataV1';Apps=@{}}};$backup.Manifest.Apps[$Package]=@{Profile=$profile;Files=$files;Entries=$saved.ToArray()}
         $config=$Settings.Clone();$config.GamePackages=@($Package);$plan=New-LauncherSessionTemplatePlan $Settings ([int]$Settings.ImportCurrentId)
         $copy=Join-Path $stage 'data.vmdk';[IO.File]::Move($DiskPath,$copy)
         $null=Invoke-LauncherTargetedSessionRestore $config $copy $backup $plan $stage $StopPath
@@ -3107,9 +3160,9 @@ function Invoke-LauncherAppDataExport {
     try{
         try{$held=$mutex.WaitOne(0)}catch [Threading.AbandonedMutexException]{$held=$true};if(-not $held){throw 'Stop the launcher before exporting session backups.'}
         $ids=@(Get-LauncherBackedUpIds $Settings|Where-Object{$Settings.ExcludedLdPlayerIds -notcontains $_}|Sort-Object);if(-not $ids.Count){throw 'No included session backup was found.'}
-        foreach($id in $ids){if(-not (Get-DiskBackupEntry $Settings $id -Verify)){throw "Backup $id needs migration. Start the tool once to convert it before exporting."}}
+        foreach($id in $ids){if(-not (Test-LauncherExpandedSessionBackup (Get-DiskBackupEntry $Settings $id -Verify))){throw "Backup $id needs the expanded app-data upgrade. Start Games + VPN with its original emulator files available before exporting."}}
         $stage=Join-Path $directory ('app-data-export-'+[DateTime]::Now.ToString('yyyyMMdd-HHmmss')+'-'+[guid]::NewGuid().ToString('N').Substring(0,8));[IO.Directory]::CreateDirectory($stage)|Out-Null;Protect-DiskBackupDirectory $stage
-        $manifest=@{Version=3;Kind='EmulatorAppDataExport';Profile='ThreeSessionFilesV2';State='Exporting';StartedUtc=[DateTime]::UtcNow.ToString('o');EmulatorIds=$ids;Packages=@($Settings.GamePackages);Apps=@()};Write-TemplateStageManifest (Join-Path $stage 'export.json') $manifest
+        $manifest=@{Version=3;Kind='EmulatorAppDataExport';Profile='NonAssetAppDataV1';State='Exporting';StartedUtc=[DateTime]::UtcNow.ToString('o');EmulatorIds=$ids;Packages=@($Settings.GamePackages);Apps=@()};Write-TemplateStageManifest (Join-Path $stage 'export.json') $manifest
         foreach($id in $ids){
             $backup=Get-DiskBackupEntry $Settings $id -Verify
             foreach($package in $Settings.GamePackages){
@@ -3117,10 +3170,10 @@ function Invoke-LauncherAppDataExport {
                 Assert-LauncherAppDataInstancesClosed $Settings 'exporting session backups'
                 $folder=Join-Path $stage "$id\$package";[IO.Directory]::CreateDirectory($folder)|Out-Null;$archive=Join-Path $folder 'app-data.tar'
                 $plan=@(Get-LauncherSessionBackupFilePlan $backup $package)
-                $directories=[string[]]@()
-                $dirs=[LauncherSessionFiles]::ExportTar((Join-Path $backup.Directory $package),$package,$archive,[string[]]$plan.RelativePath,[string[]]$plan.BackupName,$directories)
-                $payload=[long]($plan|Measure-Object Length -Sum).Sum
-                $manifest.Apps+=@{EmulatorId=$id;Package=$package;Archive="$id/$package/app-data.tar";Sha256=(Get-FileHash -LiteralPath $archive).Hash;Files=$plan.Count;Directories=$dirs;Links=0;Bytes=$payload;ArchiveBytes=([IO.FileInfo]$archive).Length}
+                $entries=[Collections.Generic.List[LauncherImportEntry]]::new();foreach($item in $plan){$e=[LauncherImportEntry]::new();$e.Path=$item.RelativePath;$e.Content=$item.BackupName;$e.Type=if($item.Kind -eq 'Directory'){'5'}elseif($item.Kind -eq 'Link'){'2'}else{'0'};$e.Size=$item.Length;$e.Mode=$item.Mode;$e.Link=$item.Link;$entries.Add($e)}
+                $dirs=[LauncherSessionTreeArchive]::Export((Join-Path $backup.Directory $package),$package,$archive,$entries.ToArray(),$StopPath)
+                $payload=[long]($plan|Where-Object Kind -eq 'File'|Measure-Object Length -Sum).Sum
+                $manifest.Apps+=@{EmulatorId=$id;Package=$package;Archive="$id/$package/app-data.tar";Sha256=(Get-FileHash -LiteralPath $archive).Hash;Files=@($plan|Where-Object Kind -eq 'File').Count;Directories=$dirs;Links=@($plan|Where-Object Kind -eq 'Link').Count;Bytes=$payload;ArchiveBytes=([IO.FileInfo]$archive).Length}
                 Write-TemplateStageManifest (Join-Path $stage 'export.json') $manifest
             }
         }
@@ -3443,7 +3496,7 @@ function Invoke-DataReplacement {
         foreach($source in @($plan.Template.ConfigFile,$plan.Template.VmFile,(Join-Path $plan.Template.VmDirectory 'data.vmdk'),(Join-Path $plan.Template.VmDirectory 'sdcard.vmdk'))){$locks.Add([IO.File]::Open($source,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read))}
         $stage=Join-Path $root ('.session-recovery-'+[guid]::NewGuid().ToString('N'));[IO.Directory]::CreateDirectory($stage)|Out-Null
         $journal|Add-Member NoteProperty StagePath $stage -Force;$journal.Phase='Preparing';$journal|Add-Member NoteProperty AttemptToken ([guid]::NewGuid().ToString('N')) -Force;Write-TemplateStageManifest $path $journal
-        Write-FlowStatus 'Copying a fresh template and restoring saved login files...' -Key DataRecovery -Emulator
+        Write-FlowStatus 'Copying a fresh template and restoring saved app data...' -Key DataRecovery -Emulator
         foreach($name in @('data.vmdk','sdcard.vmdk')){
             if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped while preparing fresh template disks.')}
             $source=Join-Path $plan.Template.VmDirectory $name;$dest=Join-Path $stage $name;[IO.File]::Copy($source,$dest);Flush-ReplacementFile $dest
@@ -4346,41 +4399,59 @@ function Test-NoRootAppCrashLimit {
 function Save-OfflineEmulatorBackup {
     param($Settings,[int]$Id,$Sources,$Accounts)
     if($Id -le 0){throw 'Template 0 is not an account backup target.'}
-    foreach($package in $Settings.GamePackages){if(-not $Accounts[$package] -or @($Accounts[$package].Missing).Count){throw 'Session backup preflight has not passed.'}}
+    foreach($package in $Settings.GamePackages){if(-not $Accounts[$package] -or @($Accounts[$package].Missing).Count){throw 'App-data backup preflight has not passed.'}}
     Assert-AllBackupEmulatorsClosed $Settings
-    $existing=Get-DiskBackupEntry $Settings $Id -Verify
-    if($existing){Remove-LauncherLegacyBackupFiles $Settings $Id;return}
+    $existing=Get-DiskBackupEntry $Settings $Id -Verify;if(Test-LauncherExpandedSessionBackup $existing){Remove-LauncherLegacyBackupFiles $Settings $Id;return}
     $root=Get-DiskBackupRoot $Settings;[IO.Directory]::CreateDirectory($root)|Out-Null;Protect-DiskBackupDirectory $root
-    $target=Join-Path $root "$Id";$stage=Join-Path $root ('.s-'+$Id+'-'+[guid]::NewGuid().ToString('N').Substring(0,12))
-    foreach($path in @($target,$stage)){Assert-LauncherManagedPath $path $root}
-    [IO.Directory]::CreateDirectory($stage)|Out-Null;Protect-DiskBackupDirectory $stage
-    Initialize-OfflineDiskNative;$disk=[LauncherOfflineDisk]::new($Sources['data.vmdk']);$apps=@{}
+    $token=[guid]::NewGuid().ToString('N');$generation='g-'+$token;$target=Join-Path $root "$Id";$stage=Join-Path $root ('.s-'+$Id+'-'+$token.Substring(0,12))
+    foreach($path in @($target,$stage)){Assert-LauncherManagedPath $path $root};[IO.Directory]::CreateDirectory($stage)|Out-Null;Protect-DiskBackupDirectory $stage
+    Initialize-OfflineDiskNative;$disk=[LauncherOfflineDisk]::new($Sources['data.vmdk']);$apps=@{};$sourceInfo=[IO.FileInfo]$Sources['data.vmdk'];$sourceLength=$sourceInfo.Length;$sourceTicks=$sourceInfo.LastWriteTimeUtc.Ticks
     try{
         foreach($package in $Settings.GamePackages){
-            if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped while saving session files.')}
-            $folder=Join-Path $stage $package;[IO.Directory]::CreateDirectory($folder)|Out-Null;$prefix='data/'+$package
+            $folder=Join-Path $stage "$package/$generation";[IO.Directory]::CreateDirectory($folder)|Out-Null;$prefix='data/'+$package
             $cookie=$disk.TryRead($prefix+'/app_webview/Default/Cookies');if($null -eq $cookie){throw "LDPlayer $Id / $package : cookie database missing."}
             $saved=[LauncherSessionFiles]::ConsolidateCookies($cookie,$disk.TryRead($prefix+'/app_webview/Default/Cookies-wal'),$disk.TryRead($prefix+'/app_webview/Default/Cookies-journal'),(Join-Path $folder 'Cookies'))
-            if($saved -cne $Accounts[$package].Session){throw 'The saved session differs from offline account preflight.'}
-            foreach($name in @('prefs.xml','appStorage.json')){
-                $relative=Get-LauncherSessionRelativePath $name;$bytes=$disk.TryRead($prefix+'/'+$relative)
-                if($null -eq $bytes -and $name -eq 'prefs.xml'){$bytes=$disk.TryRead($prefix+'/shared_prefs/pref.xml')}
-                if($null -eq $bytes -or $bytes.Length -eq 0){throw "LDPlayer $Id / $package : $name missing."}
-                [IO.File]::WriteAllBytes((Join-Path $folder $name),$bytes)
+            if($saved -cne $Accounts[$package].Session){throw 'The saved login session differs from preflight.'}
+            $entries=[Collections.Generic.List[object]]::new();$core=@{};$index=0
+            foreach($item in @($disk.SessionTree($package))){
+                if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped while saving app data.')}
+                $path=[string]$item.Path;Assert-LauncherSessionRelativePath $path
+                if((Test-LauncherSessionAssetPath $path) -or $path -cmatch '^app_webview/Default/Cookies-(?:wal|shm|journal)$'){continue}
+                if($path -ceq 'shared_prefs/pref.xml' -and -not $disk.ImportPathExists($prefix+'/shared_prefs/prefs.xml')){$path='shared_prefs/prefs.xml'}
+                $entry=@{RelativePath=$path;Kind=$item.Kind;Mode=$item.Mode;Length=0L;Sha256='';BackupName='';Link=$item.Link}
+                if($item.Kind -eq 'Link'){Assert-LauncherSessionRelativePath $item.Link}
+                if($item.Kind -eq 'File'){
+                    $name=if($path -ceq 'app_webview/Default/Cookies'){'Cookies'}elseif($path -ceq 'shared_prefs/prefs.xml'){'prefs.xml'}elseif($path -ceq 'files/appData/LocalStorage/appStorage.json'){'appStorage.json'}else{'f'+($index++).ToString('D6')+'.bin'}
+                    $file=Join-Path $folder $name
+                    $expectedHash='';if($name -cne 'Cookies'){$expectedHash=$disk.SaveSessionTreeFile($prefix+'/'+$item.Path,$file,[string]$Settings.StopFilePath)}
+                    $entry.BackupName=$generation+'/'+$name;$entry.Length=([IO.FileInfo]$file).Length;$entry.Sha256=(Get-FileHash -LiteralPath $file).Hash
+                    if($expectedHash -and $entry.Sha256 -cne $expectedHash){throw 'A saved app-data file differs from its source.'}
+                    if($name -in (Get-LauncherSessionFileNames)){$core[$name]=@{BackupName=$entry.BackupName;Length=$entry.Length;Sha256=$entry.Sha256}}
+                }
+                $entries.Add($entry)
             }
-            $files=@{};foreach($name in Get-LauncherSessionFileNames){$file=Join-Path $folder $name;Flush-ReplacementFile $file;$files[$name]=@{Length=([IO.FileInfo]$file).Length;Sha256=(Get-FileHash -LiteralPath $file).Hash}}
-            $apps[$package]=@{Files=$files;Profile=$Accounts[$package].Profile}
+            foreach($name in Get-LauncherSessionFileNames){if(-not $core[$name] -or $core[$name].Length -le 0){throw "LDPlayer $Id / $package : $name missing."}}
+            if($entries.Count -gt 20000){throw 'App-data backup exceeds the targeted-entry limit.'}
+            $apps[$package]=@{Files=$core;Entries=$entries.ToArray();Profile=$Accounts[$package].Profile}
         }
-    }catch{Assert-LauncherManagedPath $stage $root;if([IO.Directory]::Exists($stage)){[IO.Directory]::Delete($stage,$true)};throw}finally{$disk.Dispose()}
-    try{
+        $sourceAfter=[IO.FileInfo]$Sources['data.vmdk'];if($sourceAfter.Length -ne $sourceLength -or $sourceAfter.LastWriteTimeUtc.Ticks -ne $sourceTicks){throw 'Source disk changed during app-data backup.'}
+        $disk.Dispose();$disk=$null
         Assert-AllBackupEmulatorsClosed $Settings
         [IO.Directory]::CreateDirectory($target)|Out-Null;Protect-DiskBackupDirectory $target
-        foreach($package in $Settings.GamePackages){$folder=Join-Path $target $package;[IO.Directory]::CreateDirectory($folder)|Out-Null;foreach($file in @(Get-ChildItem -LiteralPath (Join-Path $stage $package) -Recurse -File)){$relative=$file.FullName.Substring((Join-Path $stage $package).Length).TrimStart('\');$dest=Join-Path $folder $relative;[IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($dest))|Out-Null;if([IO.File]::Exists($dest)){[IO.File]::Replace($file.FullName,$dest,[NullString]::Value)}else{[IO.File]::Move($file.FullName,$dest)}}}
-        Write-TemplateStageManifest (Join-Path $target 'manifest.json') @{Version=2;Kind='SessionFilesBackup';OwnerId=$Id;SourceId=$Id;SavedUtc=[datetime]::UtcNow.ToString('o');Packages=@($Settings.GamePackages);Apps=$apps}
-        if(-not (Get-DiskBackupEntry $Settings $Id -Verify)){throw 'Session backup was not complete after publishing.'}
+        foreach($package in $Settings.GamePackages){$dest=Join-Path $target $package;[IO.Directory]::CreateDirectory($dest)|Out-Null;[IO.Directory]::Move((Join-Path $stage "$package/$generation"),(Join-Path $dest $generation))}
+        $manifestPath=Join-Path $target 'manifest.json';$previousManifest=if([IO.File]::Exists($manifestPath)){[IO.File]::ReadAllText($manifestPath)}else{$null}
+        try{
+            Write-TemplateStageManifest $manifestPath @{Version=4;Kind='SessionFilesBackup';Profile='NonAssetAppDataV1';OwnerId=$Id;SourceId=$Id;SavedUtc=[datetime]::UtcNow.ToString('o');Packages=@($Settings.GamePackages);Apps=$apps}
+            if(-not (Get-DiskBackupEntry $Settings $Id -Verify)){throw 'Expanded app-data backup did not verify.'}
+        }catch{
+            $failure=$_
+            if($previousManifest){Write-TemplateStageManifest $manifestPath (ConvertFrom-Json $previousManifest)}elseif([IO.File]::Exists($manifestPath)){[IO.File]::Delete($manifestPath)}
+            foreach($package in $Settings.GamePackages){$unused=Join-Path $target "$package/$generation";Assert-LauncherManagedPath $unused $root;if([IO.Directory]::Exists($unused)){[IO.Directory]::Delete($unused,$true)}}
+            throw $failure
+        }
         Remove-LauncherLegacyBackupFiles $Settings $Id
-        Write-Host "LDPlayer $Id : saved three session files per app."
-    }finally{Assert-LauncherManagedPath $stage $root;if([IO.Directory]::Exists($stage)){[IO.Directory]::Delete($stage,$true)}}
+        Write-Host "LDPlayer $Id : app data saved; game-asset paths excluded."
+    }finally{if($disk){$disk.Dispose()};Assert-LauncherManagedPath $stage $root;if([IO.Directory]::Exists($stage)){[IO.Directory]::Delete($stage,$true)}}
 }
 function Get-LauncherTemplateFileStatus {
     param($Settings)
@@ -4457,23 +4528,35 @@ function Set-DiskBackupNotice {
 function Get-DiskBackupEntry {
     param($Settings=$Config,[int]$Id=$InstanceIndex,[switch]$Verify,[switch]$RequireHashes)
     $root=Get-DiskBackupRoot $Settings;$directory=Join-Path $root "$Id";Assert-LauncherManagedPath $directory $root
-    $path=Join-Path $directory 'manifest.json';if(-not [IO.File]::Exists($path)){return $null}
-    $entry=ConvertFrom-Json ([IO.File]::ReadAllText($path))
-    if($entry.Kind -cne 'SessionFilesBackup' -or $entry.Version -notin @(2,3)){return $null}
-    if($entry.OwnerId -ne $Id -or $Id -le 0){throw "Session backup $Id has invalid ownership."}
+    $manifest=Join-Path $directory 'manifest.json';if(-not [IO.File]::Exists($manifest)){return $null}
+    $entry=ConvertFrom-Json ([IO.File]::ReadAllText($manifest));if($entry.Kind -cne 'SessionFilesBackup' -or $entry.Version -notin @(2,3,4)){return $null}
+    if($entry.OwnerId -ne $Id -or $Id -le 0){throw "Backup $Id has invalid ownership."}
+    $backup=@{Directory=$directory;Manifest=$entry}
+    if($entry.Version -eq 4 -and -not (Test-LauncherExpandedSessionBackup $backup)){throw 'Unsupported expanded app-data backup profile.'}
     $packages=if(@($Settings.GamePackages).Count){@($Settings.GamePackages)}else{@($entry.Packages)}
     foreach($package in $packages){
-        if($package -notmatch '^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$'){throw 'Invalid backup package.'}
+        if($package -notmatch '^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$'){throw 'Invalid backup app package.'}
         $app=$entry.Apps.$package;if(-not $app){return $null}
-        foreach($name in Get-LauncherSessionFileNames){
-            $file=Join-Path $directory "$package\$name";Assert-LauncherManagedPath $file $root;$record=$app.Files.$name
-            if(-not $record -or $record.Length -le 0 -or $record.Sha256 -notmatch '^[a-fA-F0-9]{64}$' -or -not [IO.File]::Exists($file)){return $null}
-            if(([IO.FileInfo]$file).Length -ne $record.Length){throw "Session backup $Id / $package / $name is incomplete."}
-            if(($Verify -or $RequireHashes) -and (Get-FileHash -LiteralPath $file).Hash -ine $record.Sha256){throw "Session backup $Id / $package / $name failed verification."}
+        $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        $plan=@(Get-LauncherSessionBackupFilePlan $backup $package);if($plan.Count -gt 20000){throw 'App-data backup exceeds the targeted-entry limit.'}
+        foreach($item in $plan){
+            if(-not $seen.Add($item.RelativePath)){throw 'A saved app-data path is duplicated.'}
+            if($item.Mode -lt 0 -or $item.Mode -gt 4095){throw 'Invalid app-data permissions.'}
+            if($item.Kind -eq 'Link'){Assert-LauncherSessionRelativePath $item.Link;continue}
+            if($item.Kind -ne 'File'){continue}
+            $file=Join-Path $directory "$package/$($item.BackupName)";Assert-LauncherManagedPath $file $directory
+            if($item.Length -lt 0 -or $item.Sha256 -notmatch '^[A-Fa-f0-9]{64}$' -or -not [IO.File]::Exists($file)){return $null}
+            if(([IO.FileInfo]$file).Length -ne $item.Length){throw "Backup $Id / $package contains an incomplete file."}
+            if(($Verify -or $RequireHashes) -and (Get-FileHash -LiteralPath $file).Hash -ine $item.Sha256){throw "Backup $Id / $package failed file verification."}
         }
-
+        foreach($name in Get-LauncherSessionFileNames){
+            $record=$app.Files.$name;if(-not $record -or $record.Length -le 0){return $null}
+            $file=Get-LauncherSessionCoreBackupPath $backup $package $name
+            if(-not [IO.File]::Exists($file) -or ([IO.FileInfo]$file).Length -ne $record.Length){return $null}
+            if($entry.Version -eq 4){$core=@($plan|Where-Object{$_.Kind -eq 'File' -and $_.RelativePath -ceq (Get-LauncherSessionRelativePath $name)});if($core.Count -ne 1 -or $core[0].BackupName -cne $record.BackupName -or $core[0].Sha256 -ine $record.Sha256){throw 'Expanded backup core-file mapping is inconsistent.'}}
+        }
     }
-    return @{Directory=$directory;Manifest=$entry}
+    return $backup
 }
 function Update-LauncherTemplateWarningUi {
     if(-not $Ui -or -not $Ui.Form){return}
@@ -4990,6 +5073,55 @@ public static class LauncherSessionFiles {
             for(int i=0;i<names.Length;i++){byte[] b=File.ReadAllBytes(Path.Combine(directory,names[i]));Header(output,root+"/"+relative[i],b.Length,false);output.Write(b,0,b.Length);int pad=(512-b.Length%512)%512;output.Write(new byte[pad],0,pad);}output.Write(new byte[1024],0,1024);output.Flush(true);
         }return dirs.Count;
     }
+}
+
+public sealed class LauncherSessionTreeEntry {
+ public string Path,Kind,Link;public long Length,Uid,Gid;public int Mode;
+}
+public sealed partial class LauncherOfflineDisk {
+ public LauncherSessionTreeEntry[] SessionTree(string package){
+  if(!System.Text.RegularExpressions.Regex.IsMatch(package,@"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$"))throw new IOException("Invalid app package.");
+  var output=new List<LauncherSessionTreeEntry>();SessionTreeWalk(ExportResolve("data/"+package,0),"",0,output,new HashSet<uint>());return output.ToArray();
+ }
+ void SessionTreeWalk(uint number,string path,int depth,List<LauncherSessionTreeEntry> output,HashSet<uint> active){
+  if(depth>64||output.Count>=500000)throw new IOException("App-data tree exceeds backup limits.");
+  byte[] inode=Inode(number);int kind=U16(inode,0)&0xf000;
+  if(path.Length>0){
+   if(kind!=0x8000&&kind!=0x4000&&kind!=0xa000)throw new IOException("Unsupported app-data entry type.");
+   output.Add(new LauncherSessionTreeEntry{Path=path,Kind=kind==0x4000?"Directory":kind==0xa000?"Link":"File",Length=U32(inode,4)+(kind==0x8000?(long)U32(inode,108)*4294967296L:0),Mode=U16(inode,0)&0xfff,Uid=U16(inode,2)+(long)U16(inode,120)*65536,Gid=U16(inode,24)+(long)U16(inode,122)*65536,Link=kind==0xa000?new UTF8Encoding(false,true).GetString(Data(number)):null});
+  }
+  if(kind!=0x4000)return;if(!active.Add(number))throw new IOException("App-data tree contains a directory cycle.");
+  foreach(var child in ExportChildren(number))SessionTreeWalk(child.Inode,path.Length==0?child.Name:path+"/"+child.Name,depth+1,output,active);active.Remove(number);
+ }
+ public string SaveSessionTreeFile(string path,string target,string stop){
+  ExportCheck(stop);uint number=ExportResolveWithoutFinalLink(path);byte[] inode=Inode(number);if((U16(inode,0)&0xf000)!=0x8000)throw new IOException("Backup source is not a regular file.");
+  long size=U32(inode,4)+(long)U32(inode,108)*4294967296L;
+  using(var sha=SHA256.Create())using(var output=new FileStream(target,FileMode.CreateNew,FileAccess.Write,FileShare.None)){
+   using(var crypto=new CryptoStream(output,sha,CryptoStreamMode.Write,true)){ExportFile(number,inode,size,new ExportState{Output=crypto,Stop=stop});crypto.FlushFinalBlock();}
+   if(output.Length!=size)throw new IOException("Incomplete app-data backup file.");output.Flush(true);return BitConverter.ToString(sha.Hash).Replace("-","");
+  }
+ }
+}
+public static class LauncherSessionTreeArchive {
+ static void Field(byte[] h,int offset,int count,string value){byte[] b=Encoding.UTF8.GetBytes(value);if(b.Length>count)throw new IOException("TAR path field is too long.");Buffer.BlockCopy(b,0,h,offset,b.Length);}
+ static void Octal(byte[] h,int offset,int count,long value){if(value<0)throw new IOException("Negative TAR metadata.");Field(h,offset,count,Convert.ToString(value,8).PadLeft(count-1,'0')+"\0");}
+ static void Header(Stream output,string path,char type,long size,int mode,string link){
+  byte[] h=new byte[512];string name=path,prefix="";if(Encoding.UTF8.GetByteCount(name)>100){int slash=name.LastIndexOf('/');while(slash>0){string a=name.Substring(0,slash),b=name.Substring(slash+1);if(Encoding.UTF8.GetByteCount(a)<=155&&Encoding.UTF8.GetByteCount(b)<=100){prefix=a;name=b;break;}slash=name.LastIndexOf('/',slash-1);}if(prefix.Length==0){Long(output,path,'L');name="long-app-data-path";}}
+  if(!String.IsNullOrEmpty(link)&&Encoding.UTF8.GetByteCount(link)>100){Long(output,link,'K');link="long-app-data-link";}
+  Field(h,0,100,name);Field(h,345,155,prefix);Octal(h,100,8,mode);Octal(h,108,8,10000);Octal(h,116,8,10000);Octal(h,124,12,size);Octal(h,136,12,DateTimeOffset.UtcNow.ToUnixTimeSeconds());for(int i=148;i<156;i++)h[i]=32;h[156]=(byte)type;if(!String.IsNullOrEmpty(link))Field(h,157,100,link);Field(h,257,6,"ustar\0");Field(h,263,2,"00");int sum=0;foreach(byte b in h)sum+=b;Field(h,148,8,Convert.ToString(sum,8).PadLeft(6,'0')+"\0 ");output.Write(h,0,h.Length);
+ }
+ static void Long(Stream output,string value,char type){byte[] b=Encoding.UTF8.GetBytes(value+"\0");Header(output,"././@LongLink",type,b.Length,420,"");output.Write(b,0,b.Length);int padding=(512-b.Length%512)%512;if(padding>0)output.Write(new byte[padding],0,padding);}
+ public static int Export(string appFolder,string package,string archive,LauncherImportEntry[] entries,string stop){
+  string root="data/"+package;var dirs=new HashSet<string>(StringComparer.Ordinal);dirs.Add(root);var explicitDirs=new Dictionary<string,int>(StringComparer.Ordinal);
+  foreach(var e in entries){string path=root+"/"+e.Path;if(e.Type=='5'){dirs.Add(path);explicitDirs[path]=e.Mode;}int slash=path.LastIndexOf('/');while(slash>root.Length){path=path.Substring(0,slash);dirs.Add(path);slash=path.LastIndexOf('/');}}
+  var ordered=new List<string>(dirs);ordered.Sort(delegate(string a,string b){int d=a.Split('/').Length.CompareTo(b.Split('/').Length);return d==0?String.CompareOrdinal(a,b):d;});
+  using(var output=new FileStream(archive,FileMode.CreateNew,FileAccess.Write,FileShare.None)){
+   foreach(string dir in ordered){int mode;Header(output,dir+"/",'5',0,explicitDirs.TryGetValue(dir,out mode)?mode:448,"");}
+   byte[] buffer=new byte[1048576];foreach(var e in entries){if(!String.IsNullOrEmpty(stop)&&File.Exists(stop))throw new OperationCanceledException("App-data export stopped.");if(e.Type=='5')continue;Header(output,root+"/"+e.Path,e.Type,e.Type=='0'?e.Size:0,e.Mode,e.Link);
+    if(e.Type=='0'){using(var input=new FileStream(Path.Combine(appFolder,e.Content),FileMode.Open,FileAccess.Read,FileShare.Read)){if(input.Length!=e.Size)throw new IOException("Backup changed during export.");int n;while((n=input.Read(buffer,0,buffer.Length))>0){if(!String.IsNullOrEmpty(stop)&&File.Exists(stop))throw new OperationCanceledException("App-data export stopped.");output.Write(buffer,0,n);}}int padding=(int)((512-e.Size%512)%512);if(padding>0)output.Write(new byte[padding],0,padding);}
+   }output.Write(new byte[1024],0,1024);output.Flush(true);
+  }return dirs.Count;
+ }
 }
 
 '@
@@ -6989,7 +7121,7 @@ function Initialize-GameAppDataStore {
     if($Config.LauncherVpnOnly){Ensure-LauncherMissingInstanceRecovery $Config;Write-Host 'VPN-only launch: new session backups are skipped.';return}
     Import-LauncherLegacyRecoveryQueues $Config
     Ensure-LauncherMissingInstanceRecovery $Config
-    $ids=@(Get-SelectedLdPlayerIds $Config);$missing=@($ids|Where-Object{-not (Get-DiskBackupEntry $Config ([int]$_))})
+    $ids=@(Get-SelectedLdPlayerIds $Config);$missing=@($ids|Where-Object{$entry=Get-DiskBackupEntry $Config ([int]$_);-not $entry -or (-not (Test-LauncherExpandedSessionBackup $entry) -and -not (Read-PendingDataReplacement $Config ([int]$_)))})
     foreach($id in $ids){if(Get-DiskBackupEntry $Config $id){Remove-LauncherLegacyBackupFiles $Config $id}}
     if(-not $missing.Count){Write-Host 'Session backups are ready. Root stays OFF.';return}
     $inventory=Get-BootInventory $Config
@@ -7016,7 +7148,7 @@ function Initialize-GameAppDataStore {
     if($issues.Count){Set-DiskBackupNotice $issues.ToArray();throw ('Session preflight failed; no new backups were created. '+($issues -join '; '))}
     foreach($id in $missing){$entry=$prepared[$id];$f=[IO.FileInfo]$entry.Sources['data.vmdk'];if($f.Length -ne $entry.Length -or $f.LastWriteTimeUtc.Ticks -ne $entry.Ticks){throw 'Source disk changed after preflight.'};Save-OfflineEmulatorBackup $Config $id $entry.Sources $entry.Accounts}
     $warning=Join-Path (Get-LauncherConfigRoot $Config.ConfigFilePath) 'backup-warning.json';if([IO.File]::Exists($warning)){[IO.File]::Delete($warning)}
-    Write-Host 'Saved three session files per app. Root stays OFF.'
+    Write-Host 'App-data backups are ready; game-asset paths excluded. Root stays OFF.'
 }
 
 
@@ -8954,7 +9086,7 @@ function Read-LauncherUiAccounts {
             $id=[int]$file.Directory.Name;$entry=Get-DiskBackupEntry $Config $id
             if(-not $entry){continue}
             $size=Get-LauncherSessionBackupBytes $entry
-            $models.Add([pscustomobject]@{Key=[string]$id;Values=[object[]]@($id,($entry.Manifest.Packages -join ', '),([math]::Round($size/1KB,1).ToString()+' KiB'),$entry.Manifest.SavedUtc,'Verified backup','Cookies, prefs.xml, appStorage.json (per app)')})
+            $models.Add([pscustomobject]@{Key=[string]$id;Values=[object[]]@($id,($entry.Manifest.Packages -join ', '),([math]::Round($size/1MB,2).ToString()+' MB'),$entry.Manifest.SavedUtc,'Verified backup','App data; known game-asset paths excluded')})
         }
         $grid=$Ui.Accounts;$selected='';$topKey='';$oldCell=$grid.CurrentCell;$horizontal=$grid.HorizontalScrollingOffset
         if($grid.SelectedRows.Count){$selected=[string]$grid.SelectedRows[0].Tag}
@@ -8991,7 +9123,7 @@ function Read-LauncherUiAccounts {
                 if($grid.HorizontalScrollingOffset -ne $horizontal){$grid.HorizontalScrollingOffset=$horizontal}
             }catch{}
         }finally{$grid.ResumeLayout($false);$Ui.RefreshingAccounts=$false}
-        Set-LauncherUiProperty $Ui.AppDataHint Text 'Three login-session files per app are stored in backup/<ID>.'
+        Set-LauncherUiProperty $Ui.AppDataHint Text 'Non-asset app data is stored in backup/<ID>.'
         $Ui.AccountsFingerprint=$fingerprint
     }catch{Set-LauncherUiProperty $Ui.AppDataHint Text 'Could not read an emulator backup. Check the live log and backup folder.'}
     finally{$map=$null}
