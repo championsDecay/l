@@ -472,7 +472,8 @@ function Get-LauncherPiaPublicIp {
     }
 }
 function Test-LauncherPiaSavedVpnConnected {
-    $deadline=(Get-LauncherVpnTime).AddSeconds([int]$Config.CommandTimeout)
+    param([datetime]$Deadline=[datetime]::MaxValue,[switch]$IncludeConnecting)
+    if($Deadline -eq [datetime]::MaxValue){$Deadline=(Get-LauncherVpnTime).AddSeconds([int]$Config.CommandTimeout)}
     try{$reply=Invoke-LauncherPiaNative 'shell dumpsys -t 5 connectivity; echo LAUNCHER_VPN_CHECK_DONE:$?' $deadline -AllowUnacknowledged}
     catch [TimeoutException]{ $failure=[TimeoutException]::new('Android VPN connection status is unavailable.',$_.Exception);$failure.Data['PiaStartupVpnStatusUnavailable']=$true;throw $failure }
     $text=[regex]::Replace([string]$reply,'(?m)^LAUNCHER_VPN_CHECK_DONE:[0-9]+\s*$','').Trim()
@@ -481,6 +482,10 @@ function Test-LauncherPiaSavedVpnConnected {
     }
     foreach($agent in [regex]::Matches($text,'(?m)^\s*NetworkAgentInfo[^\r\n]*')){
         if(($agent.Value -match '\btype:\s*VPN\[' -and $agent.Value -match '\bstate:\s*CONNECTED/CONNECTED\b') -or $agent.Value -match '\bni\{VPN\s+CONNECTED\b'){return $true}
+        if($IncludeConnecting -and $agent.Value -match '(?:\btype:\s*VPN\[|\bni\{VPN\s)' -and $agent.Value -notmatch '\bDISCONNECTED\b'){return $true}
+    }
+    if($text -notmatch '(?m)^\s*(?:Current Networks:|NetworkAgentInfo|NetworkFactories|Active default network:|Network Requests:|NetworkRequestInfo)'){
+        $failure=[TimeoutException]::new('Android returned incomplete VPN connection information.');$failure.Data['PiaStartupVpnStatusUnavailable']=$true;throw $failure
     }
     return $false
 }
@@ -1196,11 +1201,24 @@ function Invoke-LauncherPiaRecovery {
 function Open-LauncherPia {
     Assert-PoolSetupTurn
     if(Get-NoRootRootMode){throw 'PIA cannot be opened while Android root is enabled.'}
-    if($script:PiaCaptureRetryBoot -eq $script:AppDataBootIdentity -and $script:AppDataBootIdentity -gt 0){$script:PiaCaptureRetryBoot=0;return}
+    $script:PiaCaptureRetryBoot=0
     $script:PiaOpeningState=$null
     $script:PiaPendingProtected=$null
-    $closed=Invoke-NoRootNative @('adb','--index',"$InstanceIndex",'--command','shell am force-stop com.privateinternetaccess.android') ([int]$Config.CommandTimeout)
-    if(-not $closed.Success){throw [TimeoutException]::new('PIA did not close. It will not be opened until closing succeeds.')}
+    $deadline=(Get-LauncherVpnTime).AddSeconds([int]$Config.CommandTimeout);$disconnected=$false;$lastReason='VPN is still connected.'
+    while((Get-LauncherVpnTime) -lt $deadline){
+        if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped while disconnecting PIA.')}
+        $seconds=[int][math]::Ceiling(($deadline-(Get-LauncherVpnTime)).TotalSeconds)
+        $closed=Invoke-NoRootNative @('adb','--index',"$InstanceIndex",'--command','shell am force-stop com.privateinternetaccess.android') $seconds
+        if($closed.Success){
+            try{
+                if((Get-LauncherVpnTime) -lt $deadline -and -not (Test-LauncherPiaSavedVpnConnected -Deadline $deadline -IncludeConnecting)){$disconnected=$true;break}
+                $lastReason='VPN is still connected.'
+            }catch [TimeoutException]{$lastReason=$_.Exception.Message}
+        }else{$lastReason='PIA force-stop did not finish.'}
+        $remaining=[int][math]::Ceiling(($deadline-(Get-LauncherVpnTime)).TotalSeconds)
+        if($remaining -gt 0){Wait-FlowPause ([math]::Min($remaining,[math]::Max(1,[math]::Max([int]$Config.UniversalAdbInterval,[int]$Config.VpnPollInterval))))}
+    }
+    if(-not $disconnected){throw [TimeoutException]::new(('PIA was not opened: VPN disconnection was not confirmed. '+$lastReason))}
     $result=Invoke-NoRootNative @('runapp','--index',"$InstanceIndex",'--packagename','com.privateinternetaccess.android') ([int]$Config.CommandTimeout)
     if(-not $result.Success){throw [TimeoutException]::new('PIA opening command did not complete. Retrying through normal recovery.')}
 }
