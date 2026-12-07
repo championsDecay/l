@@ -4507,6 +4507,19 @@ function Get-HybridMarkerPhase {
 function Reset-HybridAppRecoveryTimers {
     if($script:HybridApps){foreach($app in $script:HybridApps.Values){$app.RecoveryCheckUtc=$null}}
 }
+function Open-HybridAppOnFirstSetup {
+    param([string]$Package,$App)
+    if($script:PoolRole -ne 'Setup' -or $App.InitialOpenChecked -or $App.Ready -or $App.Opened -or $App.OpenedUtc -or $App.OpenRequestUtc -or $App.AttemptId -or $App.LinkSentUtc -or $App.JoiningUtc -or $App.RecoveryPending -or $App.RecoveryCheckUtc){return}
+    $reply=Invoke-Android ('shell pidof '+$Package+'; echo LAUNCHER_APP_PROCESS_DONE:$?')
+    if($reply -notmatch '(?m)^LAUNCHER_APP_PROCESS_DONE:([01])\s*$'){throw (New-GameStatusReadError 'Initial game-app process check is unavailable.')}
+    $status=[int]$Matches[1];$body=[regex]::Replace($reply,'(?m)^LAUNCHER_APP_PROCESS_DONE:[01]\s*$','').Trim()
+    if($status -eq 0 -and $body -match '^\d+(?:\s+\d+)*$'){$App.InitialOpenChecked=$true;return}
+    if($status -ne 1 -or $body){throw (New-GameStatusReadError 'Initial game-app process check is incomplete.')}
+    if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped before opening the game app.')}
+    $App.InitialOpenChecked=$true
+    Write-FlowStatus 'Opening game app...' -Key AppOpen
+    Open-HybridAppForSetup $Package $App
+}
 function Update-LauncherEndpointUi {
     param($Endpoint,[bool]$Running,[switch]$Resetting,[switch]$Unavailable)
     if(-not $Ui -or -not $Ui.EndpointStatus){return}
@@ -4526,6 +4539,7 @@ function Open-HybridAppForSetup {
     $App.AttemptId=[guid]::NewGuid().ToString('N')
     Invoke-Ld -Arguments @('runapp','--index',"$InstanceIndex",'--packagename',$Package)|Out-Null
     $App.Opened=$true
+    $App.RecoveryCheckUtc=$null;$script:AppWindowSnapshotTicks=0;$script:HybridCapture=$null
     $App.RecoveryPending=$false;$App.RecoveryCloseCompleted=$false;$App.RecoveryReason=''
 }
 function Register-AppAttemptFailure {
@@ -8337,6 +8351,7 @@ function Invoke-ResilientEmulatorFlow {
             $Config=$base.Clone();$Config.GamePackage=$package;$Config.LauncherPackage=$package;$script:PoolActivePackage=$package
             $app=$apps[$package];$watch=[Diagnostics.Stopwatch]::StartNew()
             if($groupSetup -and $app.Ready){continue}
+            Open-HybridAppOnFirstSetup $package $app
             while($true){
                 if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped during game checks.')}
                 Test-NoRootAppCrashLimit -Instance $instance
