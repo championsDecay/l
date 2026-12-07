@@ -1302,44 +1302,33 @@ public static class LauncherPiaColorPixels {
   if(left+width>bitmap.Width&&left+width-bitmap.Width<=2)width=bitmap.Width-left;
   if(top+height>bitmap.Height&&top+height-bitmap.Height<=2)height=bitmap.Height-top;
   if(width<8||height<8||left<0||top<0||left+width>bitmap.Width||top+height>bitmap.Height)throw new System.IO.IOException("Renderer bounds are outside the captured window client.");
-  int beforeLeft=left,beforeTop=top,beforeWidth=width,beforeHeight=height;
+  int oldLeft=left,oldTop=top,oldWidth=width,oldHeight=height;
   TrimCapturePadding(bitmap,ref left,ref top,ref width,ref height);
-  if(left!=beforeLeft||top!=beforeTop||width!=beforeWidth||height!=beforeHeight)detail+="; painted area "+left+","+top+" "+width+"x"+height;
-  int regionLeft=left,regionTop=top,regionWidth=width,regionHeight=height;
-  double scale=Math.Min(width/(double)androidWidth,height/(double)androidHeight);
-  int contentWidth=Math.Max(1,(int)Math.Round(androidWidth*scale)),contentHeight=Math.Max(1,(int)Math.Round(androidHeight*scale));
-  left+=(width-contentWidth)/2;top+=(height-contentHeight)/2;
-  int[] anchors={12,22,32,42,50,58,68,78,88},barY={7,18,24,30},bodyY={44,50};
-  int[,] bar=new int[barY.Length,anchors.Length];bool blank=true;
-  for(int y=0;y<barY.Length;y++)for(int x=0;x<anchors.Length;x++){
-   int px=left+(int)Math.Round((contentWidth-1)*anchors[x]/100.0),py=top+Math.Min(contentHeight-1,(int)Math.Round(contentHeight*barY[y]/270.0));
-   int rgb=bitmap.GetPixel(px,py).ToArgb()&0xffffff;bar[y,x]=rgb;if(rgb!=0&&rgb!=0xff00ff)blank=false;
-  }
-  int candidate=0,matched=0;bool valid=true;int[][] counts=new int[barY.Length][];
-  for(int y=0;y<barY.Length;y++){
-   counts[y]=new int[4];for(int x=0;x<anchors.Length;x++)counts[y][Classify(bar[y,x])]++;
-   int found=0;for(int c=1;c<=3;c++)if(counts[y][c]>=7)found=c;
-   if(found==0||(candidate!=0&&candidate!=found))valid=false;if(candidate==0)candidate=found;
-  }
-  if(candidate!=0)for(int y=0;y<barY.Length;y++)matched+=counts[y][candidate];
-  int bodyMatched=0,bodyTotal=bodyY.Length*anchors.Length;
-  for(int y=0;y<bodyY.Length;y++){
-   int neutral=0;for(int x=0;x<anchors.Length;x++){
-    int px=left+(int)Math.Round((contentWidth-1)*anchors[x]/100.0),py=top+Math.Min(contentHeight-1,(int)Math.Round(contentHeight*bodyY[y]/270.0));
-    int rgb=bitmap.GetPixel(px,py).ToArgb()&0xffffff,r=(rgb>>16)&255,g=(rgb>>8)&255,b=rgb&255;
-    if(Math.Max(r,Math.Max(g,b))-Math.Min(r,Math.Min(g,b))<=35)neutral++;
+  if(left!=oldLeft||top!=oldTop||width!=oldWidth||height!=oldHeight)detail+="; painted area "+left+","+top+" "+width+"x"+height;
+  var result=new Result{Visible=true,Width=androidWidth,Height=androidHeight};
+  int[] columns={46,50,54};int step=Math.Max(1,Math.Min(2,height/200)),limit=Math.Min(height-1,Math.Max(4,height*45/100));
+  int candidate=0,rows=0,matched=0,gaps=0,total=0;bool painted=false;
+  for(int y=0;y<=limit;y+=step){
+   int[] counts=new int[4];int padding=0;
+   foreach(int x in columns){
+    int rgb=bitmap.GetPixel(left+(width-1)*x/100,top+y).ToArgb()&0xffffff;int c=Classify(rgb),r=(rgb>>16)&255,g=(rgb>>8)&255,b=rgb&255;
+    counts[c]++;total++;if(Painted(rgb))painted=true;
+    int high=Math.Max(r,Math.Max(g,b)),low=Math.Min(r,Math.Min(g,b));if(high<55||rgb==0xff00ff||(high<=180&&high-low<=35))padding++;
    }
-   bodyMatched+=neutral;if(neutral<7)valid=false;
+   int found=0;for(int c=1;c<=3;c++)if(counts[c]>=2)found=c;
+   if(found==0){
+    if(candidate==0&&padding>=2){gaps=0;continue;}
+    if(++gaps<=2)continue;break;
+   }
+   gaps=0;if(candidate!=found){candidate=found;rows=0;matched=0;}
+   rows++;matched+=counts[found];
+   if(rows>=2){
+    result.Color=candidate==1?"Green":candidate==2?"Yellow":"Red";result.BarProbesMatched=matched;result.BarProbesTotal=6;
+    result.Detail=detail+"; center PIA strip 46/50/54%, "+matched+"/6 matching color samples in two rows; "+total+" pixels checked";return result;
+   }
   }
-  string color=valid&&candidate!=0?(candidate==1?"Green":candidate==2?"Yellow":"Red"):"Unknown";
-  var result=new Result{Visible=true,Color=color,Width=androidWidth,Height=androidHeight,BarProbesMatched=matched,BarProbesTotal=barY.Length*anchors.Length,BackgroundProbesMatched=bodyMatched,BackgroundProbesTotal=bodyTotal,Detail=detail+"; PIA bar probes "+matched+"/"+(barY.Length*anchors.Length)+", background "+bodyMatched+"/"+bodyTotal};
-  if(color=="Unknown"){
-   var adaptive=InspectAdaptiveBar(bitmap,left,top,contentWidth,contentHeight,androidWidth,androidHeight,detail);
-   if(adaptive.Color!="Unknown")return adaptive;
-   if(left!=regionLeft||top!=regionTop||contentWidth!=regionWidth||contentHeight!=regionHeight){adaptive=InspectAdaptiveBar(bitmap,regionLeft,regionTop,regionWidth,regionHeight,androidWidth,androidHeight,detail);if(adaptive.Color!="Unknown")return adaptive;}
-  }
-  if(blank)throw new System.IO.IOException("Window capture returned blank or unpainted top-bar pixels.");
-  return result;
+  if(!painted)throw new System.IO.IOException("Window capture returned blank or unpainted center pixels.");
+  result.BarProbesMatched=matched;result.BarProbesTotal=total;result.Detail=detail+"; center PIA strip 46/50/54%: no two matching color rows ("+matched+"/"+total+" samples)";return result;
  }
  static bool Painted(int rgb){return rgb!=0&&rgb!=0xff00ff;}
  static bool PaintedRow(System.Drawing.Bitmap bitmap,int x,int y,int width){for(int i=0;i<=12;i++)if(Painted(bitmap.GetPixel(x+(width-1)*i/12,y).ToArgb()&0xffffff))return true;return false;}
@@ -1353,34 +1342,6 @@ public static class LauncherPiaColorPixels {
   while(right>x&&!PaintedColumn(bitmap,right,y,bottom-y+1))right--;
   if(right-x+1>=8&&bottom-y+1>=8){left=x;top=y;width=right-x+1;height=bottom-y+1;}
  }
- static Result InspectAdaptiveBar(System.Drawing.Bitmap bitmap,int left,int top,int width,int height,int androidWidth,int androidHeight,string detail){
-  var result=new Result{Visible=true,Width=androidWidth,Height=androidHeight,Detail=detail+"; no complete PIA header pattern"};
-  int[] anchors={12,22,32,42,50,58,68,78,88};int step=Math.Max(1,height/800),limit=Math.Min(height-3,Math.Max(4,height*45/100));
-  int start=-1,end=-1,candidate=0,matched=0,rows=0,edgeGap=0;double darkest=256,brightest=-1;
-  for(int y=0;y<=limit;y+=step){
-   int[] counts=new int[4];int[] brightness=new int[4];int padding=0;
-   for(int x=0;x<anchors.Length;x++){
-    int rgb=bitmap.GetPixel(left+(width-1)*anchors[x]/100,top+y).ToArgb()&0xffffff,c=Classify(rgb),r=(rgb>>16)&255,g=(rgb>>8)&255,b=rgb&255;
-    counts[c]++;brightness[c]+=Math.Max(r,Math.Max(g,b));int high=Math.Max(r,Math.Max(g,b)),low=Math.Min(r,Math.Min(g,b));if(high<55||rgb==0xff00ff||(high<=180&&high-low<=35))padding++;
-   }
-   int found=0;for(int c=1;c<=3;c++)if(counts[c]>=7)found=c;
-   if(start<0){if(found==0){if(padding>=7){edgeGap=0;continue;}if(++edgeGap<=Math.Max(2,height/100))continue;return result;}start=y;candidate=found;limit=Math.Min(height-3,start+Math.Max(4,height*35/100));}
-   if(found!=candidate)break;
-   end=y;rows++;matched+=counts[candidate];double shade=brightness[candidate]/(double)counts[candidate];darkest=Math.Min(darkest,shade);brightest=Math.Max(brightest,shade);
-  }
-  if(start<0||end<start||rows<2||brightest-darkest<6)return result;
-  int firstBody=end+step;while(firstBody<height&&firstBody<=end+Math.Max(3,height/100)&&NeutralRow(bitmap,left,top+firstBody,width)<7)firstBody++;
-  if(firstBody>end+Math.Max(3,height/100))return result;
-  int bodyMatched=0;int[] bodyY={firstBody,firstBody+Math.Max(1,(end-start)/5)};
-  foreach(int y in bodyY){
-   if(y>=height)return result;int neutral=0;
-   for(int x=0;x<anchors.Length;x++){int rgb=bitmap.GetPixel(left+(width-1)*anchors[x]/100,top+y).ToArgb()&0xffffff,r=(rgb>>16)&255,g=(rgb>>8)&255,b=rgb&255;if(Math.Max(r,Math.Max(g,b))-Math.Min(r,Math.Min(g,b))<=35)neutral++;}
-   if(neutral<7)return result;bodyMatched+=neutral;
-  }
-  result.Color=candidate==1?"Green":candidate==2?"Yellow":"Red";result.BarProbesMatched=matched;result.BarProbesTotal=rows*anchors.Length;result.BackgroundProbesMatched=bodyMatched;result.BackgroundProbesTotal=18;
-  result.Detail=detail+"; adaptive PIA header at "+(top+start)+".."+(top+end)+" in "+width+"x"+height+" pixels";return result;
- }
- static int NeutralRow(System.Drawing.Bitmap bitmap,int left,int top,int width){int count=0;int[] anchors={12,22,32,42,50,58,68,78,88};foreach(int x in anchors){int rgb=bitmap.GetPixel(left+(width-1)*x/100,top).ToArgb()&0xffffff,r=(rgb>>16)&255,g=(rgb>>8)&255,b=rgb&255;if(Math.Max(r,Math.Max(g,b))-Math.Min(r,Math.Min(g,b))<=35)count++;}return count;}
  static Result CaptureWindow(long mainHandle,long renderHandle,int pid,int androidWidth,int androidHeight){
   using(var pixels=new CapturePixels()){
   var main=new IntPtr(mainHandle);var renderer=new IntPtr(renderHandle);
@@ -1580,7 +1541,7 @@ function Reject-LauncherPiaLocation {
 function Wait-LauncherPiaProtected {
     param([string]$Location)
     $deadline=(Get-LauncherVpnTime).AddSeconds([int]$Config.PiaProtectedTimeout)
-    $connectSent=$false;$confirmationRead=$false;$checkConnect=$true
+    $connectSent=$false;$confirmationRead=$false;$checkConnect=$true;$lastColor='Unknown';$lastDetail=''
     Write-FlowStatus ("Waiting up to $($Config.PiaProtectedTimeout)s for the PIA top bar to turn green at $Location.") -Key PiaProtectedWait -Emulator
     while((Get-LauncherVpnTime) -lt $deadline){
         Assert-PoolSetupTurn
@@ -1596,6 +1557,7 @@ function Wait-LauncherPiaProtected {
                 }
             }
             $screen=Get-LauncherPiaVisualUi $deadline
+            $lastColor=Get-LauncherPiaColor $screen;$lastDetail=$screen.DocumentElement.GetAttribute('vpn-color-detail')
             if($confirmationRead -and (Test-LauncherPiaProtected $screen $Location)){return}
             $checkConnect=-not $connectSent -and (Get-LauncherPiaColor $screen) -cne 'Yellow'
         }catch [System.Management.Automation.PipelineStoppedException]{throw}
@@ -1604,7 +1566,8 @@ function Wait-LauncherPiaProtected {
         $remaining=[int][math]::Ceiling(($deadline-(Get-LauncherVpnTime)).TotalSeconds)
         if($remaining -gt 0){Wait-FlowPause ([math]::Min([int]$Config.VpnPollInterval,$remaining))}
     }
-    throw [TimeoutException]::new('PIA timed out: the top bar did not turn green.')
+    $detail=if($lastDetail){' '+$lastDetail}else{''}
+    throw [TimeoutException]::new(('PIA timed out: the top bar did not turn green. Last color: '+$lastColor+'.'+$detail))
 }
 function Get-LauncherPiaReaderFile {
     param($Reader)
