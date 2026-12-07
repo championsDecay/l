@@ -21,7 +21,10 @@ powershell.exe -NoProfile -STA -NonInteractive %flowWindow% -Command "$content =
 set "flowExit=%ERRORLEVEL%"
 if not "%flowExit%"=="0" pause
 exit /b %flowExit%
-:LAUNCHER_POWERSHELLfunction Get-LauncherSessionFileNames {return @('Cookies','prefs.xml','appStorage.json')}
+:LAUNCHER_POWERSHELLfunction Get-LauncherSessionAssetPattern {
+    return '^(?:cache/rbx-storage(?:/|$)|files/(?:ota_rbxm_decompressed_cache(?:/|$)|UniversalApp_cache(?:_checksum)?$)|files/appData/(?:OTAPatchBackups(?:/|$)|rbx-storage\.(?:db(?:-(?:wal|shm|journal))?|id)$))'
+}
+function Get-LauncherSessionFileNames {return @('Cookies','prefs.xml','appStorage.json')}
 function Test-LauncherRestoredSessionFiles {
     param($Settings,[string]$DiskPath,$Backup,$Records,$Removed=@(),$IdentityFiles=@())
     $disk=[LauncherOfflineDisk]::new($DiskPath)
@@ -60,7 +63,7 @@ function Test-LauncherRecoveryIdentity {
 }
 function Test-LauncherSessionAssetPath {
     param([string]$Path)
-    return $Path -cmatch '^(?:cache/rbx-storage(?:/|$)|files/(?:ota_rbxm_decompressed_cache(?:/|$)|UniversalApp_cache(?:_checksum)?$)|files/appData/(?:OTAPatchBackups(?:/|$)|rbx-storage\.(?:db(?:-(?:wal|shm|journal))?|id)$))'
+    return $Path -cmatch (Get-LauncherSessionAssetPattern)
 }
 function Test-LauncherCopiedAndroidIdentityFiles {
     param($Disk,$IdentityFiles)
@@ -186,7 +189,7 @@ function Invoke-LauncherTargetedSessionRestore {
         $issues=@(Get-OfflineBackupPackageIssues $disk $Settings.GamePackages);if($issues.Count){throw ('Template 0: '+($issues -join '; '))}
         foreach($package in $Settings.GamePackages){
             $root='data/'+$package;$owner=$disk.ImportOwners($package);$expanded=Test-LauncherExpandedSessionBackup $Backup
-            $tree=@{};foreach($entry in @($disk.SessionTree($package))){$tree[$entry.Path]=$entry}
+            $tree=@{};foreach($entry in @($disk.SessionTree($package,(Get-LauncherSessionAssetPattern)))){$tree[$entry.Path]=$entry}
             $desired=@{}
             foreach($entry in @(Get-LauncherSessionBackupFilePlan $Backup $package)){
                 if($Plan.KeepTemplateCloneSettings -and $entry.RelativePath -ceq 'files/cloneSettings.json'){continue}
@@ -2170,7 +2173,7 @@ function Update-LauncherBatchInventory {
     $fingerprint=$settings|ConvertTo-Json -Compress
     if($fingerprint -ceq $Ui.BatchInventoryFingerprint -and [datetime]::UtcNow -lt $Ui.NextBatchInventory){return}
     $Ui.BatchInventoryFingerprint=$fingerprint;$Ui.NextBatchInventory=[datetime]::UtcNow.AddSeconds(15)
-    $names=@('Get-LauncherBatchAssignments','Get-LauncherBatchNativeListing','Get-SelectedLdPlayerIds','Test-LauncherServerGroupId','Get-LauncherBackedUpIds','Get-DiskBackupEntry','Get-LauncherLegacyBackupDisk','Get-LauncherSessionFileNames','Get-LauncherSessionRelativePath','Get-LauncherSessionBackupFilePlan','Test-LauncherExpandedSessionBackup','Test-LauncherSessionAssetPath','Assert-LauncherSessionRelativePath','Get-LauncherSessionCoreBackupPath','Get-DiskBackupRoot','Get-LauncherConfigRoot','Assert-LauncherManagedPath')
+    $names=@('Get-LauncherBatchAssignments','Get-LauncherBatchNativeListing','Get-SelectedLdPlayerIds','Test-LauncherServerGroupId','Get-LauncherBackedUpIds','Get-DiskBackupEntry','Get-LauncherLegacyBackupDisk','Get-LauncherSessionFileNames','Get-LauncherSessionRelativePath','Get-LauncherSessionBackupFilePlan','Test-LauncherExpandedSessionBackup','Test-LauncherSessionAssetPath','Get-LauncherSessionAssetPattern','Assert-LauncherSessionRelativePath','Get-LauncherSessionCoreBackupPath','Get-DiskBackupRoot','Get-LauncherConfigRoot','Assert-LauncherManagedPath')
     $definitions=foreach($name in $names){'function '+$name+" {`n"+(Get-Command $name -CommandType Function).Definition+"`n}"}
     $worker=[Management.Automation.PowerShell]::Create()
     try{
@@ -4435,7 +4438,7 @@ function Save-OfflineEmulatorBackup {
             $saved=[LauncherSessionFiles]::ConsolidateCookies($cookie,$disk.TryRead($prefix+'/app_webview/Default/Cookies-wal'),$disk.TryRead($prefix+'/app_webview/Default/Cookies-journal'),(Join-Path $folder 'Cookies'))
             if($saved -cne $Accounts[$package].Session){throw 'The saved login session differs from preflight.'}
             $entries=[Collections.Generic.List[object]]::new();$core=@{};$index=0
-            try{$tree=@($disk.SessionTree($package))}catch{throw ("LDPlayer $Id / $package : app-data scan failed. "+$_.Exception.GetBaseException().Message)}
+            try{$tree=@($disk.SessionTree($package,(Get-LauncherSessionAssetPattern)))}catch{throw ("LDPlayer $Id / $package : app-data scan failed. "+$_.Exception.GetBaseException().Message)}
             foreach($item in $tree){
                 if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped while saving app data.')}
                 $path=[string]$item.Path
@@ -5104,12 +5107,15 @@ public sealed class LauncherSessionTreeEntry {
  public string Path,Kind,Link;public long Length,Uid,Gid;public int Mode;
 }
 public sealed partial class LauncherOfflineDisk {
- public LauncherSessionTreeEntry[] SessionTree(string package){
+ public LauncherSessionTreeEntry[] SessionTree(string package){return SessionTree(package,null);}
+ public LauncherSessionTreeEntry[] SessionTree(string package,string excludedPathPattern){
   if(!System.Text.RegularExpressions.Regex.IsMatch(package,@"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$"))throw new IOException("Invalid app package.");
   string root="data/"+package;uint number;try{number=ExportResolve(root,0);}catch(IOException e){throw new IOException("Cannot open app-data directory /"+root+": "+e.Message,e);}
-  var output=new List<LauncherSessionTreeEntry>();SessionTreeWalk(number,"",0,output,new HashSet<uint>(),root);return output.ToArray();
+  var excluded=String.IsNullOrEmpty(excludedPathPattern)?null:new System.Text.RegularExpressions.Regex(excludedPathPattern,System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+  var output=new List<LauncherSessionTreeEntry>();SessionTreeWalk(number,"",0,output,new HashSet<uint>(),root,excluded);return output.ToArray();
  }
- void SessionTreeWalk(uint number,string path,int depth,List<LauncherSessionTreeEntry> output,HashSet<uint> active,string root){
+ void SessionTreeWalk(uint number,string path,int depth,List<LauncherSessionTreeEntry> output,HashSet<uint> active,string root,System.Text.RegularExpressions.Regex excluded){
+  if(path.Length>0&&excluded!=null&&excluded.IsMatch(path))return;
   string full="/"+root+(path.Length>0?"/"+path:"");
   if(depth>64||output.Count>=500000)throw new IOException("App-data tree exceeds backup limits at "+full+".");
   byte[] inode;try{inode=Inode(number);}catch(IOException e){throw new IOException("Cannot read app-data entry "+full+" (inode "+number+"): "+e.Message,e);}
@@ -5120,7 +5126,7 @@ public sealed partial class LauncherOfflineDisk {
   }
   if(kind!=0x4000)return;if(!active.Add(number))throw new IOException("App-data tree contains a directory cycle at "+full+" (inode "+number+").");
   List<ExportEntry> children;try{children=ExportChildren(number);}catch(IOException e){throw new IOException("Cannot read app-data directory "+full+" (inode "+number+"): "+e.Message,e);}
-  foreach(var child in children)SessionTreeWalk(child.Inode,path.Length==0?child.Name:path+"/"+child.Name,depth+1,output,active,root);active.Remove(number);
+  foreach(var child in children)SessionTreeWalk(child.Inode,path.Length==0?child.Name:path+"/"+child.Name,depth+1,output,active,root,excluded);active.Remove(number);
  }
  public string SaveSessionTreeFile(string path,string target,string stop){
   ExportCheck(stop);uint number=ExportResolveWithoutFinalLink(path);byte[] inode=Inode(number);if((U16(inode,0)&0xf000)!=0x8000)throw new IOException("Backup source is not a regular file.");
