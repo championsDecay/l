@@ -21,7 +21,155 @@ powershell.exe -NoProfile -STA -NonInteractive %flowWindow% -Command "$content =
 set "flowExit=%ERRORLEVEL%"
 if not "%flowExit%"=="0" pause
 exit /b %flowExit%
-:LAUNCHER_POWERSHELLfunction Get-LauncherRenewalAppPlan {
+:LAUNCHER_POWERSHELLfunction Sync-LauncherMonitorCleanup {
+    param($Workers,$Records,$Settings,[string]$Definitions)
+    foreach($worker in @($Workers|Where-Object{$_.Role -ceq 'Cleanup' -and -not $_.Task})){$worker.Runspace.Close();$worker.Runspace.Dispose();$null=$Workers.Remove($worker)}
+    if(Test-FlowStopRequested){return}
+    foreach($record in @($Records|Where-Object{$_.CleanupRequest -and -not $_.BusyRole}|Sort-Object {[int]$_.Id})){
+        try{$null=Start-LauncherMonitorCleanup $Workers $record $Settings $Definitions}
+        catch{Write-Host "[LDPlayer $($record.Id)] Cleanup worker could not start. Will retry."}
+    }
+}
+function Invoke-LauncherCleanupCommand {
+    param([string[]]$Arguments,[int]$TimeoutSeconds=$Config.CommandTimeout)
+    if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped before cleanup command.')}
+    $allowed=$Arguments.Count -eq 1 -and $Arguments[0] -ceq 'list2'
+    if(-not $allowed){
+        if($Arguments.Count -lt 3 -or $Arguments[1] -cne '--index' -or $Arguments[2] -cne [string]$InstanceIndex){throw 'Cleanup command is outside its emulator.'}
+        if($Arguments[0] -ceq 'quit' -and $Arguments.Count -eq 3){$allowed=$true}
+        elseif($Arguments[0] -ceq 'killapp' -and $Arguments.Count -eq 5 -and $Arguments[3] -ceq '--packagename' -and $Config.GamePackages -ccontains $Arguments[4]){$allowed=$true}
+        elseif($Arguments[0] -ceq 'adb' -and $Arguments.Count -eq 5 -and $Arguments[3] -ceq '--command' -and $Arguments[4] -ceq 'shell dumpsys -t 3 activity activities'){$allowed=$true}
+    }
+    if(-not $allowed){throw 'Cleanup may only read instance status and close its assigned app/emulator.'}
+    $process=[Diagnostics.Process]::new();$info=[Diagnostics.ProcessStartInfo]::new();$info.FileName=$Config.LdConsolePath;$info.Arguments=($Arguments|ForEach-Object{ConvertTo-NativeArgument $_}) -join ' ';$info.UseShellExecute=$false;$info.CreateNoWindow=$true;$info.RedirectStandardOutput=$true;$info.RedirectStandardError=$true;$process.StartInfo=$info;$lease=$null;$started=$false;$job=$null
+    try{
+        $null=New-LauncherAccountFormJob ([IntPtr]::Zero)
+        $lease=Enter-LauncherAdbInterval -Arguments $Arguments
+        if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped before cleanup close command.')}
+        if(-not (Start-LauncherProcess $process 'LDPlayer cleanup command')){throw 'The cleanup command did not start.'};$started=$true
+        try{$job=New-LauncherAccountFormJob $process.Handle}catch{if(-not $process.HasExited){throw}}
+        $stdout=$process.StandardOutput.ReadToEndAsync();$stderr=$process.StandardError.ReadToEndAsync();$watch=[Diagnostics.Stopwatch]::StartNew()
+        while(-not $process.WaitForExit(100)){
+            if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped during cleanup command.')}
+            if($watch.Elapsed.TotalSeconds -ge [math]::Max(3,$TimeoutSeconds)){throw [TimeoutException]::new('Cleanup command timed out.')}
+        }
+        $remaining=[int][math]::Max(1,([math]::Max(3,$TimeoutSeconds)*1000-$watch.ElapsedMilliseconds))
+        if(-not [Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($stdout,$stderr),$remaining)){throw [TimeoutException]::new('Cleanup command output timed out.')}
+        $reply=$stdout.GetAwaiter().GetResult()+"`n"+$stderr.GetAwaiter().GetResult()
+        if($process.ExitCode -ne 0){throw ('Cleanup command failed: '+$reply.Trim())}
+        return $reply.Trim()
+    }finally{if($job){$job.Dispose()}elseif($started){try{if(-not $process.HasExited){$process.Kill()}}catch{}};$process.Dispose();if($lease){$lease.Dispose()}}
+}
+function Get-LauncherMonitorCleanupFunctionNames {return @('ConvertTo-NativeArgument','Enter-LauncherAdbInterval','Get-BootInventory','Get-UniversalAdbInterval','Initialize-LauncherAdbInterval','Invoke-LauncherCleanupCommand','Invoke-LauncherMonitorCleanup','New-LauncherAccountFormJob','Start-LauncherProcess','Test-FlowStopRequested','Test-LauncherCleanupResponsive','Test-LauncherServerGroupId')}
+function Start-LauncherMonitorCleanup {
+    param($Workers,$Record,$Settings,[string]$Definitions)
+    if(-not $Record.CleanupRequest -or $Record.BusyRole){return $false}
+    if(@($Workers|Where-Object{$_.Record -and $_.Record.Id -eq $Record.Id -and $_.Task}).Count){throw 'An emulator is already owned by a worker.'}
+    $request=$Record.CleanupRequest;$runspace=$null;$task=$null;$worker=$null
+    try{
+        $runspace=[Management.Automation.Runspaces.RunspaceFactory]::CreateRunspace();$runspace.ApartmentState='STA';$runspace.ThreadOptions='ReuseThread';$runspace.Open()
+        $task=[Management.Automation.PowerShell]::Create();$task.Runspace=$runspace
+        $null=$task.AddScript('param($Definitions,$Settings,$Request);$ErrorActionPreference="Stop";. ([scriptblock]::Create($Definitions));Invoke-LauncherMonitorCleanup $Settings $Request',$false).AddArgument($Definitions).AddArgument($Record.Config).AddArgument($request)
+        $worker=@{Role='Cleanup';Number=[int]$Record.Id;Runspace=$runspace;Task=$task;Record=$Record;Handle=$null;Request=$request;ErrorSeen=$false;StopReason=$null;NextWorkCheck=[datetime]::MinValue}
+        $Record.BusyRole='Cleanup';$worker.Handle=$task.BeginInvoke();$Workers.Add($worker)
+        return $true
+    }catch{
+        if($task){$task.Dispose()};if($runspace){$runspace.Dispose()};$Record.BusyRole='';throw
+    }
+}
+function Request-LauncherMonitorCleanup {
+    param([string]$Package,[switch]$Emulator,[switch]$AlreadyClosed)
+    if($script:PoolRole -ne 'Monitor' -or -not $PoolWorkerControl){throw 'Cleanup can only be queued by the owning monitor.'}
+    if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped before queuing cleanup.')}
+    $record=$PoolWorkerControl
+    if($record.BusyRole -cne 'Monitor'){throw 'The monitor no longer owns this emulator.'}
+    if(-not $Emulator -and $Config.GamePackages -cnotcontains $Package){throw 'Cleanup package is outside the configured game apps.'}
+    $boot=$script:CurrentEmulatorInstance
+    $expected=if($boot){[long]$boot.ProcessId}elseif($script:AppDataBootIdentity){[long]$script:AppDataBootIdentity}else{0L}
+    $kind=if($Emulator){'Emulator'}else{'App'}
+    $pending=$record.CleanupRequest
+    if($pending -and $pending.Boot -ne $expected){throw 'The emulator process changed while queuing cleanup.'}
+    if(-not $pending){$pending=@{Token=[guid]::NewGuid().ToString('N');Id=[int]$InstanceIndex;Boot=$expected;Kind=$kind;Packages=@();AlreadyClosed=@()};$record.CleanupRequest=$pending}
+    if($Emulator){$pending.Kind='Emulator'}else{
+        $pending.Packages=@(@($pending.Packages)+@($Package)|Sort-Object -Unique)
+        if($AlreadyClosed){$pending.AlreadyClosed=@(@($pending.AlreadyClosed)+@($Package)|Sort-Object -Unique)}
+    }
+}
+function Complete-LauncherMonitorCleanup {
+    param($Worker,$Settings)
+    if(-not $Worker.Task -or -not $Worker.Handle.IsCompleted){return $false}
+    $record=$Worker.Record;$request=$Worker.Request
+    try{
+        $output=@($Worker.Task.EndInvoke($Worker.Handle));Write-EmulatorPoolTurnMessages $Worker
+        $result=$output[-1]
+        if(-not $Worker.ErrorSeen -and $result -and $result.Token -ceq $request.Token -and $result.Boot -eq $request.Boot -and -not $result.Skipped){
+            if($result.EmulatorClosed){
+                foreach($name in @('NoRootReadyBoot','NoRootAdbCheckedBoot','VpnVerifiedBoot','AppWindowSnapshotTicks','NoRootCrashCheckTicks')){$record.State[$name]=0}
+                $record.State.HybridForceJoinAfterRecovery=$true
+            }
+            if($record.State.HybridApps){foreach($package in @($result.ClosedPackages)){
+                $app=$record.State.HybridApps[$package]
+                if($app){$app.Ready=$false;$app.RecoveryPending=$true;$app.RecoveryCloseCompleted=$false;$app.CleanupCloseCompleted=$true;$app.NeedsFreshJoin=$true;if(-not $app.RecoveryReason){$app.RecoveryReason='Monitor detected an unavailable or disconnected app.'}}
+            }}
+        }
+    }catch{if(-not (Test-FlowStopRequested)){Write-Host "[LDPlayer $($record.Id)] Cleanup ended. Setup will check the current state."}}
+    finally{
+        if($record.CleanupRequest -and $record.CleanupRequest.Token -ceq $request.Token){$record.CleanupRequest=$null}
+        $record.Status='NeedsSetup';$record.BusyRole='';$record.NextCheckAt=[datetime]::UtcNow
+        $Worker.Task.Dispose();$Worker.Task=$null;$Worker.Handle=$null;$Worker.Record=$null
+    }
+    return $true
+}
+function Test-LauncherCleanupResponsive {
+    $reply=Invoke-Ld -Arguments @('adb','--index',"$InstanceIndex",'--command','shell dumpsys -t 3 activity activities') -TimeoutSeconds ([math]::Max(3,[math]::Min(10,[int]$Config.CommandTimeout)))
+    return ($reply -notmatch '(?i)(DUMP TIMEOUT|device.*not found|device offline|cannot connect|error: closed)' -and $reply -match 'ACTIVITY MANAGER ACTIVITIES|mResumedActivity:|ResumedActivity:')
+}
+function Invoke-LauncherMonitorCleanup {
+    param($Settings,$Request)
+    $Config=$Settings.Clone();$InstanceIndex=[int]$Request.Id;$script:PoolRole='Cleanup'
+    function Invoke-Ld {param([string[]]$Arguments,[int]$TimeoutSeconds=$Config.CommandTimeout);Invoke-LauncherCleanupCommand $Arguments $TimeoutSeconds}
+    if($InstanceIndex -le 0 -or $Settings.ExcludedLdPlayerIds -contains $InstanceIndex -or -not (Test-LauncherServerGroupId $Settings $InstanceIndex)){throw 'Cleanup is outside the included emulator IDs.'}
+    if($Request.Token -cnotmatch '^[a-f0-9]{32}$' -or $Request.Kind -cnotin @('App','Emulator')){throw 'Invalid cleanup request.'}
+    foreach($package in @($Request.Packages)){if($Settings.GamePackages -cnotcontains $package){throw 'Cleanup package is outside the configured apps.'}}
+    $result=@{Token=$Request.Token;Boot=$Request.Boot;ClosedPackages=@();EmulatorClosed=$false;Skipped=$false}
+    if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped before cleanup.')}
+    $inventory=Get-BootInventory $Config -AllowUnavailable
+    if(-not $inventory){Write-Host "[LDPlayer $InstanceIndex] Cleanup skipped: emulator list unavailable. Setup will check.";return $result}
+    $current=$inventory[$InstanceIndex]
+    if(-not $current -or $current.ProcessId -le 0){$result.Skipped=$true;return $result}
+    if($Request.Boot -le 0 -or [long]$current.ProcessId -ne [long]$Request.Boot){$result.Skipped=$true;Write-Host "[LDPlayer $InstanceIndex] Cleanup skipped: emulator process changed.";return $result}
+    $emulator=$Request.Kind -ceq 'Emulator'
+    if(-not $emulator -and @($Request.Packages|Where-Object{$Request.AlreadyClosed -cnotcontains $_}).Count){
+        try{$emulator=-not (Test-LauncherCleanupResponsive)}
+        catch [System.Management.Automation.PipelineStoppedException]{throw}
+        catch [OperationCanceledException]{if(Test-FlowStopRequested){throw};$emulator=$true}
+        catch{$emulator=$true}
+    }
+    if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped before cleanup close command.')}
+    if(-not $emulator){
+        foreach($package in @($Request.Packages)){
+            if($Request.AlreadyClosed -ccontains $package){$result.ClosedPackages+=@($package);continue}
+            try{
+                $reply=Invoke-Ld -Arguments @('killapp','--index',"$InstanceIndex",'--packagename',$package)
+                if($reply -match '(?i)(device.*not found|device offline|cannot connect|error: closed|no devices/emulators found)'){throw [TimeoutException]::new('ADB unavailable during app cleanup.')}
+                $result.ClosedPackages+=@($package);Write-Host "[LDPlayer $InstanceIndex] Cleanup sent app close: $package."
+            }catch [System.Management.Automation.PipelineStoppedException]{throw}
+            catch{
+                if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped during app cleanup.')}
+                $cleanupFailure=$_.Exception
+                if($cleanupFailure.Data['LdCommandTimedOut'] -or $cleanupFailure -is [TimeoutException] -or $cleanupFailure.Message -match '(?i)(device.*not found|device offline|cannot connect|error: closed|no devices/emulators found)'){$emulator=$true;break}
+                Write-Host "[LDPlayer $InstanceIndex] App cleanup unavailable. Setup will check."
+            }
+        }
+    }
+    if($emulator){
+        if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped before emulator cleanup.')}
+        $null=Invoke-Ld -Arguments @('quit','--index',"$InstanceIndex")
+        $result.EmulatorClosed=$true;Write-Host "[LDPlayer $InstanceIndex] Cleanup sent emulator close."
+    }
+    return $result
+}
+function Get-LauncherRenewalAppPlan {
     param($Settings,[string]$Data,$Saved,[string]$Directory,$Template)
     $disk=[LauncherOfflineDisk]::new($Data);$batches=[Collections.Generic.List[object]]::new();$proofs=@{};$now=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
     try{
@@ -1574,6 +1722,7 @@ function Write-LauncherOriginalAccountForm {
 }
 function Request-HybridMonitorSetup {
     param([string]$Reason)
+    if($Reason -ceq 'Scheduled emulator restart is due.'){Request-LauncherMonitorCleanup -Package $Config.GamePackage -Emulator}
     $script:PoolSetupReason=$Reason
     Write-FlowStatus ('Setup needed: '+$Reason) -Key SetupReason -Emulator
     Assert-PoolSetupTurn
@@ -1583,6 +1732,7 @@ function Complete-HybridHealthySetup {
     if($Config.LauncherVpnOnly -or (Test-EmulatorPoolReplacementQueued $Record) -or $script:PendingInstanceRestoration -or $script:PendingEmulatorRestore -or $script:AppCrashRestartPending -or $script:AppAttemptReplacementPending -or $script:HybridForceJoinAfterRecovery){return $false}
     if($script:PoolPendingRecovery -and $script:PoolPendingRecovery.EmulatorOnly){return $false}
     if(Read-LauncherPiaCaptureRequest){return $false}
+    if($Record.CleanupRequest -or ($script:HybridApps -and @($script:HybridApps.Values|Where-Object{$_.CleanupCloseCompleted}).Count)){return $false}
     $base=$Config
     try{
         $instance=Get-NoRootInstance
@@ -4389,7 +4539,7 @@ function Reset-InstanceRestorationRuntime {
 
 function Get-EmulatorPoolMonitorCandidates {
     param($Records,[datetime]$Now=[datetime]::UtcNow)
-    $eligible=@($Records|Where-Object{-not $_.BusyRole -and $_.Status -ne 'NeedsSetup' -and $_.NextCheckAt -le $Now}|Sort-Object {[int]$_.Id})
+    $eligible=@($Records|Where-Object{-not $_.BusyRole -and -not $_.CleanupRequest -and $_.Status -ne 'NeedsSetup' -and $_.NextCheckAt -le $Now}|Sort-Object {[int]$_.Id})
     $replacements=@($eligible|Where-Object{Test-EmulatorPoolReplacementQueued $_})
     if($replacements.Count){return $replacements}
     return $eligible
@@ -4538,7 +4688,7 @@ function Clear-LauncherRecoveryQueues {
 }
 function Get-EmulatorPoolSetupCandidates {
     param($Records,$Scheduler,$LaunchGate,[datetime]$Now=[datetime]::UtcNow)
-    $eligible=@($Records|Where-Object{-not $_.BusyRole -and -not $_.RestorationBlocked -and $_.Status -eq 'NeedsSetup' -and $_.NextCheckAt -le $Now})
+    $eligible=@($Records|Where-Object{-not $_.BusyRole -and -not $_.CleanupRequest -and -not $_.RestorationBlocked -and $_.Status -eq 'NeedsSetup' -and $_.NextCheckAt -le $Now})
     $occupied=@(@($Scheduler.Active.Keys)+@($Records|Where-Object{$_.BusyRole -eq 'Setup'}|ForEach-Object{[int]$_.Id})|ForEach-Object{[int]$_}|Sort-Object -Unique)
     $slotsFull=$Scheduler.ContainsKey('CurrentLimit') -and $null -ne $Scheduler.CurrentLimit -and $occupied.Count -ge [int]$Scheduler.CurrentLimit
     foreach($record in @($eligible|Sort-Object @{Expression={if(Test-EmulatorPoolReplacementQueued $_){0}else{1}}},@{Expression={[int]$_.Id}})){
@@ -4804,7 +4954,7 @@ function Get-HybridAppState {
     param($Instance)
     if($script:HybridBoot -ne $Instance.ProcessId -or -not $script:HybridApps -or $script:HybridForceJoinAfterRecovery){
         $script:HybridBoot=$Instance.ProcessId;$script:HybridApps=@{};$script:HybridPresenceSamples=@{}
-        foreach($package in $Config.GamePackages){$script:HybridApps[$package]=@{Ready=$false;AttemptId=$null;LinkSentUtc=$null;JoiningUtc=$null;LastState='';LastNegativeTicks=0L;NegativeCount=0;Opened=$false;OpenedUtc=$null;OpenRequestUtc=$null;RecoveryCheckUtc=$null;RecoveryPending=$false;RecoveryCloseCompleted=$false;RecoveryReason='';NeedsFreshJoin=[bool]$script:HybridForceJoinAfterRecovery}}
+        foreach($package in $Config.GamePackages){$script:HybridApps[$package]=@{Ready=$false;AttemptId=$null;LinkSentUtc=$null;JoiningUtc=$null;LastState='';LastNegativeTicks=0L;NegativeCount=0;Opened=$false;OpenedUtc=$null;OpenRequestUtc=$null;RecoveryCheckUtc=$null;RecoveryPending=$false;RecoveryCloseCompleted=$false;CleanupCloseCompleted=$false;RecoveryReason='';NeedsFreshJoin=[bool]$script:HybridForceJoinAfterRecovery}}
         $script:HybridForceJoinAfterRecovery=$false
     }
     return $script:HybridApps
@@ -5063,6 +5213,7 @@ function Confirm-HybridUnavailableAppState {
         if(-not $App.AttemptId){$App.AttemptId=[guid]::NewGuid().ToString('N')}
         $App.RecoveryCheckUtc=$null
         Write-FlowStatus ("$label. Queued for a setup check (${timeout}s)."+$reason) -Key Status
+        Request-LauncherMonitorCleanup -Package $Package -AlreadyClosed:($State -eq 'Closed')
         Assert-PoolSetupTurn
     }
     if($State -eq 'Unknown' -or -not $App.OpenRequestUtc){
@@ -5192,6 +5343,7 @@ function Reset-HybridAppForRecovery {
         $null=Request-MonitorQuickRecovery -Package $Package
         Assert-PoolSetupTurn
     }
+    if($App.CleanupCloseCompleted){$App.CleanupCloseCompleted=$false;$App.RecoveryCloseCompleted=$true;return}
     if(-not (Test-EmulatorResponsive)) {
         Close-NoRootManagedInstance
         $failure=[OperationCanceledException]::new('Android is not responding. The emulator is closed and queued for a fresh setup turn.')
@@ -6420,6 +6572,7 @@ function Request-InstanceRestoration {
         $script:NoRootReadyBoot=0;$script:NoRootAdbCheckedBoot=0;$script:VpnVerifiedBoot=0
         $failure=[OperationCanceledException]::new($Reason);$failure.Data['PoolNeedsSetup']=$true;throw $failure
     }
+    if($script:PoolRole -ceq 'Monitor'){Request-LauncherMonitorCleanup -Package $Config.GamePackage -Emulator}
     Write-LauncherInstanceRestorationRequest $Config $InstanceIndex $Reason
     $script:PendingInstanceRestoration=$true;$script:PendingRecoveryKind='Data';$script:PendingRecoveryReason=$Reason;$script:PackageCheckRestartPending=$false
     Write-FlowStatus ($Reason+' Instance restoration queued.') -Key RecoveryReason -Emulator
@@ -8957,6 +9110,7 @@ function Request-MonitorQuickRecovery {
     if($Config.GamePackages -cnotcontains $Package){$Package=$Config.GamePackage}
     $script:PoolPendingRecovery=@{Package=$Package;EmulatorOnly=([bool]$EmulatorOnly -or [bool]$EmulatorUnresponsive);HealthOnly=[bool]$HealthOnly}
     if($script:PoolAppState){foreach($app in $script:PoolAppState.Apps){if($EmulatorUnresponsive -or $app.Config.GamePackage -ceq $Package){$app.Ready=$false}}}
+    Request-LauncherMonitorCleanup -Package $Package -Emulator:($EmulatorUnresponsive -or $EmulatorOnly) -AlreadyClosed:([bool]($Failure -and $Failure.Data['AppAlreadyClosed']))
     return $true
 }
 
@@ -9218,7 +9372,7 @@ function Wait-EmulatorPoolWork {
 
 function Start-EmulatorPoolTurn {
     param($Worker,$Record,$Settings)
-    if($Worker.Task -or $Record.BusyRole){throw 'An emulator is already owned by a worker.'}
+    if($Worker.Task -or $Record.BusyRole -or $Record.CleanupRequest){throw 'An emulator is already owned by a worker.'}
     if(-not $Record.LaunchOwner){$Record.LaunchOwner=[guid]::NewGuid().ToString('N')}
     $Worker.StopReason=$null
     
@@ -9249,6 +9403,7 @@ function Write-EmulatorPoolTurnMessages {
 
 function Complete-EmulatorPoolTurn {
     param($Worker,$Settings)
+    if($Worker.Role -ceq 'Cleanup'){return (Complete-LauncherMonitorCleanup $Worker $Settings)}
     if(-not $Worker.Task -or -not $Worker.Handle.IsCompleted){return $false}
     $record=$Worker.Record;$status='NeedsSetup'
     try{
@@ -9333,6 +9488,7 @@ function Get-EmulatorLiveStatusModel {
     param($Record,[switch]$Stopped)
     if($Stopped){return @{Id=[int]$Record.Id;Status='Monitoring stopped'}}
     if($Record.RestorationBlocked){return @{Id=[int]$Record.Id;Status='Restoration needs attention'}}
+    if($Record.BusyRole -ceq 'Cleanup'){return @{Id=[int]$Record.Id;Status='Closing for recovery'}}
     $snapshot=$Record.LiveStatus
     if($snapshot.InstanceId -ne $Record.Id){$snapshot=$null}
     $boot=[string]$snapshot.EmulatorState;$apps=@($snapshot.Apps)
@@ -9404,6 +9560,8 @@ function Invoke-FixedEmulatorWorkerPool {
     $layoutState=@{NextAttempt=[datetime]::MinValue}
     $workers=New-Object 'System.Collections.Generic.List[object]'
     $workerStatus=@{Path=$(if($StateFile){Join-Path ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($StateFile))) 'worker-status.json'}else{''});Fingerprint='';NextPublish=[datetime]::MinValue;ErrorReported=$false}
+    $cleanupDefinitions=foreach($name in (Get-LauncherMonitorCleanupFunctionNames)){'function '+$name+" {`n"+(Get-Command $name -CommandType Function).Definition+"`n}"}
+    $cleanupDefinitions=$cleanupDefinitions -join "`n"
     $lastMonitorId=-1
     $thresholdWaitId=-1
     try{
@@ -9412,6 +9570,7 @@ function Invoke-FixedEmulatorWorkerPool {
         Write-Host "Monitoring $($records.Count) emulators. Setup workers follow the loading limit."
         while($true){
             foreach($worker in $workers){Write-EmulatorPoolTurnMessages $worker;$null=Complete-EmulatorPoolTurn $worker $Settings}
+            Sync-LauncherMonitorCleanup $workers $records $Settings $cleanupDefinitions
             
             if(Test-FlowStopRequested){
                 $activeRestoreIds=@()
@@ -10734,7 +10893,7 @@ function Update-LauncherUiWorkerStatus {
             Set-LauncherUiProperty $Ui.EmulatorStatuses Text $statusText
         }
         $items=@(foreach($worker in $status.Workers){
-            $name=if($worker.Role -eq 'Monitor'){'Monitor'}else{'Setup '+[int]$worker.Number}
+            $name=if($worker.Role -eq 'Monitor'){'Monitor'}elseif($worker.Role -ceq 'Cleanup'){'Cleanup'}else{'Setup '+[int]$worker.Number}
             $value=if($null -eq $worker.InstanceId){'idle'}else{'LDPlayer '+[int]$worker.InstanceId}
             if($worker.Retiring){$value+=' (stopping)'}
             $name+': '+$value
