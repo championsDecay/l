@@ -129,7 +129,7 @@ function Initialize-LauncherPiaCaptureToggle {
     $control.Add_CheckedChanged({
         if($Ui.LoadingPiaCapture){return}
         try{
-            if((Test-LauncherRunning $Ui.Directory) -or $Ui.ForceClosePending -or $Ui.ForceCloseTask -or $Ui.ExportTask -or $Ui.ImportTask -or $Ui.SdTask -or $Ui.RandomTextTask){throw 'Stop the tool and wait for the current operation before changing VPN capture flags.'}
+            if((Test-LauncherRunning $Ui.Directory) -or $Ui.ForceClosePending -or $Ui.ForceCloseTask -or $Ui.ExportTask -or $Ui.ImportTask -or $Ui.SdTask -or $Ui.AccountFormTask){throw 'Stop the tool and wait for the current operation before changing VPN capture flags.'}
             $settings=Get-LauncherRuntimeSettings $Ui.ConfigPath;$settings.ConfigFilePath=$Ui.ConfigPath
             $values=Read-LauncherUiConfig $Ui.ConfigPath;$settings.ExcludedLdPlayerIds=$values.ExcludedLdPlayerIds
             $count=Set-LauncherPiaCaptureRequests $settings ([bool]$Ui.PiaCaptureCurrent.Checked)
@@ -988,74 +988,74 @@ function ConvertTo-LauncherPiaPublicIp {
     return $address.ToString()
 }
 
-function Stop-LauncherUiRandomText {
-    if($Ui.RandomTextTask){[IO.File]::WriteAllText($Ui.RandomTextTask.StopPath,'stop');Set-LauncherUiProperty $Ui.RandomText Text 'Cancelling typing...'}
-}
-function New-LauncherRandomText {
-    $alphabet='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'
-    do{$value=-join (1..15|ForEach-Object{$alphabet[(Get-Random -Minimum 0 -Maximum $alphabet.Length)]})}while($value -cnotmatch '[A-Za-z]' -or $value -notmatch '[0-9]')
-    return $value
-}
-function Complete-LauncherUiRandomText {
-    $task=$Ui.RandomTextTask
-    if(-not $task -or -not $task.Handle.IsCompleted){return}
-    try{
-        $output=@($task.Worker.EndInvoke($task.Handle))
-        if($task.Worker.Streams.Error.Count){throw $task.Worker.Streams.Error[0].Exception}
-        $result=$output[-1]
-        $message=if($result.Cancelled){'Random typing cancelled. Typed in '+@($result.Sent).Count+' emulator(s).'}elseif(-not $result.Total){'No running, non-excluded emulators.'}else{'Random text typed in '+@($result.Sent).Count+' of '+$result.Total+' running, non-excluded emulator(s).'}
-        if(@($result.Failed).Count){$message+=' Could not confirm typing in IDs: '+($result.Failed -join ', ')+'.'}
-        Add-LauncherUiLog ($message+"`r`n")
-    }catch{Add-LauncherUiLog ('Random text: '+$_.Exception.GetBaseException().Message+"`r`n")}
-    finally{$task.Worker.Dispose();if([IO.File]::Exists($task.StopPath)){[IO.File]::Delete($task.StopPath)};$Ui.RandomTextTask=$null;Set-LauncherUiProperty $Ui.RandomText Text 'Type random text'}
-}
-function Start-LauncherUiRandomText {
-    if($Ui.RandomTextTask){Stop-LauncherUiRandomText;return}
+function Start-LauncherUiAccountForm {
+    if($Ui.AccountFormTask){Stop-LauncherUiAccountForm;return}
+    if(Test-LauncherRunning $Ui.Directory){throw 'Stop the tool before filling account forms. Keep the emulators and app entry screens open.'}
     $resetActive=$Ui.Operation -eq 'Reset' -and (($Ui.Process -and -not $Ui.Process.HasExited) -or (Test-LauncherRunning $Ui.Directory))
     if($Ui.ForceClosePending -or $Ui.ForceCloseTask -or $Ui.ExportTask -or $Ui.ImportTask -or $Ui.SdTask -or $resetActive){throw 'Wait for the current emulator operation to finish.'}
     $settings=Get-LauncherRuntimeSettings $Ui.ConfigPath
     $values=Read-LauncherUiConfig $Ui.ConfigPath;$settings.ExcludedLdPlayerIds=$values.ExcludedLdPlayerIds
     if($Ui.Settings){$null=$Ui.Settings.EndEdit();foreach($row in $Ui.Settings.Rows){if($row.Tag -eq 'ExcludedLdPlayerIds'){$settings.ExcludedLdPlayerIds=[string]$row.Cells[1].Value}}}
     $directory=Join-Path $Ui.Directory 'restore';$null=[IO.Directory]::CreateDirectory($directory)
-    $stop=Join-Path $directory ('type-random-'+[guid]::NewGuid().ToString('N')+'.stop');$settings.StopFilePath=$stop
-    $definitions=foreach($name in (Get-LauncherRandomTextFunctionNames)){'function '+$name+" {`n"+(Get-Command $name -CommandType Function).Definition+"`n}"}
+    $token=[guid]::NewGuid().ToString('N');$stop=Join-Path $directory ('account-form-'+$token+'.stop');$settings.StopFilePath=$stop
+    $settings.AccountFormDirectory=Join-Path $directory ('account-form/'+$token)
+    $definitions=foreach($name in (Get-LauncherAccountFormFunctionNames)){'function '+$name+" {`n"+(Get-Command $name -CommandType Function).Definition+"`n}"}
     $worker=[Management.Automation.PowerShell]::Create()
     try{
-        $null=$worker.AddScript('param($Definitions,$Settings) $ErrorActionPreference="Stop";. ([scriptblock]::Create($Definitions));Invoke-LauncherTypeRandomText $Settings').AddArgument(($definitions -join "`n")).AddArgument($settings)
-        $handle=$worker.BeginInvoke();$Ui.RandomTextTask=@{Worker=$worker;Handle=$handle;StopPath=$stop}
-        Set-LauncherUiProperty $Ui.RandomText Text 'Cancel typing'
-        Add-LauncherUiLog "Typing random text in parallel into running, non-excluded emulators...`r`n"
+        $null=$worker.AddScript('param($Definitions,$Settings) $ErrorActionPreference="Stop";. ([scriptblock]::Create($Definitions));Invoke-LauncherFillAccountForms $Settings').AddArgument(($definitions -join "`n")).AddArgument($settings)
+        $handle=$worker.BeginInvoke();$Ui.AccountFormTask=@{Worker=$worker;Handle=$handle;StopPath=$stop;InfoRead=0}
+        Set-LauncherUiProperty $Ui.AccountForm Text 'Cancel form fill'
+        Add-LauncherUiLog "Filling visible Create Account entries in parallel on running, non-excluded emulators. No accounts will be submitted.`r`n"
     }catch{$worker.Dispose();throw}
 }
-function Initialize-LauncherRandomTextControl {
-    if($Ui.RandomText){return}
-    $button=New-Object LauncherDarkButton;$button.Text='Type random text';$button.Size=[Drawing.Size]::new(148,30);$button.AccessibleName='Type random text into running non-excluded emulators';$Ui.RandomText=$button
-    $button.Add_Click({try{Start-LauncherUiRandomText}catch{Add-LauncherUiLog ('Random text: '+$_.Exception.GetBaseException().Message+"`r`n")}})
-    $tip=[Windows.Forms.ToolTip]::new();$tip.SetToolTip($button,'Type a different 15-character mix of letters and numbers in parallel into every running, non-excluded emulator. Uses the current input field. Does not press Enter.');$Ui.RandomTextTip=$tip
+function Stop-LauncherUiAccountForm {
+    if($Ui.AccountFormTask){[IO.File]::WriteAllText($Ui.AccountFormTask.StopPath,'stop');Set-LauncherUiProperty $Ui.AccountForm Text 'Cancelling form fill...'}
 }
-function Invoke-LauncherRandomTextOne {
-    param($Settings,[int]$Id,[string]$Value,$Gate)
+function Get-LauncherAccountFormCore {
+    $source=[IO.MemoryStream]::new([Convert]::FromBase64String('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'));$gzip=[IO.Compression.GZipStream]::new($source,[IO.Compression.CompressionMode]::Decompress);$output=[IO.MemoryStream]::new()
+    try{$gzip.CopyTo($output);return [Text.Encoding]::UTF8.GetString($output.ToArray())}finally{$gzip.Dispose();$source.Dispose();$output.Dispose()}
+}
+function Invoke-LauncherAccountFormOne {
+    param($Settings,[int]$Id,[string]$Directory,[string]$Core,$Gate)
     $Config=$Settings;$InstanceIndex=$Id
     try{
-        while(-not $Gate.Wait(50)){if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Random typing cancelled.')}}
-        if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Random typing cancelled.')}
-        $result=Invoke-NoRootNative @('adb','--index',"$Id",'--command',('shell input text '+$Value+' && echo LAUNCHER_RANDOM_TEXT_TYPED')) ([int]$Config.CommandTimeout)
-        return @{Id=$Id;Sent=($result.Output -match '(?m)^LAUNCHER_RANDOM_TEXT_TYPED\s*$');Cancelled=$false}
-    }catch [OperationCanceledException]{return @{Id=$Id;Sent=$false;Cancelled=$true}}
-    catch{return @{Id=$Id;Sent=$false;Cancelled=$false}}
+        while(-not $Gate.Wait(50)){if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Account form filling cancelled.')}}
+        if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Account form filling cancelled.')}
+        . ([scriptblock]::Create($Core))
+        Initialize-LauncherAccountFormCore $Settings $Id $Directory
+        Run-Device ('LDPlayer '+$Id) 'run'
+        return @{Id=$Id;Completed=@($script:deviceResults|Where-Object Status -eq 'Completed').Count;Skipped=@($script:deviceResults|Where-Object Status -eq 'Skipped').Count;Failed=$false;Cancelled=$false}
+    }catch [OperationCanceledException]{return @{Id=$Id;Completed=0;Skipped=0;Failed=$false;Cancelled=$true}}
+    catch{Write-Host ('[LDPlayer '+$Id+'] Form filling stopped: '+$_.Exception.GetBaseException().Message);return @{Id=$Id;Completed=@($script:deviceResults|Where-Object Status -eq 'Completed').Count;Skipped=@($script:deviceResults|Where-Object Status -eq 'Skipped').Count;Failed=$true;Cancelled=$false}}
 }
-function Invoke-LauncherTypeRandomText {
+function Complete-LauncherUiAccountForm {
+    $task=$Ui.AccountFormTask
+    if(-not $task){return}
+    while($task.InfoRead -lt $task.Worker.Streams.Information.Count){Add-LauncherUiLog ([string]$task.Worker.Streams.Information[$task.InfoRead].MessageData+"`r`n");$task.InfoRead++}
+    if(-not $task.Handle.IsCompleted){return}
+    try{
+        $output=@($task.Worker.EndInvoke($task.Handle))
+        if($task.Worker.Streams.Error.Count){throw $task.Worker.Streams.Error[0].Exception}
+        $result=$output[-1]
+        $message=if($result.Cancelled){'Account form filling cancelled.'}elseif(-not $result.Total){'No running, non-excluded emulators.'}else{'Account forms filled: '+$result.Completed+'. Skipped: '+$result.Skipped+'. No accounts submitted.'}
+        if(@($result.Failed).Count){$message+=' Failed emulator IDs: '+($result.Failed -join ', ')+'. Diagnostics: '+$result.Directory}
+        Add-LauncherUiLog ($message+"`r`n")
+    }catch{Add-LauncherUiLog ('Account form: '+$_.Exception.GetBaseException().Message+"`r`n")}
+    finally{$task.Worker.Dispose();if([IO.File]::Exists($task.StopPath)){[IO.File]::Delete($task.StopPath)};$Ui.AccountFormTask=$null;Set-LauncherUiProperty $Ui.AccountForm Text 'Fill Create Account Form'}
+}
+function Get-LauncherAccountFormFunctionNames {return @('ConvertTo-NativeArgument','Enter-LauncherAdbInterval','Get-LauncherAccountFormCore','Get-LauncherAccountFormFunctionNames','Get-UniversalAdbInterval','Initialize-LauncherAdbInterval','Invoke-LauncherAccountFormOne','Invoke-LauncherFillAccountForms','Invoke-NoRootNative','Protect-DiskBackupDirectory','Test-FlowStopRequested')}
+function Invoke-LauncherFillAccountForms {
     param($Settings)
     $Config=$Settings;$InstanceIndex=-1
     $excluded=[Collections.Generic.HashSet[int]]::new()
     foreach($entry in @($Settings.ExcludedLdPlayerIds)){
         foreach($value in ([string]$entry -split ',')){
             if(-not $value.Trim()){continue};$excludedId=0
-            if(-not [int]::TryParse($value.Trim(),[ref]$excludedId) -or $excludedId -lt 0){throw 'Check ExcludedLdPlayerIds before typing random text.'}
+            if(-not [int]::TryParse($value.Trim(),[ref]$excludedId) -or $excludedId -lt 0){throw 'Check ExcludedLdPlayerIds before filling account forms.'}
             $null=$excluded.Add($excludedId)
         }
     }
-    $sent=[Collections.Generic.List[int]]::new();$failed=[Collections.Generic.List[int]]::new();$used=[Collections.Generic.HashSet[string]]::new();$cancelled=$false
+    $results=[Collections.Generic.List[object]]::new();$failed=[Collections.Generic.List[int]]::new();$cancelled=$false
     $listing=Invoke-NoRootNative @('list2') ([int]$Config.CommandTimeout)
     if(-not $listing.Success){throw 'Could not read the running emulator list.'}
     $ids=[Collections.Generic.HashSet[int]]::new();$validRows=0
@@ -1066,49 +1066,59 @@ function Invoke-LauncherTypeRandomText {
         if(-not $excluded.Contains($id) -and ($uiPid -gt 0 -or $vmPid -gt 0 -or $fields[4] -eq '1')){$null=$ids.Add($id)}
     }
     if(-not $validRows){throw 'LDPlayer returned no usable emulator records.'}
-    if(-not $ids.Count){return @{Sent=@();Failed=@();Cancelled=$false;Total=0}}
-    if(Test-FlowStopRequested){return @{Sent=@();Failed=@();Cancelled=$true;Total=$ids.Count}}
+    if(-not $ids.Count){return @{Completed=0;Skipped=0;Failed=@();Cancelled=$false;Total=0}}
+    if(Test-FlowStopRequested){return @{Completed=0;Skipped=0;Failed=@();Cancelled=$true;Total=$ids.Count}}
+    $core=Get-LauncherAccountFormCore
+    [IO.Directory]::CreateDirectory($Settings.AccountFormDirectory)|Out-Null;Protect-DiskBackupDirectory $Settings.AccountFormDirectory
     $state=[Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
-    foreach($name in (Get-LauncherRandomTextFunctionNames)){$state.Commands.Add([Management.Automation.Runspaces.SessionStateFunctionEntry]::new($name,(Get-Command $name -CommandType Function).Definition))}
+    foreach($name in (Get-LauncherAccountFormFunctionNames)){$state.Commands.Add([Management.Automation.Runspaces.SessionStateFunctionEntry]::new($name,(Get-Command $name -CommandType Function).Definition))}
     $pool=[Management.Automation.Runspaces.RunspaceFactory]::CreateRunspacePool(1,$ids.Count,$state,$Host)
     $gate=[Threading.ManualResetEventSlim]::new($false);$tasks=[Collections.Generic.List[object]]::new()
     try{
         $pool.Open()
         foreach($id in @($ids|Sort-Object)){
             if(Test-FlowStopRequested){$cancelled=$true;break}
-            do{$value=New-LauncherRandomText}while(-not $used.Add($value))
             $worker=[Management.Automation.PowerShell]::Create();$worker.RunspacePool=$pool
             try{
-                $null=$worker.AddScript('param($Settings,$Id,$Value,$Gate) $ErrorActionPreference="Stop";Invoke-LauncherRandomTextOne $Settings $Id $Value $Gate').AddArgument($Settings).AddArgument($id).AddArgument($value).AddArgument($gate)
-                $handle=$worker.BeginInvoke();$tasks.Add(@{Worker=$worker;Handle=$handle;Id=$id;Done=$false})
+                $directory=Join-Path $Settings.AccountFormDirectory ([string]$id)
+                $null=$worker.AddScript('param($Settings,$Id,$Directory,$Core,$Gate) $ErrorActionPreference="Stop";Invoke-LauncherAccountFormOne $Settings $Id $Directory $Core $Gate').AddArgument($Settings).AddArgument($id).AddArgument($directory).AddArgument($core).AddArgument($gate)
+                $handle=$worker.BeginInvoke();$tasks.Add(@{Worker=$worker;Handle=$handle;Id=$id;Done=$false;InfoRead=0})
             }catch{$worker.Dispose();$failed.Add($id)}
         }
         $gate.Set()
         while(@($tasks|Where-Object{-not $_.Done}).Count){
             if(Test-FlowStopRequested){$cancelled=$true}
             foreach($task in $tasks){
+                while($task.InfoRead -lt $task.Worker.Streams.Information.Count){Write-Host ([string]$task.Worker.Streams.Information[$task.InfoRead].MessageData);$task.InfoRead++}
                 if($task.Done -or -not $task.Handle.IsCompleted){continue}
                 try{
                     $output=@($task.Worker.EndInvoke($task.Handle));$result=$output[-1]
-                    if($result.Cancelled){$cancelled=$true}elseif($result.Sent){$sent.Add($task.Id)}else{$failed.Add($task.Id)}
+                    if(-not $result){throw 'Form worker returned no result.'};$results.Add($result)
+                    if($result.Cancelled){$cancelled=$true}elseif($result.Failed){$failed.Add($task.Id)}
                 }catch{$failed.Add($task.Id)}
-                finally{$task.Done=$true;$task.Worker.Dispose()}
+                finally{$task.Done=$true}
             }
             if(@($tasks|Where-Object{-not $_.Done}).Count){Start-Sleep -Milliseconds 50}
         }
     }finally{
         $gate.Set()
-        foreach($task in $tasks){if(-not $task.Done){try{$task.Worker.Stop()}finally{$task.Worker.Dispose()}}}
+        foreach($task in $tasks){if(-not $task.Done){$task.Worker.Stop()};$task.Worker.Dispose()}
         $pool.Close();$pool.Dispose();$gate.Dispose()
     }
-    return @{Sent=@($sent|Sort-Object);Failed=@($failed|Sort-Object);Cancelled=$cancelled;Total=$ids.Count}
+    $completed=0;$skipped=0;foreach($result in $results){$completed+=[int]$result.Completed;$skipped+=[int]$result.Skipped}
+    return @{Completed=$completed;Skipped=$skipped;Failed=@($failed|Sort-Object);Cancelled=$cancelled;Total=$ids.Count;Directory=$Settings.AccountFormDirectory}
 }
-function Close-LauncherUiRandomText {
-    $task=$Ui.RandomTextTask
-    if($task){Stop-LauncherUiRandomText;try{$task.Worker.Stop()}finally{$task.Worker.Dispose();if([IO.File]::Exists($task.StopPath)){[IO.File]::Delete($task.StopPath)};$Ui.RandomTextTask=$null}}
-    if($Ui.RandomTextTip){$Ui.RandomTextTip.Dispose()}
+function Initialize-LauncherAccountFormControl {
+    if($Ui.AccountForm){return}
+    $button=New-Object LauncherDarkButton;$button.Text='Fill Create Account Form';$button.Size=[Drawing.Size]::new(195,30);$button.AccessibleName='Fill Create Account Form in visible apps on running non-excluded emulators';$Ui.AccountForm=$button
+    $button.Add_Click({try{Start-LauncherUiAccountForm}catch{Add-LauncherUiLog ('Account form: '+$_.Exception.GetBaseException().Message+"`r`n")}})
+    $tip=[Windows.Forms.ToolTip]::new();$tip.SetToolTip($button,'Fill and verify a birthday and generated username in already-visible game-app Create Account entries. Runs emulators in parallel, skips excluded IDs, and stops before account submission. Stop automation first.');$Ui.AccountFormTip=$tip
 }
-function Get-LauncherRandomTextFunctionNames {return @('ConvertTo-NativeArgument','Enter-LauncherAdbInterval','Get-LauncherRandomTextFunctionNames','Get-UniversalAdbInterval','Initialize-LauncherAdbInterval','Invoke-LauncherRandomTextOne','Invoke-LauncherTypeRandomText','Invoke-NoRootNative','New-LauncherRandomText','Test-FlowStopRequested')}
+function Close-LauncherUiAccountForm {
+    $task=$Ui.AccountFormTask
+    if($task){Stop-LauncherUiAccountForm;try{$task.Worker.Stop()}finally{$task.Worker.Dispose();if([IO.File]::Exists($task.StopPath)){[IO.File]::Delete($task.StopPath)};$Ui.AccountFormTask=$null}}
+    if($Ui.AccountFormTip){$Ui.AccountFormTip.Dispose()}
+}
 function Request-HybridMonitorSetup {
     param([string]$Reason)
     $script:PoolSetupReason=$Reason
@@ -1516,7 +1526,7 @@ function New-LauncherPiaConnectionTimeout {
 function Arrange-LauncherCompactToolbar {
     Initialize-LauncherArrangeControl
     Initialize-LauncherCloseEmulatorsControl
-    Initialize-LauncherRandomTextControl
+    Initialize-LauncherAccountFormControl
     Initialize-LauncherPiaCaptureToggle
     $toolbar=$Ui.Toolbar
     if(-not $toolbar){return}
@@ -1529,7 +1539,7 @@ function Arrange-LauncherCompactToolbar {
     }
     $plan=@(
         @{Row=0;Name='Start';Width=72},@{Row=0;Name='Stop';Width=64},@{Row=0;Name='ServerGroup';Width=135},@{Row=0;Name='PiaGroupBox';Width=258},@{Row=0;Name='LaunchMode';Width=136},@{Row=0;Name='PiaCaptureCurrent';Width=220},
-        @{Row=1;Name='Save';Width=110},@{Row=1;Name='Reload';Width=75},@{Row=1;Name='ArrangeBox';Width=196},@{Row=1;Name='RandomText';Width=148},@{Row=1;Name='ExportData';Width=120},@{Row=1;Name='ImportData';Width=120},
+        @{Row=1;Name='Save';Width=110},@{Row=1;Name='Reload';Width=75},@{Row=1;Name='ArrangeBox';Width=196},@{Row=1;Name='AccountForm';Width=195},@{Row=1;Name='ExportData';Width=120},@{Row=1;Name='ImportData';Width=120},
         @{Row=2;Name='Reset';Width=134},@{Row=2;Name='ReplaceSd';Width=150},@{Row=2;Name='StopClose';Width=178},@{Row=2;Name='CloseEmulators';Width=126},@{Row=2;Name='ForceClose';Width=158}
     )
     foreach($item in $plan){
@@ -2454,7 +2464,7 @@ function Assert-LauncherSdClosed {
     try{Assert-AllBackupEmulatorsClosed $Settings}catch{throw 'Close all LDPlayer instances and their background processes before replacing SD disks, including LDPlayer 0.'}
 }
 function Start-LauncherUiSdReplacement {
-    if($Ui.RandomTextTask){throw 'Wait for random typing to finish or cancel it first.'}
+    if($Ui.AccountFormTask){throw 'Wait for account form filling to finish or cancel it first.'}
 
     if($Ui.SdTask){[IO.File]::WriteAllText($Ui.SdTask.StopPath,'stop');Set-LauncherUiProperty $Ui.ReplaceSd Text 'Cancelling SD copy...';return}
     if(($Ui.Process -and -not $Ui.Process.HasExited) -or (Test-LauncherRunning $Ui.Directory) -or $Ui.ExportTask -or $Ui.ImportTask -or $Ui.ArrangeTask -or $Ui.ForceClosePending -or $Ui.ForceCloseTask){throw 'Stop the tool and wait for other operations before replacing SD disks.'}
@@ -3412,7 +3422,7 @@ function Get-UniversalAdbInterval {
     return $seconds
 }
 function Start-LauncherUiAppDataExport {
-    if($Ui.RandomTextTask){throw 'Wait for random typing to finish or cancel it first.'}
+    if($Ui.AccountFormTask){throw 'Wait for account form filling to finish or cancel it first.'}
 
     if($Ui.SdTask){throw 'Wait for SD replacement to finish or cancel it first.'}
 
@@ -3804,7 +3814,7 @@ function Assert-LauncherImportEmulatorsClosed {
     Assert-LauncherAppDataInstancesClosed $Settings 'importing app data'
 }
 function Start-LauncherUiAppDataImport {
-    if($Ui.RandomTextTask){throw 'Wait for random typing to finish or cancel it first.'}
+    if($Ui.AccountFormTask){throw 'Wait for account form filling to finish or cancel it first.'}
 
     if($Ui.SdTask){throw 'Wait for SD replacement to finish or cancel it first.'}
 
@@ -9503,7 +9513,7 @@ function Invoke-LauncherCloseRunningInstances {
 function Start-LauncherUiStopAndClose {
     param([switch]$WithoutApps)
 
-    Stop-LauncherUiRandomText
+    Stop-LauncherUiAccountForm
     if($Ui.SdTask){throw 'Wait for SD replacement to finish or cancel it first.'}
 
     if($Ui.ExportTask -or $Ui.ImportTask){throw 'Wait for app-data export/import to finish or cancel it first.'}
@@ -9527,7 +9537,7 @@ function Confirm-LauncherUiForceClose {
     $answer=[Windows.Forms.MessageBox]::Show($Ui.Form,$message,'Force close LDPlayer',[Windows.Forms.MessageBoxButtons]::YesNo,[Windows.Forms.MessageBoxIcon]::Warning,[Windows.Forms.MessageBoxDefaultButton]::Button2)
     if($answer -ne [Windows.Forms.DialogResult]::Yes){return}
 
-    Stop-LauncherUiRandomText
+    Stop-LauncherUiAccountForm
     $Ui.CloseInstances=$false;$Ui.CloseWithoutApps=$false;$Ui.ForceClosePending=$true
     try{
         Stop-LauncherUiRun
@@ -9543,7 +9553,7 @@ function Complete-LauncherUiForceClose {
     $label=if($withoutApps){'Close emulators'}elseif($graceful){'Stop and close'}else{'Force close'}
     $idleText=if($withoutApps){'Close emulators'}elseif($graceful){'Stop and close instances'}else{'Force close LDPlayer'}
     if($Ui.ForceClosePending -and -not $Ui.ForceCloseTask){
-        if(($Ui.Process -and -not $Ui.Process.HasExited) -or (Test-LauncherRunning $Ui.Directory) -or $Ui.ArrangeTask -or $Ui.RandomTextTask){return}
+        if(($Ui.Process -and -not $Ui.Process.HasExited) -or (Test-LauncherRunning $Ui.Directory) -or $Ui.ArrangeTask -or $Ui.AccountFormTask){return}
         $worker=[Management.Automation.PowerShell]::Create()
         try{
             $names=@(Get-LauncherCloseTaskFunctionNames)
@@ -10251,7 +10261,7 @@ function Invoke-LauncherGeneralReset {
 }
 
 function Confirm-LauncherUiReset {
-    if($Ui.RandomTextTask){throw 'Wait for random typing to finish or cancel it first.'}
+    if($Ui.AccountFormTask){throw 'Wait for account form filling to finish or cancel it first.'}
 
     if($Ui.SdTask){throw 'Wait for SD replacement to finish or cancel it first.'}
     if($Ui.ExportTask -or $Ui.ImportTask){throw 'Wait for app-data export/import to finish or cancel it first.'}
@@ -10335,7 +10345,7 @@ function New-LauncherWorkerStartInfo {
 
 function Start-LauncherUiRun {
     param([ValidateSet('Run','Reset')][string]$Operation='Run')
-    if($Ui.RandomTextTask){throw 'Wait for random typing to finish or cancel it first.'}
+    if($Ui.AccountFormTask){throw 'Wait for account form filling to finish or cancel it first.'}
 
     if($Ui.SdTask){throw 'Wait for SD replacement to finish or cancel it first.'}
 
@@ -10436,7 +10446,7 @@ function Update-LauncherUiWorkerStatus {
 }
 
 function Update-LauncherUi {
-    Complete-LauncherUiRandomText
+    Complete-LauncherUiAccountForm
 
     Complete-LauncherUiWindowArrangement
     Complete-LauncherUiForceClose
@@ -10520,10 +10530,10 @@ function Update-LauncherUi {
     Update-LauncherUiAppDataExport
 
     Update-LauncherUiSdReplacement
-    Set-LauncherUiProperty $Ui.RandomText Enabled (-not ($Ui.ForceClosePending -or $Ui.ForceCloseTask -or $Ui.ExportTask -or $Ui.ImportTask -or $Ui.SdTask -or $resetBusy))
-    if($Ui.RandomTextTask){foreach($name in @('Start','Reset','ExportData','ImportData','ReplaceSd')){Set-LauncherUiProperty $Ui[$name] Enabled $false}}
+    Set-LauncherUiProperty $Ui.AccountForm Enabled ([bool]($Ui.AccountFormTask -or (-not $busy -and -not $Ui.ForceClosePending -and -not $Ui.ForceCloseTask -and -not $Ui.ExportTask -and -not $Ui.ImportTask -and -not $Ui.SdTask -and -not $resetBusy)))
+    if($Ui.AccountFormTask){foreach($name in @('Start','Reset','ExportData','ImportData','ReplaceSd')){Set-LauncherUiProperty $Ui[$name] Enabled $false}}
     Update-LauncherPiaCaptureToggle
-    Set-LauncherUiProperty $Ui.PiaCaptureCurrent Enabled ([bool](-not $busy -and -not $forceBusy -and -not $Ui.RandomTextTask -and -not $Ui.ExportTask -and -not $Ui.ImportTask -and -not $Ui.SdTask))
+    Set-LauncherUiProperty $Ui.PiaCaptureCurrent Enabled ([bool](-not $busy -and -not $forceBusy -and -not $Ui.AccountFormTask -and -not $Ui.ExportTask -and -not $Ui.ImportTask -and -not $Ui.SdTask))
 }
 
 function Initialize-LauncherDarkControls {
@@ -10760,7 +10770,7 @@ function Show-LauncherUi {
         Read-LauncherUiSettings;Read-LauncherUiAccounts;Update-LauncherUi;$timer.Start()
         $null=$form.ShowDialog()
     }finally{
-        Close-LauncherUiRandomText
+        Close-LauncherUiAccountForm
         if($Ui.ResetCount){$Ui.ResetCount.Dispose()};if($Ui.BatchInventoryTask){$Ui.BatchInventoryTask.Worker.Stop();$Ui.BatchInventoryTask.Worker.Dispose();$Ui.BatchInventoryTask=$null};$timer.Stop();$timer.Dispose();if($Ui.CloseEmulatorsTip){$Ui.CloseEmulatorsTip.Dispose()};if($Ui.ArrangeTip){$Ui.ArrangeTip.Dispose()};if($Ui.EndpointTip){$Ui.EndpointTip.Dispose()};$form.Dispose()
         if($Ui.ArrangeTask){$Ui.ArrangeTask.Worker.Stop();$Ui.ArrangeTask.Worker.Dispose()}
         if($Ui.ForceCloseTask){$Ui.ForceCloseTask.Worker.Stop();$Ui.ForceCloseTask.Worker.Dispose()}
