@@ -21,7 +21,131 @@ powershell.exe -NoProfile -STA -NonInteractive %flowWindow% -Command "$content =
 set "flowExit=%ERRORLEVEL%"
 if not "%flowExit%"=="0" pause
 exit /b %flowExit%
-:LAUNCHER_POWERSHELLfunction Test-LauncherNativeBackup {
+:LAUNCHER_POWERSHELLfunction Update-LauncherPiaCaptureToggle {
+    if(-not $Ui.PiaCaptureCurrent -or [datetime]::UtcNow -lt $Ui.PiaCaptureRefreshAt){return}
+    $Ui.LoadingPiaCapture=$true
+    try{
+        $settings=@{ConfigFilePath=$Ui.ConfigPath};$count=@(Get-LauncherPiaCaptureRequests $settings).Count
+        $Ui.PiaCaptureCurrent.Checked=($count -gt 0)
+        $Ui.PiaCaptureCurrent.Text=if($count){'Save current VPN ('+$count+' pending)'}else{'Save current VPN location'}
+        $Ui.PiaCaptureError=$null
+    }catch{$message=$_.Exception.GetBaseException().Message;if($Ui.PiaCaptureError -cne $message){Add-LauncherUiLog ($message+"`r`n");$Ui.PiaCaptureError=$message}}
+    finally{$Ui.LoadingPiaCapture=$false;$Ui.PiaCaptureRefreshAt=[datetime]::UtcNow.AddSeconds(3)}
+}
+function Get-LauncherPiaCaptureRequests {
+    param($Settings=$Config)
+    $directory=[IO.Path]::GetDirectoryName((Get-LauncherPiaCapturePath $Settings 0))
+    if(-not [IO.Directory]::Exists($directory)){return @()}
+    foreach($file in @(Get-ChildItem -LiteralPath $directory -Filter '*.json' -File)){
+        $id=0;if($file.BaseName -cnotmatch '^(?:0|[1-9][0-9]*)$' -or -not [int]::TryParse($file.BaseName,[ref]$id)){throw 'An invalid save-current-VPN flag was kept for inspection.'}
+        Read-LauncherPiaCaptureRequest $Settings $id
+    }
+}
+function Invoke-LauncherCaptureCurrentPia {
+    param($Request)
+    Assert-PoolSetupTurn
+    try{
+        $cache=Read-LauncherPiaGroups $Config
+        if(-not $cache){throw 'Refresh the PIA country list before saving the connected location.'}
+        $catalog=@($cache.Groups|ForEach-Object{$_.Locations})
+        if(-not (Test-LauncherPiaSavedVpnConnected)){throw 'No connected VPN was found. Connect PIA, then retry; the save flag remains pending.'}
+        Open-LauncherPia
+        $deadline=(Get-LauncherVpnTime).AddSeconds([int]$Config.PiaProtectedTimeout)
+        $null=Wait-LauncherPiaColor {param($screen)(Get-LauncherPiaColor $screen) -ceq 'Green'} $deadline 'waiting for the current VPN to be connected'
+        Initialize-LauncherPiaReader
+        $location=Get-LauncherPiaCurrentLocation (Get-LauncherPiaUi ((Get-LauncherVpnTime).AddSeconds([int]$Config.CommandTimeout))) $catalog
+        if(-not (Test-LauncherPiaInternet)){throw 'The current VPN failed its Google ping check. Its save flag remains pending.'}
+        $ip=Get-LauncherPiaPublicIp
+        $confirmed=Get-LauncherPiaCurrentLocation (Get-LauncherPiaUi ((Get-LauncherVpnTime).AddSeconds([int]$Config.CommandTimeout))) $catalog
+        $color=Get-LauncherPiaVisualUi ((Get-LauncherVpnTime).AddSeconds([int]$Config.CommandTimeout))
+        if($confirmed.Id -cne $location.Id -or (Get-LauncherPiaColor $color) -cne 'Green'){throw 'PIA changed location or disconnected during capture. Its save flag remains pending.'}
+        $script:PiaSelectedLocationId=[string]$location.Id;$Config.PiaAllLocations=$catalog
+        if(-not (Save-LauncherPiaSuccessfulAssignment $location.Name $ip -CaptureToken ([string]$Request.Token))){throw 'The current VPN location or public IP is assigned to another emulator. Its save flag remains pending.'}
+        $script:VpnVerifiedBoot=$script:AppDataBootIdentity;$script:PiaVerifiedGroup=$Config.PiaServerGroup;$script:VpnConnectionFailureCount=0
+        Write-FlowStatus ('Current VPN saved: '+$location.Name+'.') -Key PiaCaptureCurrent -Emulator
+        Hide-LauncherPia
+    }catch [System.Management.Automation.PipelineStoppedException]{throw}
+    catch [OperationCanceledException]{throw}
+    catch{
+        Write-FlowStatus ('Save current VPN pending: '+$_.Exception.GetBaseException().Message) -Key PiaCaptureCurrent -Emulator
+        $waiting=[OperationCanceledException]::new('Waiting to save the current connected VPN location.');$waiting.Data['PoolNeedsSetup']=$true;throw $waiting
+    }
+}
+function Get-LauncherPiaCurrentLocation {
+    param([xml]$Screen,$Catalog)
+    $pickers=@($Screen.SelectNodes('//node')|Where-Object{
+        $_.GetAttribute('resource-id').EndsWith(':ConnectionScreen:VpnLocationPicker') -and $_.GetAttribute('package') -ceq 'com.privateinternetaccess.android' -and $_.GetAttribute('visible') -ceq 'true'
+    })
+    if($pickers.Count -ne 1){throw 'The PIA main-screen location selector is not readable yet.'}
+    $texts=@(foreach($node in @($pickers[0])+@($pickers[0].SelectNodes('.//node'))){
+        if($node.GetAttribute('package') -ceq 'com.privateinternetaccess.android' -and $node.GetAttribute('visible') -ceq 'true'){
+            foreach($field in @('text','content-desc')){$value=$node.GetAttribute($field).Trim();if($value){$value}}
+        }
+    })
+    $matches=@($Catalog|Where-Object{$texts -ccontains [string]$_.Name}|Sort-Object Id -Unique)
+    if($matches.Count -ne 1){throw 'The current PIA location does not uniquely match the cached server list. Its flag was kept.'}
+    return $matches[0]
+}
+function Set-LauncherPiaCaptureRequests {
+    param($Settings,[bool]$Enabled)
+    $directory=Get-LauncherConfigRoot $Settings.ConfigFilePath;$paths=Get-LauncherRunPaths $directory
+    $mutex=[Threading.Mutex]::new($false,$paths.MutexName);$held=$false;$assignmentLock=$null
+    try{
+        try{$held=$mutex.WaitOne(0)}catch [Threading.AbandonedMutexException]{$held=$true}
+        if(-not $held){throw 'Stop the tool before changing save-current-VPN flags.'}
+        $assignmentLock=Enter-LauncherPiaAssignmentLock $Settings
+        if(-not $Enabled){
+            $pending=@(Get-LauncherPiaCaptureRequests $Settings)
+            foreach($record in $pending){[IO.File]::Delete((Get-LauncherPiaCapturePath $Settings ([int]$record.EmulatorId)))}
+            return 0
+        }
+        $excluded=@(foreach($entry in @($Settings.ExcludedLdPlayerIds)){foreach($part in ([string]$entry -split ',')){if($part.Trim()){$id=0;if(-not [int]::TryParse($part.Trim(),[ref]$id) -or $id -lt 0){throw 'Check ExcludedLdPlayerIds.'};$id}}})
+        $inventory=Get-BootInventory $Settings
+        $ids=@($inventory.Keys|Where-Object{$excluded -notcontains [int]$_}|ForEach-Object{[int]$_}|Sort-Object)
+        if(-not $ids.Count){throw 'No non-excluded emulator is available to save its current VPN location.'}
+        foreach($id in $ids){
+            if(Read-LauncherPiaCaptureRequest $Settings $id){continue}
+            $path=Get-LauncherPiaCapturePath $Settings $id;[IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($path))|Out-Null
+            Write-TemplateStageManifest $path @{Version=1;EmulatorId=$id;Token=[guid]::NewGuid().ToString('N');CreatedUtc=[datetime]::UtcNow.ToString('o')}
+            $null=Read-LauncherPiaCaptureRequest $Settings $id
+        }
+        return $ids.Count
+    }finally{if($assignmentLock){$assignmentLock.ReleaseMutex();$assignmentLock.Dispose()};if($held){$mutex.ReleaseMutex()};$mutex.Dispose()}
+}
+function Read-LauncherPiaCaptureRequest {
+    param($Settings=$Config,[int]$Id=$InstanceIndex)
+    $path=Get-LauncherPiaCapturePath $Settings $Id
+    if(-not [IO.File]::Exists($path)){return $null}
+    try{
+        if(([IO.FileInfo]$path).Length -gt 4096){throw 'Oversized flag.'}
+        $record=ConvertFrom-Json ([IO.File]::ReadAllText($path))
+        if($record.Version -ne 1 -or $record.EmulatorId -ne $Id -or $record.Token -cnotmatch '^[a-f0-9]{32}$'){throw 'Invalid flag.'}
+        return $record
+    }catch{throw "LDPlayer $Id has an invalid save-current-VPN flag. It was kept for inspection."}
+}
+function Initialize-LauncherPiaCaptureToggle {
+    if($Ui.PiaCaptureCurrent){return}
+    $control=[Windows.Forms.CheckBox]::new();$control.Text='Save current VPN location';$control.ForeColor=[Drawing.Color]::FromArgb(215,225,238);$control.AutoSize=$false;$control.Size=[Drawing.Size]::new(220,30);$control.AccessibleName='Save each emulator current connected VPN as its assigned location';$Ui.PiaCaptureCurrent=$control
+    $control.Add_CheckedChanged({
+        if($Ui.LoadingPiaCapture){return}
+        try{
+            if((Test-LauncherRunning $Ui.Directory) -or $Ui.ForceClosePending -or $Ui.ForceCloseTask -or $Ui.ExportTask -or $Ui.ImportTask -or $Ui.SdTask -or $Ui.RandomTextTask){throw 'Stop the tool and wait for the current operation before changing VPN capture flags.'}
+            $settings=Get-LauncherRuntimeSettings $Ui.ConfigPath;$settings.ConfigFilePath=$Ui.ConfigPath
+            $values=Read-LauncherUiConfig $Ui.ConfigPath;$settings.ExcludedLdPlayerIds=$values.ExcludedLdPlayerIds
+            $count=Set-LauncherPiaCaptureRequests $settings ([bool]$Ui.PiaCaptureCurrent.Checked)
+            Add-LauncherUiLog ($(if($Ui.PiaCaptureCurrent.Checked){"Save current VPN queued for $count non-excluded emulator(s). Start the tool to capture them; flags remain until verified."}else{'Pending save-current-VPN flags cancelled. Assigned locations were kept.'})+"`r`n")
+        }catch{
+            $message=$_.Exception.GetBaseException().Message;Add-LauncherUiLog ($message+"`r`n");Show-LauncherAppDataNotice $message 'Save current VPN' -Failure
+        }
+        $Ui.PiaCaptureRefreshAt=[datetime]::MinValue;Update-LauncherPiaCaptureToggle
+    })
+}
+function Get-LauncherPiaCapturePath {
+    param($Settings=$Config,[int]$Id=$InstanceIndex)
+    if($Id -lt 0){throw 'Invalid emulator ID for VPN capture.'}
+    return (Join-Path (Get-DiskBackupRoot $Settings) ('vpn-assignments/capture-current/'+$Id+'.json'))
+}
+function Test-LauncherNativeBackup {
     param($Backup)
     return ($Backup -and $Backup.Manifest.Kind -ceq 'NativeInstanceBackup' -and [int]$Backup.Manifest.Version -eq 5)
 }
@@ -717,7 +841,7 @@ function Read-LauncherPiaReconnect {
     }catch{throw "Pending VPN reconnect for LDPlayer $Id is invalid. The file was kept."}
 }
 function Save-LauncherPiaSuccessfulAssignment {
-    param([string]$LocationName,[string]$PublicIp)
+    param([string]$LocationName,[string]$PublicIp,[string]$CaptureToken)
     $PublicIp=ConvertTo-LauncherPiaPublicIp $PublicIp
     $catalog=if($Config.PiaAllLocations){$Config.PiaAllLocations}else{$Config.PiaLocations}
     $location=@($catalog|Where-Object{$_.Name -ceq $LocationName -and (-not $script:PiaSelectedLocationId -or $_.Id -ceq $script:PiaSelectedLocationId)})
@@ -729,17 +853,19 @@ function Save-LauncherPiaSuccessfulAssignment {
     if(-not $owner -or $owner.ProcessId -le 0 -or $owner.ProcessId -ne $script:AppDataBootIdentity){throw [TimeoutException]::new('The emulator restarted before its VPN connection could be saved.')}
     $mutex=Enter-LauncherPiaAssignmentLock
     try{
+        $capture=if($CaptureToken){Read-LauncherPiaCaptureRequest}else{$null}
+        if($CaptureToken -and (-not $capture -or $capture.Token -cne $CaptureToken)){throw 'The save-current-VPN flag changed. The assignment was kept.'}
         $saved=Read-LauncherPiaAssignment
-        if($saved -and $saved.LocationId -cne $location[0].Id){throw 'The current PIA connection does not match the saved assignment. The assignment was kept.'}
+        if($saved -and $saved.LocationId -cne $location[0].Id -and -not $capture){throw 'The current PIA connection does not match the saved assignment. The assignment was kept.'}
         $all=@(Get-LauncherPiaSavedAssignments)
         if(@($all|Where-Object{$_.EmulatorId -ne $InstanceIndex -and $_.PublicIp -ceq $PublicIp}).Count){return $false}
-        if(-not $saved -and @($all|Where-Object{$_.EmulatorId -ne $InstanceIndex -and $_.LocationId -ceq $location[0].Id}).Count){return $false}
+        if(@($all|Where-Object{$_.EmulatorId -ne $InstanceIndex -and $_.LocationId -ceq $location[0].Id}).Count){return $false}
         $claimPath=Get-LauncherPiaLocationClaimPath;$claims=@()
         if([IO.File]::Exists($claimPath)){
             $registry=ConvertFrom-Json ([IO.File]::ReadAllText($claimPath));if($registry.Version -ne 1){throw 'PIA reservation metadata is invalid.'}
             $claims=@(foreach($claim in @($registry.Claims)){$row=$inventory[[int]$claim.EmulatorId];if($row -and $row.ProcessId -gt 0 -and @($row.ProcessId,$row.UiProcessId,$row.VmProcessId) -contains [long]$claim.Boot){$claim}})
         }
-        if(@($claims|Where-Object{$_.EmulatorId -ne $InstanceIndex -and $_.PublicIp -ceq $PublicIp}).Count){return $false}
+        if(@($claims|Where-Object{$_.EmulatorId -ne $InstanceIndex -and ($_.PublicIp -ceq $PublicIp -or $_.LocationId -ceq $location[0].Id)}).Count){return $false}
         $claims=@($claims|Where-Object{$_.EmulatorId -ne $InstanceIndex})+@(@{EmulatorId=$InstanceIndex;Boot=$script:AppDataBootIdentity;Country=$country;LocationId=[string]$location[0].Id;LocationName=$LocationName;PublicIp=$PublicIp})
         $null=[IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($claimPath))
         Write-TemplateStageManifest $claimPath @{Version=1;Claims=$claims}
@@ -748,6 +874,7 @@ function Save-LauncherPiaSuccessfulAssignment {
         Write-TemplateStageManifest $path $record
         $confirmed=Read-LauncherPiaAssignment
         if($confirmed.LocationId -cne $record.LocationId -or $confirmed.PublicIp -cne $PublicIp){throw 'The saved VPN assignment did not verify.'}
+        if($capture){[IO.File]::Delete((Get-LauncherPiaCapturePath))}
         return $true
     }finally{$mutex.ReleaseMutex();$mutex.Dispose()}
 }
@@ -992,6 +1119,7 @@ function Complete-HybridHealthySetup {
     param($Record)
     if($Config.LauncherVpnOnly -or (Test-EmulatorPoolReplacementQueued $Record) -or $script:PendingInstanceRestoration -or $script:PendingEmulatorRestore -or $script:AppCrashRestartPending -or $script:AppAttemptReplacementPending -or $script:HybridForceJoinAfterRecovery){return $false}
     if($script:PoolPendingRecovery -and $script:PoolPendingRecovery.EmulatorOnly){return $false}
+    if(Read-LauncherPiaCaptureRequest){return $false}
     $base=$Config
     try{
         $instance=Get-NoRootInstance
@@ -1389,6 +1517,7 @@ function Arrange-LauncherCompactToolbar {
     Initialize-LauncherArrangeControl
     Initialize-LauncherCloseEmulatorsControl
     Initialize-LauncherRandomTextControl
+    Initialize-LauncherPiaCaptureToggle
     $toolbar=$Ui.Toolbar
     if(-not $toolbar){return}
 
@@ -1399,7 +1528,7 @@ function Arrange-LauncherCompactToolbar {
         $toolbar.Controls.Add($row);$rows+=,$row
     }
     $plan=@(
-        @{Row=0;Name='Start';Width=72},@{Row=0;Name='Stop';Width=64},@{Row=0;Name='ServerGroup';Width=135},@{Row=0;Name='PiaGroupBox';Width=258},@{Row=0;Name='LaunchMode';Width=136},
+        @{Row=0;Name='Start';Width=72},@{Row=0;Name='Stop';Width=64},@{Row=0;Name='ServerGroup';Width=135},@{Row=0;Name='PiaGroupBox';Width=258},@{Row=0;Name='LaunchMode';Width=136},@{Row=0;Name='PiaCaptureCurrent';Width=220},
         @{Row=1;Name='Save';Width=110},@{Row=1;Name='Reload';Width=75},@{Row=1;Name='ArrangeBox';Width=196},@{Row=1;Name='RandomText';Width=148},@{Row=1;Name='ExportData';Width=120},@{Row=1;Name='ImportData';Width=120},
         @{Row=2;Name='Reset';Width=134},@{Row=2;Name='ReplaceSd';Width=150},@{Row=2;Name='StopClose';Width=178},@{Row=2;Name='CloseEmulators';Width=126},@{Row=2;Name='ForceClose';Width=158}
     )
@@ -6880,6 +7009,8 @@ function Wait-FlowPause {
 function Ensure-SessionVpn {
     param([switch]$Force)
     Assert-PoolSetupTurn
+    $capture=Read-LauncherPiaCaptureRequest
+    if($capture){Invoke-LauncherCaptureCurrentPia $capture;return}
     $null=Get-LauncherPiaAvailableLocations $Config
     $reconnect=Read-LauncherPiaReconnect
     if(-not $reconnect -and -not $Force -and $script:VpnVerifiedBoot -eq $script:AppDataBootIdentity -and $script:AppDataBootIdentity -gt 0 -and $script:PiaVerifiedGroup -ceq $Config.PiaServerGroup){return}
@@ -8702,6 +8833,7 @@ function Invoke-PoolInstanceTurn {
     $InstanceIndex=[int]$Record.Id;$UiDumpPath='/sdcard/launcher-flow.xml'
     $LaunchStateFile=$Settings.PoolLaunchStateFile;$LaunchMutexName=$Settings.PoolLaunchMutexName
     try{
+        if($Role -eq 'Monitor' -and (Read-LauncherPiaCaptureRequest)){Request-HybridMonitorSetup 'Saving the current connected VPN location is pending.'}
         if($Role -eq 'Setup'){
             if(Complete-HybridHealthySetup $Record){return 'Monitoring'}
             Enter-EmulatorLoadingSlot
@@ -10390,6 +10522,8 @@ function Update-LauncherUi {
     Update-LauncherUiSdReplacement
     Set-LauncherUiProperty $Ui.RandomText Enabled (-not ($Ui.ForceClosePending -or $Ui.ForceCloseTask -or $Ui.ExportTask -or $Ui.ImportTask -or $Ui.SdTask -or $resetBusy))
     if($Ui.RandomTextTask){foreach($name in @('Start','Reset','ExportData','ImportData','ReplaceSd')){Set-LauncherUiProperty $Ui[$name] Enabled $false}}
+    Update-LauncherPiaCaptureToggle
+    Set-LauncherUiProperty $Ui.PiaCaptureCurrent Enabled ([bool](-not $busy -and -not $forceBusy -and -not $Ui.RandomTextTask -and -not $Ui.ExportTask -and -not $Ui.ImportTask -and -not $Ui.SdTask))
 }
 
 function Initialize-LauncherDarkControls {
