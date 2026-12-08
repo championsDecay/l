@@ -149,6 +149,10 @@ function Test-LauncherNativeBackup {
     param($Backup)
     return ($Backup -and $Backup.Manifest.Kind -ceq 'NativeInstanceBackup' -and [int]$Backup.Manifest.Version -eq 5)
 }
+function Get-LauncherLegacySessionBackupBytes {
+    param($Entry)
+    $size=0L;foreach($app in $Entry.Manifest.Apps.PSObject.Properties){foreach($file in @(Get-LauncherSessionBackupFilePlan $Entry $app.Name|Where-Object Kind -eq 'File')){$size+=$file.Length}};return $size
+}
 function Invoke-LauncherNativeArchiveCommand {
     param($Settings,[ValidateSet('backup','restore')][string]$Action,[int]$Id,[string]$Archive,[string]$Work,[string]$StopPath)
     if($Id -lt 0 -or ($Action -eq 'restore' -and $Id -le 0)){throw 'Invalid native instance operation ID.'}
@@ -217,6 +221,12 @@ function Get-LauncherIdentityCacheRoot {
     param($Settings)
     $root=if($Settings.RestoreStateDirectory){$Settings.RestoreStateDirectory}else{Join-Path (Get-LauncherConfigRoot $Settings.ConfigFilePath) 'restore'}
     return (Join-Path $root 'template0-cache')
+}
+function Close-LauncherBackupInstance {
+    param($Settings,[int]$Id)
+    if($Id -le 0 -or $Settings.ExcludedLdPlayerIds -contains $Id){throw 'The backup target is excluded or invalid.'}
+    Close-InstanceForRestoration -OldId $Id -Settings $Settings
+    Assert-LauncherBackupInstanceClosed $Settings $Id
 }
 function Assert-LauncherNativeArchive {
     param($Settings,[string]$Archive,[string]$Work,[string]$StopPath)
@@ -296,9 +306,16 @@ function Save-LauncherExportSessionBackup {
         Write-Host "LDPlayer $Id : app data saved; confirmed model/image assets excluded, uncertain files kept."
     }finally{if($policy){$policy.Configure('','','')};if($disk){$disk.Dispose()};Assert-LauncherManagedPath $stage $root;if([IO.Directory]::Exists($stage)){[IO.Directory]::Delete($stage,$true)}}
 }
-function Get-LauncherLegacySessionBackupBytes {
-    param($Entry)
-    $size=0L;foreach($app in $Entry.Manifest.Apps.PSObject.Properties){foreach($file in @(Get-LauncherSessionBackupFilePlan $Entry $app.Name|Where-Object Kind -eq 'File')){$size+=$file.Length}};return $size
+function Test-LauncherNativeRestoredAccounts {
+    param($Settings,[string]$Data,$Backup,[string]$Work)
+    Initialize-OfflineDiskNative;$disk=[LauncherOfflineDisk]::new($Data)
+    try{foreach($package in $Settings.GamePackages){
+        $entries=[Collections.Generic.List[LauncherImportEntry]]::new()
+        foreach($file in @($Backup.Manifest.Apps.$package.CoreProof)){$entry=[LauncherImportEntry]::new();$entry.Path='data/'+$package+'/'+$file.RelativePath;$entry.Type='0';$entry.Mode=$file.Mode;$entry.Uid=$file.Uid;$entry.Gid=$file.Gid;$entry.Size=$file.Length;$entry.Hash=$file.Sha256;$entries.Add($entry)}
+        $owners=$disk.ImportOwners($package);$disk.VerifyImported($entries.ToArray(),$package,$owners[0],$owners[1],[string]$Settings.StopFilePath)
+    }}finally{$disk.Dispose()}
+    $accounts=Read-OfflineBackupAccounts $Data $Settings.GamePackages $Work
+    try{foreach($package in $Settings.GamePackages){if(@($accounts[$package].Missing).Count){throw ("Restored $package has missing login/account data.")};foreach($field in @('userId','username','displayName')){if([string]$accounts[$package].Profile[$field] -cne [string]$Backup.Manifest.Apps.$package.Profile.$field){throw "Restored account differs from the saved native backup for $package."}}}}finally{foreach($package in $Settings.GamePackages){$accounts[$package].Session=$null}}
 }
 function Repair-LauncherRestoredJournal {
     param($Settings,[string]$Data,[string]$Work,[string]$StopPath)
@@ -351,17 +368,6 @@ function Clear-LauncherRestorationPiaRequest {
 function New-LauncherJournalRecoveryError {
     param([string]$Message)
     $failure=[IO.InvalidDataException]::new($Message);$failure.Data['RestorationNeedsAttention']=$true;return $failure
-}
-function Test-LauncherNativeRestoredAccounts {
-    param($Settings,[string]$Data,$Backup,[string]$Work)
-    Initialize-OfflineDiskNative;$disk=[LauncherOfflineDisk]::new($Data)
-    try{foreach($package in $Settings.GamePackages){
-        $entries=[Collections.Generic.List[LauncherImportEntry]]::new()
-        foreach($file in @($Backup.Manifest.Apps.$package.CoreProof)){$entry=[LauncherImportEntry]::new();$entry.Path='data/'+$package+'/'+$file.RelativePath;$entry.Type='0';$entry.Mode=$file.Mode;$entry.Uid=$file.Uid;$entry.Gid=$file.Gid;$entry.Size=$file.Length;$entry.Hash=$file.Sha256;$entries.Add($entry)}
-        $owners=$disk.ImportOwners($package);$disk.VerifyImported($entries.ToArray(),$package,$owners[0],$owners[1],[string]$Settings.StopFilePath)
-    }}finally{$disk.Dispose()}
-    $accounts=Read-OfflineBackupAccounts $Data $Settings.GamePackages $Work
-    try{foreach($package in $Settings.GamePackages){if(@($accounts[$package].Missing).Count){throw ("Restored $package has missing login/account data.")};foreach($field in @('userId','username','displayName')){if([string]$accounts[$package].Profile[$field] -cne [string]$Backup.Manifest.Apps.$package.Profile.$field){throw "Restored account differs from the saved native backup for $package."}}}}finally{foreach($package in $Settings.GamePackages){$accounts[$package].Session=$null}}
 }
 function Complete-LauncherNativeBackupFilesystem {
     param($Settings,[string]$Archive,[string]$Work,$Apps)
@@ -489,6 +495,19 @@ function Initialize-LauncherIdentityCache {
         foreach($old in Get-ChildItem -LiteralPath $root -Directory){if($old.Name -cmatch '^g-([a-f0-9]{32})$' -and -not $keep.Contains($Matches[1])){Assert-LauncherManagedPath $old.FullName $root;[IO.Directory]::Delete($old.FullName,$true)}}
         Write-Host 'LDPlayer 0 identifiers and SD card cached for this run.'
     }finally{if($disk){$disk.Dispose()};foreach($lock in $locks){$lock.Dispose()}}
+}
+function Assert-LauncherBackupInstanceClosed {
+    param($Settings,[int]$Id)
+    if($Id -le 0){throw 'LDPlayer 0 is not an account backup target.'}
+    $inventory=Get-BootInventory $Settings
+    if(-not $inventory -or -not $inventory.ContainsKey($Id)){throw "LDPlayer $Id is missing from the inventory. Its backup was not changed."}
+    $row=$inventory[$Id]
+    if($row.ProcessId -gt 0 -or $row.AndroidStarted -or $row.UiProcessId -gt 0 -or $row.VmProcessId -gt 0){throw "Close LDPlayer $Id before backing it up. Other instances can stay running."}
+    if(@(Get-InstanceRestorationHostProcesses -Settings $Settings -OldId $Id -Inventory $inventory).Count){throw "LDPlayer $Id still has a background process. Its backup cannot start yet."}
+}
+function Lock-LauncherBackupSource {
+    param([string]$Path)
+    return [IO.File]::Open($Path,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
 }
 function Get-LauncherSessionAssetPattern {
     return '^(?:cache/rbx-storage(?:/|$)|files/(?:ota_rbxm_decompressed_cache(?:/|$)|UniversalApp_cache(?:_checksum)?$)|files/appData/(?:OTAPatchBackups(?:/|$)|rbx-storage\.(?:db(?:-(?:wal|shm|journal))?|id)$))'
@@ -2813,7 +2832,7 @@ function Apply-LauncherStartupLdConfig {
 function Apply-LauncherInstanceConfig {
     param($Settings,[int]$Id,[string]$Name,[switch]$BeforeBackup,[switch]$AtStartup)
     if($Id -lt 0){throw 'Invalid emulator ID for settings.'}
-    if($BeforeBackup){Assert-AllBackupEmulatorsClosed $Settings}else{Assert-LauncherInstanceConfigClosed $Settings $Id}
+    if($BeforeBackup){Assert-LauncherBackupInstanceClosed $Settings $Id}else{Assert-LauncherInstanceConfigClosed $Settings $Id}
     $template=Read-LauncherLdConfigTemplate $Settings $Name
     $path=Join-Path $Settings.LdPlayerInstallPath "vms\config\leidian$Id.config"
     $current=ConvertFrom-Json ([IO.File]::ReadAllText($path))
@@ -2826,7 +2845,7 @@ function Apply-LauncherInstanceConfig {
     }
     $current|Add-Member NoteProperty 'basicSettings.rootMode' $false -Force
     $current|Add-Member NoteProperty 'basicSettings.autoRun' $false -Force
-    if($BeforeBackup){Assert-AllBackupEmulatorsClosed $Settings}else{Assert-LauncherInstanceConfigClosed $Settings $Id -InventoryOnly}
+    if($BeforeBackup){Assert-LauncherBackupInstanceClosed $Settings $Id}else{Assert-LauncherInstanceConfigClosed $Settings $Id -InventoryOnly}
     Set-LauncherLdConfigFile $path $current
     $phase=if($BeforeBackup){'backup'}else{'launch'}
     if(-not $AtStartup){Write-Host "LDPlayer $Id settings: $Name applied before $phase."}
@@ -5030,12 +5049,17 @@ function Test-NoRootAppCrashLimit {
 function Save-OfflineEmulatorBackup {
     param($Settings,[int]$Id,$Sources,$Accounts)
     $Config=$Settings;$InstanceIndex=$Id
-    if($Id -le 0){throw 'LDPlayer 0 is not an account backup target.'};Assert-AllBackupEmulatorsClosed $Settings
+    if($Id -le 0){throw 'LDPlayer 0 is not an account backup target.'}
     foreach($package in $Settings.GamePackages){if(-not $Accounts[$package] -or @($Accounts[$package].Missing).Count){throw 'Native backup preflight has not passed.'}}
     $existing=Get-DiskBackupEntry $Settings $Id;if(Test-LauncherNativeBackup $existing){return}
+    Assert-LauncherBackupInstanceClosed $Settings $Id
     $liveData=Join-Path $Settings.LdPlayerInstallPath "vms/leidian$Id/data.vmdk";if([IO.Path]::GetFullPath($liveData) -ine [IO.Path]::GetFullPath($Sources['data.vmdk'])){throw "LDPlayer $Id needs its live instance files before a native backup can be created. The earlier backup was kept."}
     if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped before applying backup settings.')}
     Apply-LauncherBackupConfig $Settings $Id
+    $sourceLocks=[Collections.Generic.List[IDisposable]]::new()
+    try{
+    foreach($path in @($liveData,(Join-Path $Settings.LdPlayerInstallPath "vms/leidian$Id/sdcard.vmdk"),(Join-Path $Settings.LdPlayerInstallPath "vms/leidian$Id/leidian.vbox"),(Join-Path $Settings.LdPlayerInstallPath "vms/config/leidian$Id.config"))){$sourceLocks.Add((Lock-LauncherBackupSource $path))}
+    Assert-LauncherBackupInstanceClosed $Settings $Id
     $root=Get-DiskBackupRoot $Settings;[IO.Directory]::CreateDirectory($root)|Out-Null;Protect-DiskBackupDirectory $root;$token=[guid]::NewGuid().ToString('N');$generation='g-'+$token;$stage=Join-Path $root ('.native-'+$Id+'-'+$token);$target=Join-Path $root "$Id";Assert-LauncherManagedPath $stage $root;Assert-LauncherManagedPath $target $root;[IO.Directory]::CreateDirectory($stage)|Out-Null;Protect-DiskBackupDirectory $stage
     $apps=@{};$disk=[LauncherOfflineDisk]::new($liveData)
     try{foreach($package in $Settings.GamePackages){$apps[$package]=@{Profile=$Accounts[$package].Profile;CoreProof=@(Get-LauncherNativeCoreProof $disk $package)}}}finally{$disk.Dispose()}
@@ -5043,7 +5067,7 @@ function Save-OfflineEmulatorBackup {
     try{
         Write-Host "LDPlayer $Id : creating native instance backup..."
         $null=Invoke-LauncherNativeArchiveCommand $Settings backup $Id $archive $stage ([string]$Settings.StopFilePath)
-        Assert-AllBackupEmulatorsClosed $Settings
+        Assert-LauncherBackupInstanceClosed $Settings $Id
         $backup=@{Manifest=@{Apps=$apps}};Test-LauncherNativeRestoredAccounts $Settings $liveData $backup $stage
         $filesystem=Complete-LauncherNativeBackupFilesystem $Settings $archive $stage $apps;$layout=$filesystem.Layout;$apps=$filesystem.Apps;$backup=@{Manifest=@{Apps=$apps}}
         if($layout.DataOffset -ge 0){$nativeDisk=[LauncherOfflineDisk]::new($archive,[long]$layout.DataOffset,[long]$layout.DataLength);try{foreach($package in $Settings.GamePackages){$actual=@(Get-LauncherNativeCoreProof $nativeDisk $package);foreach($file in $apps[$package].CoreProof){$match=@($actual|Where-Object RelativePath -ceq $file.RelativePath);if($match.Count -ne 1 -or $match[0].Length -ne $file.Length -or $match[0].Sha256 -cne $file.Sha256){throw "Native archive session verification failed for $package."}}}}finally{$nativeDisk.Dispose()}}
@@ -5053,6 +5077,7 @@ function Save-OfflineEmulatorBackup {
             if($result.ExitCode){throw 'The native backup could not be opened for targeted session verification.'}
             Test-LauncherNativeRestoredAccounts $Settings (Join-Path $check 'data.vmdk') $backup $check;[IO.Directory]::Delete($check,$true)
         }
+        Assert-LauncherBackupInstanceClosed $Settings $Id
         Flush-ReplacementFile $archive;[IO.Directory]::CreateDirectory($target)|Out-Null;Protect-DiskBackupDirectory $target;$published=Join-Path $target $generation;[IO.Directory]::Move($stage,$published)
         $previous=if([IO.File]::Exists($manifestPath)){[IO.File]::ReadAllText($manifestPath)}else{''}
         Write-TemplateStageManifest $manifestPath @{Version=5;Kind='NativeInstanceBackup';OwnerId=$Id;SourceId=$Id;Archive=($generation+'/instance.ldbk');ArchiveBytes=([IO.FileInfo](Join-Path $published 'instance.ldbk')).Length;SavedUtc=[datetime]::UtcNow.ToString('o');Packages=@($Settings.GamePackages);Apps=$apps;FilesystemMetadataChecked=$true;JournalRecovered=[bool]$filesystem.Recovered}
@@ -5061,6 +5086,7 @@ function Save-OfflineEmulatorBackup {
     }catch{
         $failure=$_;if($published){if($previous){Write-TemplateStageManifest $manifestPath (ConvertFrom-Json $previous)}elseif([IO.File]::Exists($manifestPath)){[IO.File]::Delete($manifestPath)};Assert-LauncherManagedPath $published $root;if([IO.Directory]::Exists($published)){[IO.Directory]::Delete($published,$true)}};throw $failure
     }finally{if([IO.Directory]::Exists($stage)){[IO.Directory]::Delete($stage,$true)}}
+    }finally{foreach($lock in $sourceLocks){$lock.Dispose()}}
 }
 function Get-LauncherTemplateFileStatus {
     param($Settings)
@@ -7909,29 +7935,28 @@ function Initialize-GameAppDataStore {
     $ids=@(Get-SelectedLdPlayerIds $Config);$missing=@($ids|Where-Object{$entry=Get-DiskBackupEntry $Config ([int]$_);-not $entry -or (-not (Test-LauncherNativeBackup $entry))})
 
     if(-not $missing.Count){Write-Host 'Native instance backups are ready. Root stays OFF.';return}
-    $inventory=Get-BootInventory $Config
-    Write-Host 'Preparing native backups. Closing emulators for account checks...'
-    foreach($id in @($inventory.Keys|Sort-Object {[int]$_})){
-        if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped before session backup preflight.')}
-        $row=$inventory[$id];if($row.ProcessId -gt 0 -or $row.AndroidStarted -or $row.UiProcessId -gt 0 -or $row.VmProcessId -gt 0){$InstanceIndex=[int]$id;try{Close-NoRootManagedInstance}catch{if(Test-FlowStopRequested){throw}}}
-    }
-    $result=Invoke-LauncherForceCloseProcesses (Get-LauncherConfigRoot $Config.ConfigFilePath);if(@($result.Remaining).Count){throw 'Emulator processes remain. No session backup was created.'}
-    Assert-AllBackupEmulatorsClosed $Config
+    Write-Host 'Preparing native backups. Only instances needing a new backup will be closed.'
     $prepared=@{};$issues=[Collections.Generic.List[string]]::new()
     foreach($id in $ids){
         if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped during offline session preflight.')}
         if($missing -notcontains $id){continue}
         $path=Join-Path $Config.LdPlayerInstallPath "vms\leidian$id\data.vmdk"
         try{
+            Close-LauncherBackupInstance $Config ([int]$id)
+            $sourceLock=Lock-LauncherBackupSource $path
+            try{
+            Assert-LauncherBackupInstanceClosed $Config ([int]$id)
             $accounts=Read-OfflineBackupAccounts $path $Config.GamePackages $Config.RestoreStateDirectory
             foreach($problem in @($accounts.PackageIssues)){$issues.Add("LDPlayer $id : $problem")}
             foreach($package in $Config.GamePackages){if(@($accounts[$package].Missing).Count){$issues.Add("LDPlayer $id / $package : "+($accounts[$package].Missing -join ', '))}}
             $disk=[LauncherOfflineDisk]::new($path);try{foreach($package in $Config.GamePackages){foreach($name in @('prefs.xml','appStorage.json')){$bytes=$disk.TryRead('data/'+$package+'/'+(Get-LauncherSessionRelativePath $name));if($null -eq $bytes -and $name -eq 'prefs.xml'){$bytes=$disk.TryRead('data/'+$package+'/shared_prefs/pref.xml')};if($null -eq $bytes -or $bytes.Length -eq 0){$issues.Add("LDPlayer $id / $package : $name missing.")}}}}finally{$disk.Dispose()}
             $file=[IO.FileInfo]$path;$prepared[$id]=@{Sources=@{'data.vmdk'=$path};Accounts=$accounts;Length=$file.Length;Ticks=$file.LastWriteTimeUtc.Ticks}
-        }catch{$issues.Add("LDPlayer $id : session files could not be read. "+$_.Exception.GetBaseException().Message)}
+            Assert-LauncherBackupInstanceClosed $Config ([int]$id)
+            }finally{$sourceLock.Dispose()}
+        }catch [OperationCanceledException]{throw}catch{$issues.Add("LDPlayer $id : session files could not be read. "+$_.Exception.GetBaseException().Message)}
     }
     if($issues.Count){Set-DiskBackupNotice $issues.ToArray();throw ('Session preflight failed; no new backups were created. '+($issues -join '; '))}
-    foreach($id in $missing){$entry=$prepared[$id];$f=[IO.FileInfo]$entry.Sources['data.vmdk'];if($f.Length -ne $entry.Length -or $f.LastWriteTimeUtc.Ticks -ne $entry.Ticks){throw 'Source disk changed after preflight.'};Save-OfflineEmulatorBackup $Config $id $entry.Sources $entry.Accounts}
+    foreach($id in $missing){Assert-LauncherBackupInstanceClosed $Config ([int]$id);$entry=$prepared[$id];$f=[IO.FileInfo]$entry.Sources['data.vmdk'];if($f.Length -ne $entry.Length -or $f.LastWriteTimeUtc.Ticks -ne $entry.Ticks){throw 'Source disk changed after preflight.'};Save-OfflineEmulatorBackup $Config $id $entry.Sources $entry.Accounts}
     $warning=Join-Path (Get-LauncherConfigRoot $Config.ConfigFilePath) 'backup-warning.json';if([IO.File]::Exists($warning)){[IO.File]::Delete($warning)}
     Write-Host 'Native instance backups are ready. Root stays OFF.'
 }
