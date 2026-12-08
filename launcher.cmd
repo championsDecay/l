@@ -21,7 +21,45 @@ powershell.exe -NoProfile -STA -NonInteractive %flowWindow% -Command "$content =
 set "flowExit=%ERRORLEVEL%"
 if not "%flowExit%"=="0" pause
 exit /b %flowExit%
-:LAUNCHER_POWERSHELLfunction Sync-LauncherMonitorCleanup {
+:LAUNCHER_POWERSHELLfunction Update-LauncherLogSelectionControl {
+    if(-not $Ui.LogSelectionControl -or $Ui.LogSelectionRevision -eq $Ui.LogSelection.Revision){return}
+    $Ui.LogSelectionUpdating=$true;$selected=[string]$Ui.LogSelectionControl.SelectedItem;$Ui.LogSelectionControl.BeginUpdate()
+    try{
+        $Ui.LogSelectionControl.Items.Clear();$null=$Ui.LogSelectionControl.Items.Add('All emulators');$null=$Ui.LogSelectionControl.Items.Add('General messages')
+        foreach($id in $Ui.LogSelection.Ids()){$null=$Ui.LogSelectionControl.Items.Add('LDPlayer '+$id)}
+        $index=$Ui.LogSelectionControl.Items.IndexOf($selected);$Ui.LogSelectionControl.SelectedIndex=[math]::Max(0,$index);$Ui.LogSelectionRevision=$Ui.LogSelection.Revision
+    }finally{$Ui.LogSelectionControl.EndUpdate();$Ui.LogSelectionUpdating=$false}
+}
+function Initialize-LauncherLogSelectionControl {
+    param($Panel)
+    Initialize-LauncherLogSelection
+    $label=[Windows.Forms.Label]::new();$label.Text='Show:';$label.AutoSize=$true;$label.Margin=[Windows.Forms.Padding]::new(12,7,3,0);$Panel.Controls.Add($label)
+    $combo=[Windows.Forms.ComboBox]::new();$combo.DropDownStyle='DropDownList';$combo.Width=155;$combo.Margin=[Windows.Forms.Padding]::new(3,4,5,0);$Ui.LogSelectionControl=$combo
+    $null=$combo.Items.Add('All emulators');$null=$combo.Items.Add('General messages');$combo.SelectedIndex=0;$Panel.Controls.Add($combo)
+    $combo.Add_SelectedIndexChanged({
+        if($Ui.LogSelectionUpdating -or -not $Ui.LogSelection){return}
+        $selected=[string]$Ui.LogSelectionControl.SelectedItem;$id=-1
+        if($selected -ceq 'General messages'){$id=-2}elseif($selected -match '^LDPlayer (\d+)$'){$id=[int]$Matches[1]}
+        $Ui.Log.Text=$Ui.LogSelection.Select($id);$Ui.Log.SelectionStart=$Ui.Log.TextLength;$Ui.Log.ScrollToCaret()
+    })
+}
+function Clear-LauncherUiLiveLog {
+    if($Ui.OutputSink){$null=$Ui.OutputSink.Drain()}
+    Initialize-LauncherLogSelection;$Ui.LogSelection.Clear();$Ui.LogFilter=[LauncherLiveLogFilter]::new()
+    if($Ui.LogArchiveWriter){
+        $Ui.LogArchiveWriter.Dispose();$Ui.LogArchiveWriter=$null
+        $Ui.LogArchiveWriter=[IO.StreamWriter]::new($Ui.LogArchivePath,$false,[Text.UTF8Encoding]::new($false));$Ui.LogArchiveError=$false
+    }
+    $Ui.Log.Clear();$Ui.LogSelectionUpdating=$true
+    try{if($Ui.LogSelectionControl){$Ui.LogSelectionControl.SelectedIndex=0}}finally{$Ui.LogSelectionUpdating=$false}
+    Update-LauncherLogSelectionControl
+    Set-LauncherUiProperty $Ui.LogCopyStatus Text ''
+}
+function Initialize-LauncherLogSelection {
+    Initialize-LauncherLogUiNative
+    if(-not $Ui.LogSelection){$Ui.LogSelection=[LauncherLogSelection]::new()}
+}
+function Sync-LauncherMonitorCleanup {
     param($Workers,$Records,$Settings,[string]$Definitions)
     foreach($worker in @($Workers|Where-Object{$_.Role -ceq 'Cleanup' -and -not $_.Task})){$worker.Runspace.Close();$worker.Runspace.Dispose();$null=$Workers.Remove($worker)}
     if(Test-FlowStopRequested){return}
@@ -1869,7 +1907,7 @@ function Get-LauncherSupportedConfigValues {
         MaxLoadingInstances = '5'; InstancesPerRow = '10'; LoadingInstanceThreshold = '10'; MaxLoadingInstancesAboveThreshold = '3'
         MaxLoadingApps = '2'
         AutoRestartHours = '0'; SkipRepairNextStart = '0'
-        InstanceOpenTimeoutLimit = '2'; GameOpenTimeoutLimit = '2'; AppCrashLimit = '2'; AppAttemptFailureLimit = '2'
+        InstanceOpenTimeoutLimit = '2'; GameOpenTimeoutLimit = '2'; AppCrashLimit = '2'; AppAttemptFailureLimit = '3'
         PackageCheckFailuresBeforeRestart = '2'; PackageCheckRecoveryCyclesBeforeRestore = '2'; PackageCheckRetryDelay = '10'
         MaxRestoringInstances = '1'; RestoreBackupFile = ''; RecoveryMode = 'Backup'; RecoveryTemplateId = '0'; ResetInstanceCount = '20'
         MaxInstanceLaunchAttempts = '3'; LauncherRelaunchDelay = '3'; MaxServerLinkAttempts = '0'
@@ -3747,7 +3785,7 @@ function Get-LauncherDefaultConfigValues {
         'LdPlayerInstallPath'='C:\LDPlayer\LDPlayer9'
         'LdPlayerOpenTimeout'='60'
         'LauncherOpenTimeout'='60'
-        'GameJoinTimeout'='240'
+        'GameJoinTimeout'='300'
         'GameHomeTimeout'='60'
         'GameReadyLogMarker'='HandoffComplete'
         'CommandTimeout'='30'
@@ -3769,7 +3807,7 @@ function Get-LauncherDefaultConfigValues {
         'PackageCheckRetryDelay'='10'
         'MaxRestoringInstances'='1'
         'AppStateRecoveryTimeout'='30'
-        'AppAttemptFailureLimit'='2'
+        'AppAttemptFailureLimit'='3'
         'InstancesPerRow'='10'
         'ResetInstanceCount'='20'
         'SkipRepairNextStart'='1'
@@ -4768,6 +4806,33 @@ using System.Drawing;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
+public sealed class LauncherLogSelection {
+    sealed class Entry {public string Text;public int Id;}
+    readonly System.Collections.Generic.LinkedList<Entry> lines=new System.Collections.Generic.LinkedList<Entry>();
+    readonly System.Collections.Generic.SortedSet<int> ids=new System.Collections.Generic.SortedSet<int>();
+    readonly System.Text.StringBuilder pending=new System.Text.StringBuilder();
+    readonly System.Text.RegularExpressions.Regex owner=new System.Text.RegularExpressions.Regex(@"^\s*(?:\[LDPlayer\s+(\d+)\]|LDPlayer\s+(\d+)(?=\s|:|$))",System.Text.RegularExpressions.RegexOptions.Compiled|System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+    int length;public int SelectedId=-1;public int Revision{get;private set;}
+    const int Limit=1000000;
+    int Id(string line){var match=owner.Match(line);int id;if(match.Success&&int.TryParse(match.Groups[1].Success?match.Groups[1].Value:match.Groups[2].Value,out id))return id;return -2;}
+    public int[] Ids(){var values=new int[ids.Count];ids.CopyTo(values);return values;}
+    public string Append(string text){
+        var output=new System.Text.StringBuilder();if(string.IsNullOrEmpty(text))return "";pending.Append(text);
+        string value=pending.ToString();int begin=0;
+        for(int i=0;i<value.Length;i++)if(value[i]=='\n'){
+            string line=value.Substring(begin,i+1-begin);begin=i+1;int id=Id(line);
+            lines.AddLast(new Entry{Text=line,Id=id});length+=line.Length;if(id>=0&&ids.Add(id))Revision++;
+            if(SelectedId==-1||SelectedId==id)output.Append(line);
+        }
+        pending.Clear();if(begin<value.Length)pending.Append(value.Substring(begin));
+        if(pending.Length>Limit){string tail=pending.ToString(pending.Length-Limit,Limit);pending.Clear();pending.Append(tail);}
+        while(length>Limit&&lines.Count>1){length-=lines.First.Value.Text.Length;lines.RemoveFirst();}
+        return output.ToString();
+    }
+    public string Select(int id){SelectedId=id;var output=new System.Text.StringBuilder();foreach(var line in lines)if(id==-1||id==line.Id)output.Append(line.Text);return output.ToString();}
+    public void Clear(){lines.Clear();ids.Clear();pending.Clear();length=0;SelectedId=-1;Revision++;}
+}
+
 public sealed class LauncherLiveLogFilter {
     readonly Dictionary<string,long> recent=new Dictionary<string,long>(StringComparer.Ordinal);
     readonly Dictionary<string,string> states=new Dictionary<string,string>(StringComparer.Ordinal);
@@ -4917,7 +4982,7 @@ function Register-GameAttemptFailure {
     if(-not $key){return}
     Register-AppAttemptFailure -Reason $Reason -AttemptKey $key
     if($script:AppAttemptReplacementPending){
-        $limit=2;if($Config.AppAttemptFailureLimit){$limit=[int]$Config.AppAttemptFailureLimit}
+        $limit=3;if($Config.AppAttemptFailureLimit){$limit=[int]$Config.AppAttemptFailureLimit}
         Request-InstanceRestoration "App/game attempt limit reached ($($script:AppAttemptFailureCounts[$Config.GamePackage])/$limit): $Reason"
     }
 }
@@ -5294,7 +5359,7 @@ function Register-AppAttemptFailure {
     if($AttemptKey){$script:AppFailureLastAttempt[$Package]=$AttemptKey}
     $count=1+[int]$script:AppAttemptFailureCounts[$Package];$script:AppAttemptFailureCounts[$Package]=$count
     $script:AppFailureLastReason[$Package]=$Reason
-    $limit=2;if($Config.AppAttemptFailureLimit){$limit=[int]$Config.AppAttemptFailureLimit}
+    $limit=3;if($Config.AppAttemptFailureLimit){$limit=[int]$Config.AppAttemptFailureLimit}
     $Config=$Config.Clone();$Config.GamePackage=$Package
     Write-FlowStatus "Failed attempt $count/${limit}: $Reason" -Key Failure
     if($count -ge $limit){$script:AppAttemptReplacementPending=$Package}
@@ -6674,7 +6739,7 @@ function Read-FlowConfig {
         MaxLoadingInstances = '5'; InstancesPerRow = '10'; LoadingInstanceThreshold = '10'; MaxLoadingInstancesAboveThreshold = '3'
         MaxLoadingApps = '2'
         AutoRestartHours = '0'; SkipRepairNextStart = '0'
-        InstanceOpenTimeoutLimit = '2'; GameOpenTimeoutLimit = '2'; AppCrashLimit = '2'; AppAttemptFailureLimit = '2'
+        InstanceOpenTimeoutLimit = '2'; GameOpenTimeoutLimit = '2'; AppCrashLimit = '2'; AppAttemptFailureLimit = '3'
         PackageCheckFailuresBeforeRestart = '2'; PackageCheckRecoveryCyclesBeforeRestore = '2'; PackageCheckRetryDelay = '10'
         MaxRestoringInstances = '1'; RestoreBackupFile = ''; RecoveryMode = 'Backup'; RecoveryTemplateId = '0'; ResetInstanceCount = '20'
         MaxInstanceLaunchAttempts = '3'; LauncherRelaunchDelay = '3'; MaxServerLinkAttempts = '0'
@@ -9755,7 +9820,10 @@ function Add-LauncherUiLog {
     if(-not $Ui.LogFilter){$Ui.LogFilter=[LauncherLiveLogFilter]::new()}
     $Text=$Ui.LogFilter.Filter($Text)
     if(-not $Text){return}
-    [LauncherLogView]::Append($Ui.Log,$Text)
+    Initialize-LauncherLogSelection
+    $visible=$Ui.LogSelection.Append($Text)
+    Update-LauncherLogSelectionControl
+    if($visible){[LauncherLogView]::Append($Ui.Log,$visible)}
 }
 
 function Copy-LauncherUiText {
@@ -10153,7 +10221,7 @@ function Read-LauncherUiSettings {
     Restore-LauncherLaunchChoices
     if(-not $values.Contains('UniversalAdbInterval')){$values['UniversalAdbInterval']='2'}
     if(-not $values.Contains('RobloxEndpointProxy')){$values['RobloxEndpointProxy']=''}
-    if(-not $values.Contains('AppAttemptFailureLimit')){$values['AppAttemptFailureLimit']='2'}
+    if(-not $values.Contains('AppAttemptFailureLimit')){$values['AppAttemptFailureLimit']='3'}
     if(-not $values.Contains('AppStateRecoveryTimeout')){$values['AppStateRecoveryTimeout']='30'}
     if(-not $values.Contains('ResetInstanceCount')){$values['ResetInstanceCount']='20'}
     if(-not $values.Contains('InstancesPerRow')){$values['InstancesPerRow']='10'}
@@ -10823,6 +10891,7 @@ function Start-LauncherUiRun {
     if($Ui.Process -and -not $Ui.Process.HasExited){throw 'The previous run is still stopping. Wait until the status says Stopped.'}
     if(Test-LauncherRunning $Ui.Directory){throw 'The tool is already running from this folder.'}
     if($Ui.ArrangeTask){throw 'Wait for window arrangement to finish.'}
+    if($Operation -ceq 'Run'){Clear-LauncherUiLiveLog}
     if($Operation -eq 'Reset'){$settings=Get-LauncherResetSettings $Ui.ConfigPath}
     else{
         Assert-LauncherResetNotPending $Ui.Directory
@@ -11195,6 +11264,7 @@ function Show-LauncherUi {
     $null=$logLayout.RowStyles.Add([Windows.Forms.RowStyle]::new([Windows.Forms.SizeType]::Absolute,38));$null=$logLayout.RowStyles.Add([Windows.Forms.RowStyle]::new([Windows.Forms.SizeType]::Percent,100));$logPanel.Controls.Add($logLayout)
     $logTools=New-Object Windows.Forms.FlowLayoutPanel;$logTools.Dock='Fill';$logTools.WrapContents=$false;$logLayout.Controls.Add($logTools,0,0)
     $copyAll=New-Object Windows.Forms.Button;$Ui.CopyLiveLog=$copyAll;$copyAll.Text='Copy all live logs';$copyAll.AutoSize=$true;$logTools.Controls.Add($copyAll)
+    Initialize-LauncherLogSelectionControl $logTools
     $copyStatus=New-Object Windows.Forms.Label;$Ui.LogCopyStatus=$copyStatus;$copyStatus.AutoSize=$true;$copyStatus.Margin=[Windows.Forms.Padding]::new(8,7,0,0);$copyStatus.ForeColor=[Drawing.Color]::FromArgb(153,169,190);$logTools.Controls.Add($copyStatus)
     $log=New-Object Windows.Forms.RichTextBox;$Ui.Log=$log;$log.Dock='Fill';$log.ReadOnly=$true;$log.Font=[Drawing.Font]::new('Consolas',10);$log.BackColor=[Drawing.Color]::FromArgb(25,29,35);$log.ForeColor=[Drawing.Color]::Gainsboro;$log.BorderStyle='None';$logLayout.Controls.Add($log,0,1)
     $copyAll.Add_Click({try{Copy-LauncherUiLiveLog}catch{Set-LauncherUiProperty $Ui.LogCopyStatus Text $_.Exception.Message}})
