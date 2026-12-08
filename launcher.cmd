@@ -23,21 +23,24 @@ if not "%flowExit%"=="0" pause
 exit /b %flowExit%
 :LAUNCHER_POWERSHELLfunction Get-LauncherRenewalAppPlan {
     param($Settings,[string]$Data,$Saved,[string]$Directory,$Template)
-    $disk=[LauncherOfflineDisk]::new($Data);$lines=[Collections.Generic.List[string]]::new();$proofs=@{};$now=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    $disk=[LauncherOfflineDisk]::new($Data);$batches=[Collections.Generic.List[object]]::new();$proofs=@{};$now=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
     try{
         foreach($package in @($Saved.Packages)){
             foreach($app in @($Saved.Apps.$package.Scopes)){
+            $lines=[Collections.Generic.List[string]]::new()
             $root=[string]$app.Root
             if(-not $disk.ImportPathExists($root)){throw ("LDPlayer 0 / $root : the matching app-data root is missing. Initialize the app in template 0 and resume renewal.")}
             $owner=$disk.SessionRootOwners($root);$tree=@{};foreach($entry in @($disk.SessionRootTree($package,$root))){$tree[[string]$entry.Path]=$entry}
             $protected='files/cloneSettings.json';$keep=$root -ceq ('data/'+$package) -and $Settings.GamePackages -contains $package
             $records=@($app.Entries|Where-Object{-not ($keep -and $_.Path -ceq $protected)})
+            $desired=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
             $remove=@($tree.Keys|Where-Object{$tree[$_].Kind -ne 'Directory' -and -not ($keep -and $_ -ceq $protected)})
             foreach($entry in $records){
                 if($tree.ContainsKey([string]$entry.Path) -and $tree[[string]$entry.Path].Kind -eq 'Directory' -and $entry.Kind -ne 'Directory'){throw 'A source app file conflicts with a template directory. The original app data was kept.'}
                 $lines.Add("S`t/"+$root+'/'+$entry.Path)
+                $null=$desired.Add([string]$entry.Path)
             }
-            if($lines.Count -gt 19000){throw 'Renewal exceeds the targeted security-label limit. Nothing was installed.'}
+            if($records.Count -gt 19000){throw ("Renewal root /$root has $($records.Count) security labels; the per-root limit is 19000. Nothing was installed.")}
             foreach($relative in @($remove|Sort-Object {$_.Split('/').Count} -Descending)){$lines.Add("R`t/"+$root+'/'+$relative)}
             $verify=[Collections.Generic.List[LauncherImportEntry]]::new()
             foreach($entry in @($records|Sort-Object {$_.Path.Split('/').Count},Path)){
@@ -47,21 +50,26 @@ exit /b %flowExit%
                 foreach($value in $row){if([string]$value -match '[\r\n\t]'){throw 'Unsupported renewal edit path.'}};$lines.Add(($row -join "`t"))
                 $proof=[LauncherImportEntry]::new();$proof.Path=$path;$proof.Type=if($kind -eq 'D'){'5'}elseif($kind -eq 'L'){'2'}else{'0'};$proof.Mode=$entry.Mode;$proof.Uid=$uid;$proof.Gid=$gid;$proof.Size=$entry.Length;$proof.Hash=$entry.Hash;$proof.Link=$entry.Link;$verify.Add($proof)
             }
-            $proofs[$root]=@{Package=$package;Entries=$verify.ToArray();Uid=$owner[0];Gid=$owner[1];Removed=@($remove|Where-Object{$relative=$_;-not @($records|Where-Object Path -CEQ $relative).Count}|ForEach-Object{$root+'/'+$_})}
+            $verifiedEntries=$verify.ToArray()
+            $proofs[$root]=@{Package=$package;Entries=$verifiedEntries;Uid=$owner[0];Gid=$owner[1];Removed=@($remove|Where-Object{-not $desired.Contains([string]$_)}|ForEach-Object{$root+'/'+$_})}
+            if($lines.Count){$batches.Add(@{Root=$root;Lines=$lines.ToArray();Entries=$verifiedEntries})}
             }
         }
         Test-LauncherCopiedAndroidIdentityFiles $disk $Template.Proofs
     }finally{$disk.Dispose()}
-    return @{Lines=$lines.ToArray();Apps=$proofs}
+    return @{Batches=$batches.ToArray();Apps=$proofs}
 }
 function Invoke-LauncherRenewalAppData {
     param($Settings,[string]$Data,$Saved,[string]$Directory,$Template,[string]$Work,[string]$StopPath)
-    $plan=Get-LauncherRenewalAppPlan $Settings $Data $Saved $Directory $Template;$ops=Join-Path $Work 'renewal-edits.tsv'
-    [IO.File]::WriteAllText($ops,($plan.Lines -join "`n")+"`n",[Text.UTF8Encoding]::new($false));$tools=Initialize-LauncherTargetedEditor $Settings $StopPath
-    $result=Invoke-LauncherOfflineTool $tools.Editor @($tools.Directory,$Data,$ops,$StopPath) $Work $StopPath
-    if($result.ExitCode){throw ('Renewal app-data transfer failed: '+$result.Error.Trim())}
-    $verified=ConvertFrom-Json $result.Output;$files=@(foreach($app in $plan.Apps.Values){$app.Entries|Where-Object Type -EQ '0'});$bytes=0L;foreach($file in $files){$bytes+=$file.Size}
-    if($verified.VerifiedInputFiles -ne $files.Count -or [long]$verified.VerifiedInputBytes -ne $bytes){throw 'The editor did not verify all transferred app files.'}
+    $plan=Get-LauncherRenewalAppPlan $Settings $Data $Saved $Directory $Template;$tools=Initialize-LauncherTargetedEditor $Settings $StopPath;$index=0
+    foreach($batch in $plan.Batches){
+        if([IO.File]::Exists($StopPath)){throw [OperationCanceledException]::new('Renewal stopped during app-data transfer. Resume will use a fresh template.')}
+        $ops=Join-Path $Work ('renewal-edits-'+($index++)+'.tsv');[IO.File]::WriteAllText($ops,($batch.Lines -join "`n")+"`n",[Text.UTF8Encoding]::new($false))
+        $result=Invoke-LauncherOfflineTool $tools.Editor @($tools.Directory,$Data,$ops,$StopPath) $Work $StopPath
+        if($result.ExitCode){throw ("Renewal app-data transfer failed for /$($batch.Root): "+$result.Error.Trim())}
+        $verified=ConvertFrom-Json $result.Output;$files=@($batch.Entries|Where-Object Type -EQ '0');$bytes=0L;foreach($file in $files){$bytes+=$file.Size}
+        if($verified.VerifiedInputFiles -ne $files.Count -or [long]$verified.VerifiedInputBytes -ne $bytes){throw ("The editor did not verify every transferred file under /$($batch.Root).")}
+    }
     Test-LauncherRenewalAppData $Data $plan $StopPath $Template
     return $plan
 }
@@ -181,16 +189,16 @@ function Save-LauncherRenewalAppData {
         Assert-LauncherRenewalContinue $Settings $StopPath;$lock=[IO.File]::Open($source,'Open','Read','Read');Initialize-OfflineDiskNative;$disk=[LauncherOfflineDisk]::new($source)
         foreach($package in $packages){
             $folder=Join-Path $Directory $package;[IO.Directory]::CreateDirectory($folder)|Out-Null;$scopes=@();$roots=@('data/'+$package);if($disk.ImportPathExists('user_de/0/'+$package)){$roots+=@('user_de/0/'+$package)}
-            foreach($root in $roots){$owner=$disk.SessionRootOwners($root);$entries=@()
+            foreach($root in $roots){$owner=$disk.SessionRootOwners($root);$entries=[Collections.Generic.List[object]]::new()
             foreach($entry in @($disk.SessionRootTree($package,$root))){
                 if([IO.File]::Exists($StopPath)){throw [OperationCanceledException]::new('Stopped while saving current app data.')}
                 if($entry.Kind -in @('Socket','Fifo')){continue};Assert-LauncherSessionRelativePath $entry.Path
                 if($entry.Kind -eq 'Link'){Assert-LauncherSessionRelativePath $entry.Link}
                 $file='';$hash='';if($entry.Kind -eq 'File'){$file='f'+($count++).ToString('D6')+'.bin';$hash=$disk.SaveSessionTreeFile(($root+'/'+$entry.Path),(Join-Path $folder $file),$StopPath)}
-                $entries+=@{Path=$entry.Path;Kind=$entry.Kind;Length=$entry.Length;Uid=$entry.Uid;Gid=$entry.Gid;Mode=$entry.Mode;Link=$entry.Link;File=$file;Hash=$hash}
+                $entries.Add(@{Path=$entry.Path;Kind=$entry.Kind;Length=$entry.Length;Uid=$entry.Uid;Gid=$entry.Gid;Mode=$entry.Mode;Link=$entry.Link;File=$file;Hash=$hash})
                 if($entries.Count -gt 18000){throw "LDPlayer $Id / $package exceeds the targeted editor's file limit. Nothing was installed."}
             }
-            $scopes+=@{Root=$root;Uid=$owner[0];Gid=$owner[1];Mode=$owner[2];Entries=$entries}
+            $scopes+=@{Root=$root;Uid=$owner[0];Gid=$owner[1];Mode=$owner[2];Entries=$entries.ToArray()}
             }
             $apps[$package]=@{Scopes=$scopes}
         }
@@ -201,6 +209,37 @@ function Clear-LauncherRenewalState {
     param($Settings)
     $journal=Read-LauncherRenewal $Settings;$state=Get-LauncherRenewalPath $Settings
     if($journal){Remove-LauncherRenewalDirectory (Join-Path ([IO.Path]::GetDirectoryName($state)) ('renewal-'+$journal.Token)) ([IO.Path]::GetDirectoryName($state));[IO.File]::Delete($state)}
+}
+function Initialize-LauncherRenewalTemplate {
+    param($Settings,[string]$Directory,[string]$StopPath,[string]$Token)
+    $target=Join-Path $Directory 'template';$manifest=Join-Path $target 'template.json';$source=Get-LauncherTemplateFiles $Settings;$stamps=Get-LauncherRenewalTemplateStamps $source
+    if([IO.File]::Exists($manifest)){
+        $saved=ConvertFrom-Json ([IO.File]::ReadAllText($manifest));if($saved.Token -cne $Token -or $saved.State -cne 'Ready'){throw 'The pinned renewal template is invalid.'}
+        $reusable=[bool]$saved.SourceStamps
+        foreach($name in @('data.vmdk','sdcard.vmdk','template.config','template.vbox')){
+            if(-not [IO.File]::Exists((Join-Path $target $name)) -or ([IO.FileInfo](Join-Path $target $name)).Length -ne $saved.Lengths.$name){$reusable=$false}
+            foreach($key in @('Length','Ticks','Proof')){if([string]$saved.SourceStamps.$name.$key -cne [string]$stamps[$name][$key]){$reusable=$false}}
+        }
+        if($reusable){return @{Directory=$target;Token=$Token;Proofs=@($saved.Proofs)}}
+    }
+    Remove-LauncherRenewalDirectory $target $Directory
+    $stage=Join-Path $Directory ('.session-recovery-'+[guid]::NewGuid().ToString('N'));[IO.Directory]::CreateDirectory($stage)|Out-Null
+    $locks=[Collections.Generic.List[object]]::new()
+    try{
+        foreach($file in @($source.ConfigFile,$source.VmFile,(Join-Path $source.VmDirectory 'data.vmdk'),(Join-Path $source.VmDirectory 'sdcard.vmdk'))){$locks.Add([IO.File]::Open($file,'Open','Read','Read'))}
+        Assert-LauncherRenewalContinue $Settings $StopPath
+        $stamps=Get-LauncherRenewalTemplateStamps $source
+        foreach($name in @('data.vmdk','sdcard.vmdk')){Copy-LauncherRenewalDisk (Join-Path $source.VmDirectory $name) (Join-Path $stage $name)}
+        [IO.File]::Copy($source.ConfigFile,(Join-Path $stage 'template.config'));[IO.File]::Copy($source.VmFile,(Join-Path $stage 'template.vbox'))
+        $null=Repair-LauncherRestoredJournal $Settings (Join-Path $stage 'data.vmdk') $stage $StopPath
+        $null=New-LauncherCachedRestorationPlan $Settings 1 @{Directory=$stage;Token=$Token} '' '' ([guid]::NewGuid().ToString('N'))
+        Assert-LauncherRenewalTemplateApps $Settings (Join-Path $stage 'data.vmdk')
+        $proofs=@(Get-LauncherTemplateAndroidIdentityFiles @{VmDirectory=$stage} -ClonePackages $Settings.GamePackages)
+        $lengths=@{};foreach($name in @('data.vmdk','sdcard.vmdk','template.config','template.vbox')){$lengths[$name]=([IO.FileInfo](Join-Path $stage $name)).Length}
+        Write-TemplateStageManifest (Join-Path $stage 'template.json') @{Token=$Token;State='Ready';Lengths=$lengths;Proofs=$proofs;SourceStamps=$stamps}
+        Assert-LauncherRenewalContinue $Settings $StopPath;[IO.Directory]::Move($stage,$target)
+        return @{Directory=$target;Token=$Token;Proofs=$proofs}
+    }finally{foreach($handle in $locks){$handle.Dispose()};if([IO.Directory]::Exists($stage)){Remove-LauncherRenewalDirectory $stage $Directory}}
 }
 function Test-LauncherRenewalAppData {
     param([string]$Data,$Proof,[string]$StopPath,$Template)
@@ -235,31 +274,11 @@ function Complete-LauncherRenewalCleanup {
     Clear-LauncherRestorationPiaRequest $Settings ([int]$Row.Id)
     Remove-LauncherRenewalDirectory $Source ([IO.Path]::GetDirectoryName($Source))
 }
-function Initialize-LauncherRenewalTemplate {
-    param($Settings,[string]$Directory,[string]$StopPath,[string]$Token)
-    $target=Join-Path $Directory 'template';$manifest=Join-Path $target 'template.json'
-    if([IO.File]::Exists($manifest)){
-        $saved=ConvertFrom-Json ([IO.File]::ReadAllText($manifest));if($saved.Token -cne $Token -or $saved.State -cne 'Ready'){throw 'The pinned renewal template is invalid.'}
-        foreach($name in @('data.vmdk','sdcard.vmdk','template.config','template.vbox')){if(-not [IO.File]::Exists((Join-Path $target $name)) -or ([IO.FileInfo](Join-Path $target $name)).Length -ne $saved.Lengths.$name){throw 'The pinned renewal template is missing or incomplete.'}}
-        return @{Directory=$target;Token=$Token;Proofs=@($saved.Proofs)}
-    }
-    Remove-LauncherRenewalDirectory $target $Directory
-    $source=Get-LauncherTemplateFiles $Settings;$stage=Join-Path $Directory ('.session-recovery-'+[guid]::NewGuid().ToString('N'));[IO.Directory]::CreateDirectory($stage)|Out-Null
-    $locks=[Collections.Generic.List[object]]::new()
-    try{
-        foreach($file in @($source.ConfigFile,$source.VmFile,(Join-Path $source.VmDirectory 'data.vmdk'),(Join-Path $source.VmDirectory 'sdcard.vmdk'))){$locks.Add([IO.File]::Open($file,'Open','Read','Read'))}
-        Assert-LauncherRenewalContinue $Settings $StopPath
-        foreach($name in @('data.vmdk','sdcard.vmdk')){Copy-LauncherRenewalDisk (Join-Path $source.VmDirectory $name) (Join-Path $stage $name)}
-        [IO.File]::Copy($source.ConfigFile,(Join-Path $stage 'template.config'));[IO.File]::Copy($source.VmFile,(Join-Path $stage 'template.vbox'))
-        $null=Repair-LauncherRestoredJournal $Settings (Join-Path $stage 'data.vmdk') $stage $StopPath
-        $null=New-LauncherCachedRestorationPlan $Settings 1 @{Directory=$stage;Token=$Token} '' '' ([guid]::NewGuid().ToString('N'))
-        Assert-LauncherRenewalTemplateApps $Settings (Join-Path $stage 'data.vmdk')
-        $proofs=@(Get-LauncherTemplateAndroidIdentityFiles @{VmDirectory=$stage} -ClonePackages $Settings.GamePackages)
-        $lengths=@{};foreach($name in @('data.vmdk','sdcard.vmdk','template.config','template.vbox')){$lengths[$name]=([IO.FileInfo](Join-Path $stage $name)).Length}
-        Write-TemplateStageManifest (Join-Path $stage 'template.json') @{Token=$Token;State='Ready';Lengths=$lengths;Proofs=$proofs}
-        Assert-LauncherRenewalContinue $Settings $StopPath;[IO.Directory]::Move($stage,$target)
-        return @{Directory=$target;Token=$Token;Proofs=$proofs}
-    }finally{foreach($handle in $locks){$handle.Dispose()};if([IO.Directory]::Exists($stage)){Remove-LauncherRenewalDirectory $stage $Directory}}
+function Get-LauncherRenewalTemplateStamps {
+    param($Template)
+    $files=@{'data.vmdk'=(Join-Path $Template.VmDirectory 'data.vmdk');'sdcard.vmdk'=(Join-Path $Template.VmDirectory 'sdcard.vmdk');'template.config'=$Template.ConfigFile;'template.vbox'=$Template.VmFile};$stamps=@{}
+    foreach($name in $files.Keys){$item=Get-Item -LiteralPath $files[$name];$stamps[$name]=@{Length=$item.Length;Ticks=$item.LastWriteTimeUtc.Ticks;Proof=$(if($name -like '*.vmdk'){(Get-TemplateDiskDescriptor $item.FullName).Uuid}else{(Get-FileHash -LiteralPath $item.FullName).Hash})}}
+    return $stamps
 }
 function Get-LauncherRenewalDataPath {
     param($Settings,[int]$Id)
@@ -324,7 +343,6 @@ function Invoke-LauncherRenewal {
         if(-not @($journal.Rows|Where-Object Phase -CNE 'Completed').Count){Remove-LauncherRenewalDirectory $work ([IO.Path]::GetDirectoryName($state));$journal.Phase='Completed';Write-TemplateStageManifest $state $journal;return @{Count=@($journal.Rows).Count}}
         $template=$null
         if(@($journal.Rows|Where-Object{$_.Phase -notin @('Verified','Completed')}).Count){
-            Remove-LauncherRenewalDirectory (Join-Path $work 'template') $work
             $template=Initialize-LauncherRenewalTemplate $Settings $work $StopPath $journal.Token
             foreach($name in @('data.vmdk','sdcard.vmdk','template.config','template.vbox','template.json')){$locks.Add([IO.File]::Open((Join-Path $template.Directory $name),'Open','Read','Read'))}
         }
