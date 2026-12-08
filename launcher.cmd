@@ -98,6 +98,47 @@ function Invoke-LauncherCleanupCommand {
         return $reply.Trim()
     }finally{if($job){$job.Dispose()}elseif($started){try{if(-not $process.HasExited){$process.Kill()}}catch{}};$process.Dispose();if($lease){$lease.Dispose()}}
 }
+function Invoke-LauncherMonitorAppCheck {
+    param($Instance,$Apps)
+    $base=$Config;$needsSetup=$false
+    try{
+        try{$windows=Get-HybridWindowSnapshot}
+        catch [InvalidOperationException]{if(-not $_.Exception.Data['GameStatusReadFailed']){throw};$windows=$null}
+        foreach($package in $base.GamePackages){
+            if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped during monitor checks.')}
+            $Config=$base.Clone();$Config.GamePackage=$package;$Config.LauncherPackage=$package;$script:PoolActivePackage=$package
+            $app=$Apps[$package]
+            $state=Get-LauncherSessionState -UseWindowSnapshot -WindowSnapshot $windows
+            if($state -cne $app.LastState){
+                $label=switch($state){'InGame'{'In game'};'Minimized'{'Hidden'};'NotResponding'{'Not responding'};default{$state}}
+                Write-FlowStatus "Status: $label." -Key Status
+                $app.LastState=$state
+            }
+            if($app.RecoveryPending -or $app.NeedsFreshJoin){
+                $needsSetup=$true
+                if($app.RecoveryPending -and -not $app.CleanupCloseCompleted -and -not $app.RecoveryCloseCompleted){Request-LauncherMonitorCleanup -Package $package -AlreadyClosed:($state -eq 'Closed')}
+                continue
+            }
+            if($state -ceq 'InGame'){
+                $app.Ready=$true;$app.NeedsFreshJoin=$false;$app.LinkSentUtc=$null;$app.JoiningUtc=$null;$app.OpenRequestUtc=$null;$app.RecoveryCheckUtc=$null;$app.NegativeCount=0
+                Reset-JoinedAppCrashCount -Package $package;Reset-FlowStageTimeout -Stage Game
+                continue
+            }
+            $needsSetup=$true;$app.Ready=$false
+            if($state -ceq 'Joining'){continue}
+            if($state -in @('Unknown','Minimized','Closed')){
+                if(-not $app.AttemptId){$app.AttemptId=[guid]::NewGuid().ToString('N')}
+                $app.RecoveryCheckUtc=$null
+            }else{
+                $app.RecoveryPending=$true;$app.RecoveryReason="Monitor detected app state: $state.";$app.NeedsFreshJoin=$true
+                $app.AttemptId=$null;$app.LinkSentUtc=$null;$app.JoiningUtc=$null;$app.Opened=$false;$app.OpenedUtc=$null;$app.OpenRequestUtc=$null;$app.NegativeCount=0;$app.LastNegativeTicks=0L;$app.RecoveryCheckUtc=$null
+            }
+            Request-LauncherMonitorCleanup -Package $package -AlreadyClosed:($state -eq 'Closed')
+        }
+        if($needsSetup){Assert-PoolSetupTurn}
+        return 'Monitoring'
+    }finally{$Config=$base}
+}
 function Get-LauncherMonitorCleanupFunctionNames {return @('ConvertTo-NativeArgument','Enter-LauncherAdbInterval','Get-BootInventory','Get-UniversalAdbInterval','Initialize-LauncherAdbInterval','Invoke-LauncherCleanupCommand','Invoke-LauncherMonitorCleanup','New-LauncherAccountFormJob','Start-LauncherProcess','Test-FlowStopRequested','Test-LauncherCleanupResponsive','Test-LauncherServerGroupId')}
 function Start-LauncherMonitorCleanup {
     param($Workers,$Record,$Settings,[string]$Definitions)
@@ -110,6 +151,7 @@ function Start-LauncherMonitorCleanup {
         $null=$task.AddScript('param($Definitions,$Settings,$Request);$ErrorActionPreference="Stop";. ([scriptblock]::Create($Definitions));Invoke-LauncherMonitorCleanup $Settings $Request',$false).AddArgument($Definitions).AddArgument($Record.Config).AddArgument($request)
         $worker=@{Role='Cleanup';Number=[int]$Record.Id;Runspace=$runspace;Task=$task;Record=$Record;Handle=$null;Request=$request;ErrorSeen=$false;StopReason=$null;NextWorkCheck=[datetime]::MinValue}
         $Record.BusyRole='Cleanup';$worker.Handle=$task.BeginInvoke();$Workers.Add($worker)
+        Write-Host "[LDPlayer $($Record.Id)] Cleanup started."
         return $true
     }catch{
         if($task){$task.Dispose()};if($runspace){$runspace.Dispose()};$Record.BusyRole='';throw
@@ -8255,9 +8297,14 @@ function Update-AppCrashObservations {
 
 
 function Get-LauncherSessionState {
-    param([datetime]$Deadline=[datetime]::UtcNow.AddSeconds($Config.CommandTimeout),[switch]$RequireReady,[switch]$CheckStartupConnection)
+    param([datetime]$Deadline=[datetime]::UtcNow.AddSeconds($Config.CommandTimeout),[switch]$RequireReady,[switch]$CheckStartupConnection,[switch]$UseWindowSnapshot,[AllowNull()][string]$WindowSnapshot)
     Assert-HybridRecoveryPrecedence
-    try{$windows=Get-HybridWindowSnapshot -Deadline $Deadline}
+    try{
+        if($UseWindowSnapshot){
+            if(-not $WindowSnapshot){throw (New-GameStatusReadError 'Android app-window state is unavailable.')}
+            $windows=$WindowSnapshot
+        }else{$windows=Get-HybridWindowSnapshot -Deadline $Deadline}
+    }
     catch [InvalidOperationException]{
         if(-not $_.Exception.Data['GameStatusReadFailed']){throw}
         $script:AppWindowSnapshotTicks=0
@@ -9202,6 +9249,7 @@ function Invoke-ResilientEmulatorFlow {
         $script:RecoveryScope='VPN';Ensure-SessionVpn;$script:RecoveryScope='Game'
         if($script:PoolPendingRecovery){$pending=$script:PoolPendingRecovery;if($apps.ContainsKey([string]$pending.Package)){$apps[[string]$pending.Package].Ready=$false};$script:PoolPendingRecovery=$null}
     }
+    if($script:PoolRole -ceq 'Monitor'){return (Invoke-LauncherMonitorAppCheck $instance $apps)}
     $groupSetup=[bool]$base.LauncherServerGroup -and $script:PoolRole -eq 'Setup'
     try{
         do{
@@ -9710,6 +9758,8 @@ function Invoke-FixedEmulatorWorkerPool {
                 if($dynamic -and $launchGate.Owner){break}
             }
             $monitor=$workers[0]
+            Write-EmulatorPoolTurnMessages $monitor;$null=Complete-EmulatorPoolTurn $monitor $Settings
+            Sync-LauncherMonitorCleanup $workers $records $Settings $cleanupDefinitions
             if(-not $monitor.Task -and (Test-EmulatorPoolWorkDue $monitor)){
                 $eligible=@(Get-EmulatorPoolMonitorCandidates $records)
                 $candidate=Select-EmulatorPoolMonitorCandidate $eligible $lastMonitorId
