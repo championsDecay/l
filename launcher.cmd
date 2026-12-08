@@ -116,7 +116,7 @@ function Remove-LauncherRenewalDirectory {
 }
 function Start-LauncherUiRenewal {
     if($Ui.RenewTask){[IO.File]::WriteAllText($Ui.RenewTask.StopPath,'stop');Set-LauncherUiProperty $Ui.Renew Text 'Stopping renewal...';return}
-    if((Test-LauncherRunning $Ui.Directory) -or ($Ui.Process -and -not $Ui.Process.HasExited) -or $Ui.ExportTask -or $Ui.ImportTask -or $Ui.SdTask -or $Ui.AccountFormTask -or $Ui.ArrangeTask -or $Ui.ForceCloseTask -or $Ui.ForceClosePending){throw 'Stop the tool and wait for other operations before renewing emulators.'}
+    if((Test-LauncherRunning $Ui.Directory) -or ($Ui.Process -and -not $Ui.Process.HasExited) -or $Ui.ExportTask -or $Ui.ImportTask -or $Ui.AccountFormTask -or $Ui.ArrangeTask -or $Ui.ForceCloseTask -or $Ui.ForceClosePending){throw 'Stop the tool and wait for other operations before renewing emulators.'}
     $settings=Read-FlowConfig $Ui.ConfigPath;$reset=Get-LauncherResetSettings $Ui.ConfigPath;foreach($key in $reset.Keys){$settings[$key]=$reset[$key]}
     Assert-LauncherRenewalClosed $settings
     $inventory=Get-BootInventory $settings;$journal=Read-LauncherRenewal $settings
@@ -130,7 +130,7 @@ function Start-LauncherUiRenewal {
     try{
         $null=$worker.AddScript('param($Definitions,$Settings,$StopPath);$ErrorActionPreference="Stop";. ([scriptblock]::Create($Definitions));Invoke-LauncherRenewal $Settings $StopPath').AddArgument($definitions).AddArgument($settings).AddArgument($stop)
         $Ui.RenewTask=@{Worker=$worker;Handle=$worker.BeginInvoke();StopPath=$stop;InfoRead=0};Set-LauncherUiProperty $Ui.Renew Text 'Cancel renewal'
-        foreach($name in @('Start','Stop','Save','Reload','Reset','SkipRepair','ExportData','ImportData','ReplaceSd','AccountForm','Arrange','InstancesPerRow','ServerGroup','PiaGroup','PiaRefresh','PiaCaptureCurrent','LaunchMode','ForceClose','StopClose','CloseEmulators')){Set-LauncherUiProperty $Ui[$name] Enabled $false}
+        foreach($name in @('Start','Stop','Save','Reload','Reset','SkipRepair','ExportData','ImportData','AccountForm','Arrange','InstancesPerRow','ServerGroup','PiaGroup','PiaRefresh','PiaCaptureCurrent','LaunchMode','ForceClose','StopClose','CloseEmulators')){Set-LauncherUiProperty $Ui[$name] Enabled $false}
         foreach($name in @('Settings','ServerLinks','GroupServerLink','EndpointProxy')){Set-LauncherUiProperty $Ui[$name] ReadOnly $true}
         if($Ui.Tabs){$Ui.Tabs.SelectedTab=$Ui.LogTab};Set-LauncherUiProperty $Ui.Status Text 'Renewing emulators - keep all instances closed'
         Add-LauncherUiLog "Emulator renewal started. Current Delta A/B and PIA data will transfer to fresh template copies.`r`n"
@@ -451,7 +451,7 @@ function Initialize-LauncherPiaCaptureToggle {
     $control.Add_CheckedChanged({
         if($Ui.LoadingPiaCapture){return}
         try{
-            if((Test-LauncherRunning $Ui.Directory) -or $Ui.ForceClosePending -or $Ui.ForceCloseTask -or $Ui.ExportTask -or $Ui.ImportTask -or $Ui.SdTask -or $Ui.AccountFormTask){throw 'Stop the tool and wait for the current operation before changing VPN capture flags.'}
+            if((Test-LauncherRunning $Ui.Directory) -or $Ui.ForceClosePending -or $Ui.ForceCloseTask -or $Ui.ExportTask -or $Ui.ImportTask -or $Ui.AccountFormTask){throw 'Stop the tool and wait for the current operation before changing VPN capture flags.'}
             $settings=Get-LauncherRuntimeSettings $Ui.ConfigPath;$settings.ConfigFilePath=$Ui.ConfigPath
             $values=Read-LauncherUiConfig $Ui.ConfigPath;$settings.ExcludedLdPlayerIds=$values.ExcludedLdPlayerIds
             $count=Set-LauncherPiaCaptureRequests $settings ([bool]$Ui.PiaCaptureCurrent.Checked)
@@ -1376,7 +1376,7 @@ function Start-LauncherUiAccountForm {
     if($Ui.AccountFormTask){Stop-LauncherUiAccountForm;return}
     if(Test-LauncherRunning $Ui.Directory){throw 'Stop the tool before filling account forms. Keep the emulators and app entry screens open.'}
     $resetActive=$Ui.Operation -eq 'Reset' -and (($Ui.Process -and -not $Ui.Process.HasExited) -or (Test-LauncherRunning $Ui.Directory))
-    if($Ui.ForceClosePending -or $Ui.ForceCloseTask -or $Ui.ExportTask -or $Ui.ImportTask -or $Ui.SdTask -or $resetActive){throw 'Wait for the current emulator operation to finish.'}
+    if($Ui.ForceClosePending -or $Ui.ForceCloseTask -or $Ui.ExportTask -or $Ui.ImportTask -or $resetActive){throw 'Wait for the current emulator operation to finish.'}
     $settings=Get-LauncherRuntimeSettings $Ui.ConfigPath
     $values=Read-LauncherUiConfig $Ui.ConfigPath;$settings.ExcludedLdPlayerIds=$values.ExcludedLdPlayerIds
     if($Ui.Settings){$null=$Ui.Settings.EndEdit();foreach($row in $Ui.Settings.Rows){if($row.Tag -eq 'ExcludedLdPlayerIds'){$settings.ExcludedLdPlayerIds=[string]$row.Cells[1].Value}}}
@@ -1388,7 +1388,7 @@ function Start-LauncherUiAccountForm {
     try{
         $null=$worker.AddScript('param($Definitions,$Settings) $ErrorActionPreference="Stop";. ([scriptblock]::Create($Definitions));Invoke-LauncherFillAccountForms $Settings').AddArgument(($definitions -join "`n")).AddArgument($settings)
         $handle=$worker.BeginInvoke();$Ui.AccountFormTask=@{Worker=$worker;Handle=$handle;StopPath=$stop;InfoRead=0}
-        foreach($name in @('Renew','Start','Stop','Save','Reload','Reset','ResetCount','SkipRepair','ExportData','ImportData','ReplaceSd','Arrange','InstancesPerRow','ServerGroup','PiaGroup','PiaRefresh','PiaCaptureCurrent','LaunchMode','ForceClose','StopClose','CloseEmulators')){
+        foreach($name in @('Renew','Start','Stop','Save','Reload','Reset','ResetCount','SkipRepair','ExportData','ImportData','Arrange','InstancesPerRow','ServerGroup','PiaGroup','PiaRefresh','PiaCaptureCurrent','LaunchMode','ForceClose','StopClose','CloseEmulators')){
             Set-LauncherUiProperty $Ui[$name] Enabled $false
         }
         Set-LauncherUiProperty $Ui.Status Text 'Filling Create Account forms...'
@@ -1976,7 +1976,7 @@ function Arrange-LauncherCompactToolbar {
     $plan=@(
         @{Row=0;Name='Start';Width=72},@{Row=0;Name='Stop';Width=64},@{Row=0;Name='ServerGroup';Width=135},@{Row=0;Name='PiaGroupBox';Width=258},@{Row=0;Name='LaunchMode';Width=136},@{Row=0;Name='PiaCaptureCurrent';Width=220},
         @{Row=1;Name='Save';Width=110},@{Row=1;Name='Reload';Width=75},@{Row=1;Name='ArrangeBox';Width=196},@{Row=1;Name='AccountForm';Width=195},@{Row=1;Name='ExportData';Width=120},@{Row=1;Name='ImportData';Width=120},
-        @{Row=2;Name='Reset';Width=134},@{Row=2;Name='ReplaceSd';Width=150},@{Row=2;Name='Renew';Width=165},@{Row=2;Name='StopClose';Width=178},@{Row=2;Name='CloseEmulators';Width=126},@{Row=2;Name='ForceClose';Width=158}
+        @{Row=2;Name='Reset';Width=134},@{Row=2;Name='Renew';Width=165},@{Row=2;Name='StopClose';Width=178},@{Row=2;Name='CloseEmulators';Width=126},@{Row=2;Name='ForceClose';Width=158}
     )
     foreach($item in $plan){
         $control=$Ui[$item.Name];if(-not $control){continue}
@@ -2881,182 +2881,6 @@ function Reject-LauncherPiaLocation {
 
 
 function Get-LauncherVpnTime {return [datetime]::UtcNow}
-function Assert-LauncherSdBackupsReady {
-    param($Settings=$Config)
-    $state=$Settings.RestoreStateDirectory
-    if(-not $state){
-        $hash=[Security.Cryptography.SHA256]::Create()
-        try{$digest=[BitConverter]::ToString($hash.ComputeHash([Text.Encoding]::UTF8.GetBytes([IO.Path]::GetFullPath($Settings.LdPlayerInstallPath).ToLowerInvariant()))).Replace('-','').Substring(0,24)}finally{$hash.Dispose()}
-        $state=Join-Path (Get-LauncherConfigRoot $Settings.ConfigFilePath) ('restore\'+$digest)
-    }
-    $path=Join-Path $state 'sd-replacement.json'
-    if([IO.File]::Exists($path)){
-        $journal=ConvertFrom-Json ([IO.File]::ReadAllText($path))
-        if($journal.Kind -ceq 'TemplateSdReplacement' -and $journal.Phase -ne 'Completed' -and @($journal.Backups).Count){throw 'SD backup updates are unfinished. Use Replace all SD cards to resume before starting the tool.'}
-    }
-}
-function Assert-LauncherSdClosed {
-    param($Settings)
-    try{Assert-AllBackupEmulatorsClosed $Settings}catch{throw 'Close all LDPlayer instances and their background processes before replacing SD disks, including LDPlayer 0.'}
-}
-function Start-LauncherUiSdReplacement {
-    if($Ui.RenewTask){throw 'Wait for emulator renewal to finish or cancel it first.'}
-
-    if($Ui.AccountFormTask){throw 'Wait for account form filling to finish or cancel it first.'}
-
-    if($Ui.SdTask){[IO.File]::WriteAllText($Ui.SdTask.StopPath,'stop');Set-LauncherUiProperty $Ui.ReplaceSd Text 'Cancelling SD copy...';return}
-    if(($Ui.Process -and -not $Ui.Process.HasExited) -or (Test-LauncherRunning $Ui.Directory) -or $Ui.ExportTask -or $Ui.ImportTask -or $Ui.ArrangeTask -or $Ui.ForceClosePending -or $Ui.ForceCloseTask){throw 'Stop the tool and wait for other operations before replacing SD disks.'}
-    $settings=Read-FlowConfig $Ui.ConfigPath
-    Assert-LauncherRenewalFinished $settings
-    Assert-LauncherSdClosed $settings
-    $inventory=Get-BootInventory $settings;$count=@($inventory.Keys|Where-Object{[int]$_ -gt 0}).Count
-    if(-not $inventory.ContainsKey(0) -or -not $count){throw 'LDPlayer 0 and at least one destination emulator must exist.'}
-    $message="Replace SD contents in ALL $count registered emulators except LDPlayer 0, including excluded IDs, AND all existing saved emulator backups?`r`n`r`nSource: installed LDPlayer 0 sdcard.vmdk.`r`nExisting destination SD files, scripts and preferences will be overwritten. Backup SD checksums will be updated. Data disks and VM identities stay unchanged. All emulators must remain closed."
-    if([Windows.Forms.MessageBox]::Show($Ui.Form,$message,'Replace all SD cards',[Windows.Forms.MessageBoxButtons]::YesNo,[Windows.Forms.MessageBoxIcon]::Warning) -ne [Windows.Forms.DialogResult]::Yes){return}
-    $text=[IO.File]::ReadAllText($Ui.LauncherPath);$marker=':LAUNCHER_'+'POWERSHELL';$t=$null;$e=$null
-    $ast=[Management.Automation.Language.Parser]::ParseInput($text.Substring($text.LastIndexOf($marker)+$marker.Length),[ref]$t,[ref]$e);if($e.Count){throw 'Could not prepare the SD replacement worker.'}
-    $definitions=$ast.FindAll({param($n)$n -is [Management.Automation.Language.FunctionDefinitionAst]},$true).Extent.Text -join "`n"
-    $worker=[Management.Automation.PowerShell]::Create();$stop=Join-Path ([IO.Path]::GetTempPath()) ('launcher-sd-'+[guid]::NewGuid().ToString('N')+'.stop')
-    try{
-        $null=$worker.AddScript('param($Definitions,$Settings,$StopPath) $ErrorActionPreference="Stop"; . ([scriptblock]::Create($Definitions)); Invoke-LauncherSdReplacement $Settings $StopPath').AddArgument($definitions).AddArgument($settings).AddArgument($stop)
-        $Ui.SdTask=@{Worker=$worker;Handle=$worker.BeginInvoke();StopPath=$stop};Set-LauncherUiProperty $Ui.ReplaceSd Text 'Cancel SD replacement'
-        if($Ui.Tabs){$Ui.Tabs.SelectedTab=$Ui.LogTab};Add-LauncherUiLog "Replacing emulator and saved-backup SD disks from LDPlayer 0.`r`n";Update-LauncherUi
-    }catch{$worker.Dispose();throw}
-}
-function Copy-LauncherSdDisk {
-    param([string]$Source,[string]$Stage,[string]$StopPath)
-    return [LauncherOfflineSession]::CopyVerified($Source,$Stage,$StopPath,$true)
-}
-function Get-LauncherSdTarget {
-    param($Settings,[int]$Id,[string]$SourceUuid)
-    if($Id -le 0){throw 'LDPlayer 0 cannot be a destination.'}
-    $vms=Join-Path $Settings.LdPlayerInstallPath 'vms';$root=Join-Path $vms "leidian$Id";$path=Join-Path $root 'sdcard.vmdk'
-    Assert-LauncherManagedPath $path $vms
-    $vm=Join-Path $root 'leidian.vbox';Assert-LauncherManagedPath $vm $vms
-    if(-not [IO.File]::Exists($vm)){throw "LDPlayer $Id has no leidian.vbox. Its SD disk was kept."}
-    $xml=[xml]::new();$xml.XmlResolver=$null;$xml.Load($vm);$machine=$xml.SelectSingleNode('//*[local-name()="Machine"]')
-    if(-not $machine -or $machine.name -cne "leidian$Id"){throw "LDPlayer $Id VM identity is invalid."}
-    $disks=@($machine.SelectNodes('.//*[local-name()="HardDisk"]')|Where-Object{[IO.Path]::GetFileName([string]$_.location) -ieq 'sdcard.vmdk'})
-    if($disks.Count -gt 1){throw "LDPlayer $Id has duplicate SD registrations."}
-    $uuid=Get-TemplateTargetUuid $SourceUuid 0 $Id
-    if($disks.Count){
-        $location=[string]$disks[0].location
-        $resolved=if([IO.Path]::IsPathRooted($location)){[IO.Path]::GetFullPath($location)}else{[IO.Path]::GetFullPath((Join-Path $root $location))}
-        $uuid=([string]$disks[0].uuid).Trim('{}')
-        if($resolved -ine [IO.Path]::GetFullPath($path) -or $uuid -notmatch '^[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}$'){throw "LDPlayer $Id SD registration is invalid."}
-    }
-    if([IO.File]::Exists($path)){$lock=[IO.File]::Open($path,[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None);$lock.Dispose()}
-    return @{Id=$Id;Target=$path;Uuid=$uuid;VmHash=(Get-FileHash -LiteralPath $vm).Hash;Phase='Pending';Hash=''}
-}
-function Invoke-LauncherSdReplacement {
-    param($Settings,[string]$StopPath)
-    $Config=$Settings;$directory=Get-LauncherConfigRoot $Settings.ConfigFilePath;$vms=Join-Path $Settings.LdPlayerInstallPath 'vms'
-    $source=Join-Path $vms 'leidian0\sdcard.vmdk';Assert-LauncherManagedPath $source $vms
-    $state=Join-Path $Settings.RestoreStateDirectory 'sd-replacement.json';Assert-LauncherManagedPath $state $directory
-    $mutexes=@();$held=@();$sourceLock=$null
-    try{
-        foreach($name in @((Get-LauncherRunPaths $directory).MutexName,$Settings.RestoreMutexName,($Settings.RestoreMutexName+'-NewInstance'))){
-            $mutex=[Threading.Mutex]::new($false,$name);$mutexes+=,$mutex;$acquired=$false
-            try{$acquired=$mutex.WaitOne(0)}catch [Threading.AbandonedMutexException]{$acquired=$true}
-            $held+=,$acquired;if(-not $acquired){throw 'Another launcher operation is active. No SD disk was replaced.'}
-        }
-        Assert-LauncherSdClosed $Settings
-        $inventory=Get-BootInventory $Settings
-        if(-not $inventory.ContainsKey(0)){throw 'LDPlayer 0 must exist as the SD source.'}
-        $ids=@($inventory.Keys|Where-Object{[int]$_ -gt 0}|ForEach-Object{[int]$_}|Sort-Object -Unique)
-        if(-not $ids.Count){throw 'No destination emulator exists.'}
-        $sourceLock=[IO.File]::Open($source,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
-        $sourceHash=(Get-FileHash -LiteralPath $source).Hash;$sourceUuid=(Get-TemplateDiskDescriptor $source).Uuid
-        $journal=$null
-        if([IO.File]::Exists($state)){$journal=ConvertFrom-Json ([IO.File]::ReadAllText($state))}
-        if($journal -and $journal.Phase -ne 'Completed'){
-            if($journal.Kind -cne 'TemplateSdReplacement' -or $journal.Token -notmatch '^[a-f0-9]{32}$' -or $journal.SourceHash -ine $sourceHash -or $journal.Length -ne $sourceLock.Length){throw 'The unfinished SD operation has a different template. Restore the original LDPlayer 0 SD disk before resuming.'}
-            if($journal.Rows.Count -ne $ids.Count -or (@($journal.Rows|ForEach-Object{[int]$_.Id}|Sort-Object -Unique) -join ',') -cne ($ids -join ',')){throw 'The emulator list changed during SD replacement. Restore the original list before resuming.'}
-            $sourceUuid=$journal.SourceUuid
-            Write-Host 'Resuming the unfinished SD replacement.'
-        }else{
-            if(-not $sourceUuid){$sourceUuid=[guid]::NewGuid().ToString()}
-            $rows=@();$uuids=@{}
-            foreach($id in $ids){
-                $row=Get-LauncherSdTarget $Settings $id $sourceUuid
-                if($uuids.ContainsKey($row.Uuid.ToLowerInvariant()) -or $row.Uuid -ieq $sourceUuid){throw 'Destination SD registrations reuse a disk UUID. Resolve that registration conflict before replacing disks.'}
-                $uuids[$row.Uuid.ToLowerInvariant()]=$true;$rows+=,$row
-            }
-            $journal=@{Kind='TemplateSdReplacement';Token=[guid]::NewGuid().ToString('N');Phase='Working';SourceHash=$sourceHash;SourceUuid=$sourceUuid;Length=$sourceLock.Length;Rows=$rows}
-            $null=[IO.Directory]::CreateDirectory($Settings.RestoreStateDirectory);Write-TemplateStageManifest $state $journal
-        }
-        if(-not ($journal.PSObject.Properties.Name -contains 'Backups') -and -not ($journal -is [hashtable] -and $journal.ContainsKey('Backups'))){
-            $plans=@(Get-LauncherSdBackupPlans $Settings $sourceUuid)
-            if($journal -is [hashtable]){$journal.Backups=$plans}else{$journal|Add-Member NoteProperty Backups $plans -Force}
-            Write-TemplateStageManifest $state $journal
-        }
-        Initialize-OfflineDiskNative
-        foreach($row in $journal.Rows){
-            if([IO.File]::Exists($StopPath)){throw [OperationCanceledException]::new('SD replacement cancelled. Use the same button to resume.')}
-            Assert-LauncherSdClosed $Settings
-            $current=Get-LauncherSdTarget $Settings ([int]$row.Id) $sourceUuid
-            if($row.Target -ine $current.Target -or $row.Uuid -ine $current.Uuid -or $row.VmHash -ine $current.VmHash){throw 'Destination VM registration changed. SD replacement remains unfinished.'}
-            $target=$current.Target;$stage=$target+'.sd-replace-'+$journal.Token+'.tmp';Assert-LauncherManagedPath $stage $vms
-            if($row.Hash -and $row.Phase -in @('Installing','Completed') -and (Test-InstanceRestorationDisk $target $journal.Length $row.Hash $row.Uuid)){
-                $row.Phase='Completed';Write-TemplateStageManifest $state $journal;continue
-            }
-            if($row.Phase -eq 'Completed'){throw "LDPlayer $($row.Id) SD changed after it was replaced. The unfinished operation was kept for inspection."}
-            Write-Host "LDPlayer $($row.Id): copying and verifying LDPlayer 0 SD disk..."
-            if(-not ($row.Hash -and (Test-InstanceRestorationDisk $stage $journal.Length $row.Hash $row.Uuid))){
-                $hash=Copy-LauncherSdDisk $source $stage $StopPath
-                if($hash -ine $journal.SourceHash -or (Get-FileHash -LiteralPath $stage).Hash -ine $journal.SourceHash){throw 'The template SD copy did not verify. Destination disk was kept.'}
-                Set-TemplateDiskHostUuid $stage $row.Uuid
-                $row.Hash=(Get-FileHash -LiteralPath $stage).Hash
-                if(-not (Test-InstanceRestorationDisk $stage $journal.Length $row.Hash $row.Uuid)){throw 'The staged SD disk failed verification.'}
-                $row.Phase='Staged';Write-TemplateStageManifest $state $journal
-            }
-            Assert-LauncherSdClosed $Settings
-            $current=Get-LauncherSdTarget $Settings ([int]$row.Id) $sourceUuid
-            if($current.VmHash -ine $row.VmHash -or $current.Uuid -ine $row.Uuid){throw 'The destination registration changed before installation.'}
-            if([IO.File]::Exists($StopPath)){throw [OperationCanceledException]::new('Stopped before SD installation. Use the same button to resume.')}
-            $row.Phase='Installing';Write-TemplateStageManifest $state $journal
-            if([IO.File]::Exists($target)){[IO.File]::Replace($stage,$target,[NullString]::Value)}else{[IO.File]::Move($stage,$target)}
-            if(-not (Test-InstanceRestorationDisk $target $journal.Length $row.Hash $row.Uuid)){throw 'Installed SD disk verification failed. The operation remains unfinished.'}
-            $row.Phase='Completed';Write-TemplateStageManifest $state $journal
-            Write-Host "LDPlayer $($row.Id): SD replacement verified."
-        }
-        foreach($backup in @($journal.Backups)){Update-LauncherSdBackup $Settings $journal $backup $state $source $StopPath}
-        Assert-LauncherSdClosed $Settings
-        if(@($journal.Rows|Where-Object{$_.Phase -ne 'Completed'}).Count -or @($journal.Backups|Where-Object{$_.Phase -ne 'Completed'}).Count){throw 'Some SD replacements remain unfinished.'}
-        $journal.Phase='Completed';Write-TemplateStageManifest $state $journal
-        return @{Count=$journal.Rows.Count;Backups=@($journal.Backups).Count}
-    }finally{if($sourceLock){$sourceLock.Dispose()};for($i=$mutexes.Count-1;$i -ge 0;$i--){if($held[$i]){$mutexes[$i].ReleaseMutex()};$mutexes[$i].Dispose()}}
-}
-
-function Update-LauncherUiSdReplacement {
-    $task=$Ui.SdTask
-    if($task -and -not $task.Completing){
-        foreach($entry in @($task.Worker.Streams.Information.ReadAll())){if($entry.MessageData){Add-LauncherUiLog ([string]$entry.MessageData+"`r`n")}}
-        if($task.Handle.IsCompleted){
-            $task.Completing=$true
-            try{
-                $result=@($task.Worker.EndInvoke($task.Handle));if($task.Worker.HadErrors){throw $task.Worker.Streams.Error[0].Exception}
-                if(-not $result.Count -or -not $result[-1].Count){throw 'SD replacement returned no completed result.'}
-                $message="Replaced and verified $($result[-1].Count) emulator SD disks and $($result[-1].Backups) saved SD backups."
-                Add-LauncherUiLog ($message+"`r`n");Show-LauncherAppDataNotice $message 'SD replacement complete'
-            }catch{
-                $message='SD replacement did not finish: '+(Get-LauncherImportFailureMessage $_)+'. Use the button again to resume.';Add-LauncherUiLog ($message+"`r`n")
-                if(-not [IO.File]::Exists($task.StopPath)){Show-LauncherAppDataNotice $message 'SD replacement' -Failure}
-            }finally{$task.Worker.Dispose();if([IO.File]::Exists($task.StopPath)){[IO.File]::Delete($task.StopPath)};$Ui.SdTask=$null;Set-LauncherUiProperty $Ui.ReplaceSd Text 'Replace all SD cards'}
-        }
-    }
-    if(-not $Ui.ReplaceSd){return}
-    $active=[bool]$Ui.SdTask
-    Set-LauncherUiProperty $Ui.ReplaceSd Enabled ([bool]($active -or (-not ($Ui.Process -and -not $Ui.Process.HasExited) -and -not (Test-LauncherRunning $Ui.Directory) -and -not $Ui.ExportTask -and -not $Ui.ImportTask -and -not $Ui.ArrangeTask -and -not $Ui.ForceClosePending -and -not $Ui.ForceCloseTask)))
-    if($active){
-        foreach($name in @('Start','Stop','StopClose','Save','Reload','Reset','ResetCount','SkipRepair','ForceClose','Arrange','ExportData','ImportData','EnableVpnCheck','ServerGroup')){Set-LauncherUiProperty $Ui[$name] Enabled $false}
-        foreach($name in @('Settings','ServerLinks','GroupServerLink','EndpointProxy')){Set-LauncherUiProperty $Ui[$name] ReadOnly $true}
-        Set-LauncherUiProperty $Ui.Status Text 'Replacing SD disks - all emulators must remain closed'
-        Set-LauncherUiProperty $Ui.Workers Text 'Workers: stopped during SD replacement'
-    }
-}
-function Update-LauncherSdBackup {param($Settings,$Journal,$Row,[string]$Path)return}
-function Get-LauncherSdBackupPlans {param($Settings,[string]$SourceUuid)return @()}
 
 
 
@@ -3865,8 +3689,6 @@ function Start-LauncherUiAppDataExport {
 
     if($Ui.AccountFormTask){throw 'Wait for account form filling to finish or cancel it first.'}
 
-    if($Ui.SdTask){throw 'Wait for SD replacement to finish or cancel it first.'}
-
     if($Ui.ImportTask){throw 'Wait for app-data import to finish or cancel it first.'}
     if($Ui.ExportTask){[IO.File]::WriteAllText($Ui.ExportTask.StopPath,'stop');Set-LauncherUiProperty $Ui.ExportData Text 'Cancelling export...';Set-LauncherUiProperty $Ui.ExportData Enabled $false;return}
     if(($Ui.Process -and -not $Ui.Process.HasExited) -or (Test-LauncherRunning $Ui.Directory) -or $Ui.ForceClosePending -or $Ui.ForceCloseTask -or $Ui.ArrangeTask){throw 'Stop the tool and wait for other operations before exporting app data.'}
@@ -4260,8 +4082,6 @@ function Start-LauncherUiAppDataImport {
 
     if($Ui.AccountFormTask){throw 'Wait for account form filling to finish or cancel it first.'}
 
-    if($Ui.SdTask){throw 'Wait for SD replacement to finish or cancel it first.'}
-
     if($Ui.ImportTask){[IO.File]::WriteAllText($Ui.ImportTask.StopPath,'stop');Set-LauncherUiProperty $Ui.ImportData Text 'Cancelling import...';return}
     if($Ui.ExportTask -or ($Ui.Process -and -not $Ui.Process.HasExited) -or (Test-LauncherRunning $Ui.Directory) -or $Ui.ForceClosePending -or $Ui.ForceCloseTask -or $Ui.ArrangeTask){throw 'Stop other launcher operations before importing.'}
     $settings=Read-FlowConfig $Ui.ConfigPath;$reset=Get-LauncherResetSettings $Ui.ConfigPath;foreach($key in $reset.Keys){$settings[$key]=$reset[$key]};$settings.ImportOfflineActive=$true
@@ -4651,14 +4471,7 @@ function Invoke-InstanceRestoration {
 
 
 
-function Test-InstanceRestorationDisk {
-    param([string]$Path,[long]$Length,[string]$Hash,[string]$Uuid)
-    if(-not [IO.File]::Exists($Path)){return $false}
-    $item=Get-Item -LiteralPath $Path
-    if($item.Length -ne $Length){return $false}
-    try{if((Get-TemplateDiskDescriptor $Path).Uuid -ine $Uuid){return $false}}catch{return $false}
-    return (Get-FileHash -LiteralPath $Path).Hash -ieq $Hash
-}
+
 function Test-EmulatorPoolReplacementQueued {
     param($Record)
     return ($Record.StartupReplacementPriority -or ($Record.State -and ($Record.State.PendingInstanceRestoration -or $Record.State.PendingEmulatorRestore)))
@@ -4697,7 +4510,7 @@ function Clear-LauncherRecoveryQueues {
                 if($stage.Name -match '^\.session-recovery-[a-f0-9]{32}$'){Remove-LauncherSessionRecoveryStage $stage.FullName $item.FullName}
             }
             foreach($file in @(Get-ChildItem -LiteralPath $item.FullName -Force -File)){
-                if($file.Name -match '^(?:data|sdcard)[.]vmdk[.](?:recovery|sd-replace)-[a-f0-9]{32}[.]tmp$|^(?:data|sdcard)[.]vmdk[.]copy[.]tmp$'){Remove-LauncherQueueItem $file.FullName $vms}
+                if($file.Name -match '^(?:data|sdcard)[.]vmdk[.]recovery-[a-f0-9]{32}[.]tmp$|^(?:data|sdcard)[.]vmdk[.]copy[.]tmp$'){Remove-LauncherQueueItem $file.FullName $vms}
             }
         }elseif($item.Name -match '^[.](?:joiner|launcher)-(?:template|replacement|reset|cleanup)-\d+-[a-f0-9]{32}$|^[.]launcher-import-(?:reserved|created)-\d+[.]json$'){
             Remove-LauncherQueueItem $item.FullName $vms
@@ -9993,8 +9806,6 @@ function Start-LauncherUiStopAndClose {
 
 
     Stop-LauncherUiAccountForm
-    if($Ui.SdTask){throw 'Wait for SD replacement to finish or cancel it first.'}
-
     if($Ui.ExportTask -or $Ui.ImportTask){throw 'Wait for app-data export/import to finish or cancel it first.'}
     if($Ui.ForceClosePending -or $Ui.ForceCloseTask){return}
     $Ui.CloseWithoutApps=[bool]$WithoutApps
@@ -10009,8 +9820,6 @@ function Start-LauncherUiStopAndClose {
 
 function Confirm-LauncherUiForceClose {
     if($Ui.RenewTask){throw 'Wait for emulator renewal to finish or cancel it first.'}
-
-    if($Ui.SdTask){throw 'Wait for SD replacement to finish or cancel it first.'}
 
     if($Ui.ExportTask -or $Ui.ImportTask){throw 'Wait for app-data export/import to finish or cancel it first.'}
     if($Ui.ForceClosePending -or $Ui.ForceCloseTask){return}
@@ -10098,8 +9907,6 @@ function Get-LauncherWindowLayoutSettings {
 
 function Start-LauncherUiWindowArrangement {
     if($Ui.RenewTask){throw 'Wait for emulator renewal to finish or cancel it first.'}
-
-    if($Ui.SdTask){throw 'Wait for SD replacement to finish or cancel it first.'}
 
     if($Ui.ExportTask -or $Ui.ImportTask){throw 'Wait for app-data export/import to finish or cancel it first.'}
     if($Ui.ForceClosePending -or $Ui.ForceCloseTask){throw 'Wait for force close to finish.'}
@@ -10319,8 +10126,6 @@ function Update-LauncherUiInputSizes {
 
 function Save-LauncherUiSettings {
     if($Ui.RenewTask){throw 'Wait for emulator renewal to finish or cancel it first.'}
-
-    if($Ui.SdTask){throw 'Wait for SD replacement to finish or cancel it first.'}
 
     if(Test-LauncherRunning $Ui.Directory){throw 'Stop the tool before changing settings.'}
     $null=$Ui.Settings.EndEdit()
@@ -10751,7 +10556,6 @@ function Confirm-LauncherUiReset {
 
     if($Ui.AccountFormTask){throw 'Wait for account form filling to finish or cancel it first.'}
 
-    if($Ui.SdTask){throw 'Wait for SD replacement to finish or cancel it first.'}
     if($Ui.ExportTask -or $Ui.ImportTask){throw 'Wait for app-data export/import to finish or cancel it first.'}
     if($Ui.ForceClosePending -or $Ui.ForceCloseTask){throw 'Wait for force close to finish.'}
     if(($Ui.Process -and -not $Ui.Process.HasExited) -or (Test-LauncherRunning $Ui.Directory)){throw 'Stop the tool before creating emulator copies.'}
@@ -10836,8 +10640,6 @@ function Start-LauncherUiRun {
     if($Ui.RenewTask){throw 'Wait for emulator renewal to finish or cancel it first.'}
 
     if($Ui.AccountFormTask){throw 'Wait for account form filling to finish or cancel it first.'}
-
-    if($Ui.SdTask){throw 'Wait for SD replacement to finish or cancel it first.'}
 
     if($Ui.ExportTask -or $Ui.ImportTask){throw 'Wait for app-data export/import to finish or cancel it first.'}
     if($Ui.ForceClosePending -or $Ui.ForceCloseTask){throw 'Wait for force close to finish.'}
@@ -10946,7 +10748,7 @@ function Update-LauncherUi {
     Complete-LauncherUiForceClose
     if($Ui.OutputSink){Add-LauncherUiLog ($Ui.OutputSink.Drain())}
     $ownRunning=$Ui.Process -and -not $Ui.Process.HasExited
-    $busy=[bool]($ownRunning -or (-not $Ui.ExportTask -and -not $Ui.ImportTask -and -not $Ui.SdTask -and (Test-LauncherRunning $Ui.Directory)))
+    $busy=[bool]($ownRunning -or (-not $Ui.ExportTask -and -not $Ui.ImportTask -and (Test-LauncherRunning $Ui.Directory)))
     $forceBusy=[bool]($Ui.ForceClosePending -or $Ui.ForceCloseTask)
     if($busy -and -not $Ui.LastWasBusy){$null=$Ui.Settings.EndEdit()}
     Set-LauncherUiProperty $Ui.Settings ReadOnly ([bool]($busy -or $forceBusy))
@@ -10961,7 +10763,6 @@ function Update-LauncherUi {
     $canStart=-not $busy -and -not $forceBusy
     try{
         $savedSettings=Read-LauncherUiConfig $Ui.ConfigPath
-        if(-not $Ui.SdTask){$sdSettings=@{};foreach($key in $savedSettings.Keys){$sdSettings[$key]=$savedSettings[$key]};$sdSettings.ConfigFilePath=$Ui.ConfigPath;Assert-LauncherSdBackupsReady $sdSettings}
         if($busy -or $Ui.LastWasBusy){
             foreach($row in $Ui.Settings.Rows){if($row.Tag -ceq 'ExcludedLdPlayerIds' -and [string]$row.Cells[1].Value -cne [string]$savedSettings.ExcludedLdPlayerIds){$row.Cells[1].Value=[string]$savedSettings.ExcludedLdPlayerIds}}
         }
@@ -10983,7 +10784,6 @@ function Update-LauncherUi {
     Set-LauncherUiProperty $Ui.Arrange Enabled (-not $resetBusy -and -not $Ui.ArrangeTask -and -not $forceBusy)
     if($Ui.InstancesPerRow){Set-LauncherUiProperty $Ui.InstancesPerRow Enabled (-not $resetBusy -and -not $Ui.ArrangeTask -and -not $forceBusy)}
     if($Ui.ArrangeTask){Set-LauncherUiProperty $Ui.Reset Enabled $false;$canStart=$false}
-    if($Ui.SdTask){$canStart=$false}
     $canChooseGroup=$canStart
     if($canStart){$canStart=Test-LauncherPiaUiReady}
     Set-LauncherUiProperty $Ui.Start Enabled ([bool]$canStart)
@@ -11022,13 +10822,11 @@ function Update-LauncherUi {
     Update-LauncherTemplateWarningUi
     Update-DiskBackupWarningUi
     Update-LauncherUiAppDataExport
-
-    Update-LauncherUiSdReplacement
-    Set-LauncherUiProperty $Ui.AccountForm Enabled ([bool]($Ui.AccountFormTask -or (-not $busy -and -not $Ui.ForceClosePending -and -not $Ui.ForceCloseTask -and -not $Ui.ExportTask -and -not $Ui.ImportTask -and -not $Ui.SdTask -and -not $resetBusy)))
+    Set-LauncherUiProperty $Ui.AccountForm Enabled ([bool]($Ui.AccountFormTask -or (-not $busy -and -not $Ui.ForceClosePending -and -not $Ui.ForceCloseTask -and -not $Ui.ExportTask -and -not $Ui.ImportTask -and -not $resetBusy)))
     Update-LauncherPiaCaptureToggle
-    Set-LauncherUiProperty $Ui.PiaCaptureCurrent Enabled ([bool](-not $busy -and -not $forceBusy -and -not $Ui.AccountFormTask -and -not $Ui.ExportTask -and -not $Ui.ImportTask -and -not $Ui.SdTask))
+    Set-LauncherUiProperty $Ui.PiaCaptureCurrent Enabled ([bool](-not $busy -and -not $forceBusy -and -not $Ui.AccountFormTask -and -not $Ui.ExportTask -and -not $Ui.ImportTask))
 
-    Set-LauncherUiProperty $Ui.Renew Enabled ([bool](-not $busy -and -not $forceBusy -and -not $Ui.AccountFormTask -and -not $Ui.ExportTask -and -not $Ui.ImportTask -and -not $Ui.SdTask -and -not $Ui.ArrangeTask))
+    Set-LauncherUiProperty $Ui.Renew Enabled ([bool](-not $busy -and -not $forceBusy -and -not $Ui.AccountFormTask -and -not $Ui.ExportTask -and -not $Ui.ImportTask -and -not $Ui.ArrangeTask))
 }
 
 function Initialize-LauncherDarkControls {
@@ -11241,15 +11039,12 @@ function Show-LauncherUi {
     $importData=New-Object LauncherDarkButton;$Ui.ImportData=$importData;$importData.Text='Import app data'
     $importData.Size=[Drawing.Size]::new(142,36);$importData.Margin=[Windows.Forms.Padding]::new(0,4,8,4);$actions.Controls.Add($importData)
     $importData.Add_Click({try{Start-LauncherUiAppDataImport}catch{Add-LauncherUiLog ($_.Exception.Message+"`r`n");Show-LauncherAppDataNotice $_.Exception.Message 'App-data import' -Failure}})
-    $replaceSd=New-Object LauncherDarkButton;$Ui.ReplaceSd=$replaceSd;$replaceSd.Text='Replace all SD cards';$replaceSd.Size=[Drawing.Size]::new(175,36);$replaceSd.Margin=[Windows.Forms.Padding]::new(0,4,8,4);$actions.Controls.Add($replaceSd)
-    $replaceSd.Add_Click({try{Start-LauncherUiSdReplacement}catch{Add-LauncherUiLog ($_.Exception.Message+"`r`n");Show-LauncherAppDataNotice $_.Exception.Message 'SD replacement' -Failure}})
     Arrange-LauncherCompactToolbar
     $actions.Add_SizeChanged({if($Ui.Form.IsHandleCreated -and -not $Ui.Form.IsDisposed){$null=$Ui.Form.BeginInvoke([Action]{Update-LauncherUiToolbarHeight})}})
     $form.Add_Shown({Update-LauncherUiInputSizes;Update-LauncherUiToolbarHeight});$form.Add_Resize({Update-LauncherUiInputSizes;Update-LauncherUiToolbarHeight})
     $form.Add_FormClosing({
         param($sender,$event)
         if($Ui.RenewTask){$event.Cancel=$true;[IO.File]::WriteAllText($Ui.RenewTask.StopPath,'stop');return}
-        if($Ui.SdTask){$event.Cancel=$true;[IO.File]::WriteAllText($Ui.SdTask.StopPath,'stop');return}
         if($Ui.ImportTask){$event.Cancel=$true;[IO.File]::WriteAllText($Ui.ImportTask.StopPath,'stop');return}
         if($Ui.ExportTask){$event.Cancel=$true;[IO.File]::WriteAllText($Ui.ExportTask.StopPath,'stop');Add-LauncherUiLog 'Cancelling app-data export. Close the launcher after it finishes.';return}
         if($Ui.ForceClosePending -or $Ui.ForceCloseTask){$event.Cancel=$true;[Windows.Forms.MessageBox]::Show('Wait for the current instance-close operation to finish before closing the launcher.','Closing LDPlayer')|Out-Null;return}
