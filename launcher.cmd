@@ -5378,7 +5378,7 @@ function Get-HybridMarkerPhase {
     return [LauncherMarkerPixels]::Inspect($capture,$Bounds[0],$Bounds[1],$Bounds[2],$Bounds[3])
 }
 function Reset-HybridAppRecoveryTimers {
-    if($script:HybridApps){foreach($app in $script:HybridApps.Values){$app.RecoveryCheckUtc=$null}}
+    if($script:HybridApps){foreach($app in $script:HybridApps.Values){if($app.LastState -notin @('Unknown','Minimized','Closed')){$app.RecoveryCheckUtc=$null}}}
 }
 function Open-HybridAppOnFirstSetup {
     param([string]$Package,$App)
@@ -5527,6 +5527,20 @@ function Resolve-HybridGameStatusReadFailure {
     $script:AppWindowSnapshotTicks=0
     if($script:HybridPresenceSamples){$script:HybridPresenceSamples.Remove($package)}
     $null=Publish-GameAppObservation 'Unknown';$app.LastState='Unknown'
+    if($read.Data['AndroidServiceReadFailed']){
+        if($script:PoolRole -eq 'Monitor'){Assert-PoolSetupTurn}
+        $timeout=30;if($Config.AppStateRecoveryTimeout){$timeout=[int]$Config.AppStateRecoveryTimeout}
+        if(-not $app.RecoveryCheckUtc){$app.RecoveryCheckUtc=[datetime]::UtcNow;Write-FlowStatus "Android services unavailable. Retrying for ${timeout}s before restarting this emulator." -Key AndroidServiceRecovery -Emulator}
+        if(([datetime]::UtcNow-$app.RecoveryCheckUtc).TotalSeconds -lt $timeout){Wait-FlowPause ([math]::Max(1,[int]$Config.PollInterval));return $true}
+        if(-not $Config.LauncherVpnOnly){
+            if(-not $app.AttemptId){$app.AttemptId=[guid]::NewGuid().ToString('N')}
+            Register-GameAttemptFailure -Reason "Android services remained unavailable for ${timeout}s."
+        }
+        Write-FlowStatus 'Android services did not recover. Closing this emulator for a fresh startup.' -Key AndroidServiceRecovery -Emulator
+        Close-NoRootManagedInstance
+        $app.RecoveryCheckUtc=$null;$app.AttemptId=$null
+        $signal=[OperationCanceledException]::new('Android service timeout. This emulator will reopen through normal setup.');$signal.Data['PoolNeedsSetup']=$true;throw $signal
+    }
     $result=Confirm-HybridUnavailableAppState 'Unknown' $package $app $read.Message
     if($result -eq 'Recovered'){Open-HybridAppForSetup $package $app}
     return $true
@@ -7664,8 +7678,8 @@ function Ensure-SessionVpn {
         catch [TimeoutException]{
             if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped before PIA recovery.')}
             if($_.Exception.Data['PiaStartupVpnStatusUnavailable']){
-                Write-FlowStatus 'VPN connection status unavailable. Queued for another setup check.' -Key PiaStartupVpn -Emulator
-                $waiting=[OperationCanceledException]::new('Waiting for the initial VPN connection check.');$waiting.Data['PoolNeedsSetup']=$true;throw $waiting
+                $failure=New-GameStatusReadError 'Android VPN connection status is unavailable.' $_.Exception
+                $failure.Data['AndroidServiceReadFailed']=$true;throw $failure
             }
             if($_.Exception.Data['PiaReaderUnavailable']){
                 Write-FlowStatus 'PIA controls are not ready. Retrying the reader transfer; the VPN is left unchanged.' -Key PiaReader -Emulator
@@ -7693,10 +7707,8 @@ function Ensure-SessionVpn {
                 $waiting=[OperationCanceledException]::new('Waiting to verify the VPN public IP.');$waiting.Data['PoolNeedsSetup']=$true;throw $waiting
             }
             if($_.Exception.Data['PiaGameCheckUnavailable']){
-                $script:PiaRecoveryBoot=$script:AppDataBootIdentity
-                Invoke-LauncherPiaRecovery -GameCheck
-                Wait-FlowPause ([math]::Max(1,[int]$Config.VpnPollInterval))
-                continue
+                $failure=New-GameStatusReadError 'Android game-app process information is unavailable.' $_.Exception
+                $failure.Data['AndroidServiceReadFailed']=$true;throw $failure
             }
             $rotateLocation=$_.Exception.Data['PiaConnectionTimeout'] -and -not (Read-LauncherPiaAssignment)
             if($rotateLocation){
@@ -8264,7 +8276,11 @@ function Reset-AppCrashTracking {
 
 function Sync-AppCrashBoot {
     param([long]$BootIdentity)
-    if($BootIdentity -gt 0 -and $script:AppCrashBoot -ne $BootIdentity){Reset-AppCrashTracking;$script:AppCrashBoot=$BootIdentity}
+    if($BootIdentity -gt 0 -and $script:AppCrashBoot -ne $BootIdentity){
+        $counts=$script:AppAttemptFailureCounts;$attempts=$script:AppFailureLastAttempt;$reasons=$script:AppFailureLastReason;$pending=$script:AppAttemptReplacementPending
+        Reset-AppCrashTracking;$script:AppCrashBoot=$BootIdentity
+        $script:AppAttemptFailureCounts=$counts;$script:AppFailureLastAttempt=$attempts;$script:AppFailureLastReason=$reasons;$script:AppAttemptReplacementPending=$pending
+    }
 }
 
 function Reset-JoinedAppCrashCount {
