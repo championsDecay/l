@@ -805,16 +805,8 @@ function Get-LauncherSessionBackupFilePlan {
 
 function Read-LauncherPiaAssignment {
     param($Settings=$Config,[int]$Id=$InstanceIndex)
-    $path=Get-LauncherPiaAssignmentPath $Settings $Id
-    Assert-LauncherManagedPath $path (Get-DiskBackupRoot $Settings)
-    if(-not [IO.File]::Exists($path)){return $null}
-    try{
-        if((Get-Item -LiteralPath $path).Length -gt 16384){throw 'Oversized assignment.'}
-        $record=ConvertFrom-Json ([IO.File]::ReadAllText($path))
-        if($record.Version -ne 1 -or $record.EmulatorId -ne $Id -or $record.Country -cnotmatch '^[A-Z]{2}$' -or $record.LocationId -notmatch '^[A-Za-z0-9_.-]{1,120}$' -or -not $record.LocationName -or $record.LocationName.Length -gt 160 -or $record.LocationName -match '[\x00-\x1f]'){throw 'Invalid VPN assignment.'}
-        $null=ConvertTo-LauncherPiaPublicIp ([string]$record.PublicIp)
-        return $record
-    }catch{throw "Saved VPN assignment for LDPlayer $Id is invalid. The file was kept; no new location was assigned."}
+    if($Id -lt 0){throw 'Invalid emulator ID for VPN assignment.'}
+    return (Get-LauncherPiaSavedAssignments $Settings|Where-Object{$_.EmulatorId -eq $Id}|Select-Object -First 1)
 }
 function Complete-LauncherPiaReconnect {
     param([string]$Token)
@@ -828,15 +820,44 @@ function Complete-LauncherPiaReconnect {
         [IO.File]::Delete((Get-LauncherPiaReconnectPath))
     }finally{if($held){$held.ReleaseMutex();$held.Dispose()}}
 }
+function Read-LauncherPiaAssignmentFile {
+    param($Settings=$Config)
+    $path=Get-LauncherPiaAssignmentPath $Settings 0
+    Assert-LauncherManagedPath $path (Get-DiskBackupRoot $Settings)
+    if(-not [IO.File]::Exists($path)){return @{Version=2;Assignments=@()}}
+    try{
+        if((Get-Item -LiteralPath $path).Length -gt 33554432){throw 'Oversized assignment list.'}
+        $store=ConvertFrom-Json ([IO.File]::ReadAllText($path));$ids=[Collections.Generic.HashSet[int]]::new()
+        if($store.Version -ne 2 -or $null -eq $store.Assignments){throw 'Invalid assignment list format.'}
+        foreach($record in @($store.Assignments)){
+            $id=0;if(-not [int]::TryParse([string]$record.EmulatorId,[ref]$id) -or -not $ids.Add($id)){throw 'Invalid or repeated emulator ID.'}
+            Assert-LauncherPiaAssignmentRecord $record $id
+        }
+        return $store
+    }catch{throw ('Saved VPN assignment list is invalid. It was kept; no assignments were changed. '+$_.Exception.GetBaseException().Message)}
+}
 function Get-LauncherPiaSavedAssignments {
     param($Settings=$Config)
-    $directory=[IO.Path]::GetDirectoryName((Get-LauncherPiaAssignmentPath $Settings 0))
-    if(-not [IO.Directory]::Exists($directory)){return @()}
-    foreach($file in @(Get-ChildItem -LiteralPath $directory -Filter '*.json' -File)){
-        if($file.BaseName -notmatch '^\d+$'){throw 'A VPN assignment has an invalid filename. Existing files were kept.'}
-        $id=0;if(-not [int]::TryParse($file.BaseName,[ref]$id)){throw 'Invalid VPN assignment ID.'}
-        Read-LauncherPiaAssignment $Settings $id
-    }
+    $held=Enter-LauncherPiaAssignmentLock $Settings
+    try{
+        $store=Read-LauncherPiaAssignmentFile $Settings;$records=@($store.Assignments)
+        $directory=[IO.Path]::GetDirectoryName((Get-LauncherPiaAssignmentPath $Settings 0));$legacy=@()
+        if([IO.Directory]::Exists($directory)){$legacy=@(Get-ChildItem -LiteralPath $directory -Filter '*.json' -File|Where-Object{$_.Name -cne 'assignments.json'})}
+        foreach($file in $legacy){
+            $id=0;if($file.BaseName -cnotmatch '^(?:0|[1-9][0-9]*)$' -or -not [int]::TryParse($file.BaseName,[ref]$id)){throw 'An invalid VPN assignment filename was kept for inspection.'}
+            Assert-LauncherManagedPath $file.FullName (Get-DiskBackupRoot $Settings)
+            if($file.Length -gt 16384){throw "Saved VPN assignment for LDPlayer $id is oversized. Existing files were kept."}
+            $record=ConvertFrom-Json ([IO.File]::ReadAllText($file.FullName));Assert-LauncherPiaAssignmentRecord $record $id
+            $existing=@($records|Where-Object{$_.EmulatorId -eq $id})
+            if($existing.Count){foreach($key in @('Country','LocationId','LocationName','PublicIp','CreatedUtc','VerifiedUtc')){if([string]$existing[0].$key -cne [string]$record.$key){throw "Conflicting VPN assignments for LDPlayer $id were kept for inspection."}}}
+            else{$records+=@($record)}
+        }
+        if($legacy.Count){
+            Write-LauncherPiaAssignments $Settings $records
+            foreach($file in $legacy){[IO.File]::Delete($file.FullName)}
+        }
+        return $records
+    }finally{$held.ReleaseMutex();$held.Dispose()}
 }
 function Enter-LauncherPiaAssignmentLock {
     param($Settings=$Config)
@@ -888,9 +909,8 @@ function Save-LauncherPiaSuccessfulAssignment {
         $claims=@($claims|Where-Object{$_.EmulatorId -ne $InstanceIndex})+@(@{EmulatorId=$InstanceIndex;Boot=$script:AppDataBootIdentity;Country=$country;LocationId=[string]$location[0].Id;LocationName=$LocationName;PublicIp=$PublicIp})
         $null=[IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($claimPath))
         Write-TemplateStageManifest $claimPath @{Version=1;Claims=$claims}
-        $path=Get-LauncherPiaAssignmentPath;$directory=[IO.Path]::GetDirectoryName($path);$null=[IO.Directory]::CreateDirectory($directory)
         $record=@{Version=1;EmulatorId=$InstanceIndex;Country=$country;LocationId=[string]$location[0].Id;LocationName=$LocationName;PublicIp=$PublicIp;CreatedUtc=$(if($saved){[string]$saved.CreatedUtc}else{[datetime]::UtcNow.ToString('o')});VerifiedUtc=[datetime]::UtcNow.ToString('o')}
-        Write-TemplateStageManifest $path $record
+        Write-LauncherPiaAssignments $Config (@($all|Where-Object{$_.EmulatorId -ne $InstanceIndex})+@($record))
         $confirmed=Read-LauncherPiaAssignment
         if($confirmed.LocationId -cne $record.LocationId -or $confirmed.PublicIp -cne $PublicIp){throw 'The saved VPN assignment did not verify.'}
         if($capture){[IO.File]::Delete((Get-LauncherPiaCapturePath))}
@@ -961,11 +981,32 @@ function Get-LauncherUnassignedPiaCandidate {
         return $location
     }finally{if($held){$mutex.ReleaseMutex()};$mutex.Dispose()}
 }
+function Assert-LauncherPiaAssignmentRecord {
+    param($Record,[int]$Id)
+    if($Id -lt 0 -or $Record.Version -ne 1 -or [string]$Record.EmulatorId -cne [string]$Id -or $Record.Country -cnotmatch '^[A-Z]{2}$' -or $Record.LocationId -notmatch '^[A-Za-z0-9_.-]{1,120}$' -or -not $Record.LocationName -or $Record.LocationName.Length -gt 160 -or $Record.LocationName -match '[\x00-\x1f]'){throw "Invalid VPN assignment for LDPlayer $Id."}
+    $null=ConvertTo-LauncherPiaPublicIp ([string]$Record.PublicIp)
+}
 
+function Write-LauncherPiaAssignments {
+    param($Settings,$Assignments)
+    $records=@($Assignments|Sort-Object {[int]$_.EmulatorId});$ids=[Collections.Generic.HashSet[int]]::new()
+    foreach($record in $records){
+        $id=0;if(-not [int]::TryParse([string]$record.EmulatorId,[ref]$id) -or -not $ids.Add($id)){throw 'Invalid or repeated VPN assignment ID.'}
+        Assert-LauncherPiaAssignmentRecord $record $id
+    }
+    $path=Get-LauncherPiaAssignmentPath $Settings 0;$null=[IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($path))
+    Write-TemplateStageManifest $path @{Version=2;Assignments=$records}
+    $confirmed=Read-LauncherPiaAssignmentFile $Settings
+    if(@($confirmed.Assignments).Count -ne $records.Count){throw 'The VPN assignment list did not verify.'}
+    foreach($record in $records){
+        $copy=@($confirmed.Assignments|Where-Object{$_.EmulatorId -eq $record.EmulatorId})[0]
+        foreach($key in @('Version','EmulatorId','Country','LocationId','LocationName','PublicIp','CreatedUtc','VerifiedUtc')){if([string]$copy.$key -cne [string]$record.$key){throw 'The VPN assignment list did not verify.'}}
+    }
+}
 function Get-LauncherPiaAssignmentPath {
     param($Settings=$Config,[int]$Id=$InstanceIndex)
     if($Id -lt 0){throw 'Invalid emulator ID for VPN assignment.'}
-    return (Join-Path (Get-DiskBackupRoot $Settings) ('vpn-assignments\'+$Id+'.json'))
+    return (Join-Path (Get-DiskBackupRoot $Settings) 'vpn-assignments\assignments.json')
 }
 function Get-LauncherPiaPublicIp {
     try{
@@ -5192,13 +5233,16 @@ function Protect-DiskBackupDirectory {
 function Update-DiskBackupWarningUi {
     if(-not $Ui -or -not $Ui.Form){return}
     $path=Join-Path $Ui.Directory 'backup-warning.json'
-    if(-not [IO.File]::Exists($path)){return}
+    if(-not [IO.File]::Exists($path)){Reset-DiskBackupWarningUi;return}
     try{$notice=ConvertFrom-Json ([IO.File]::ReadAllText($path))}catch{return}
+    if(-not $Ui.DiskBackupWarningActive){$Ui.DiskBackupBeforeText=$Ui.Backup.Text;$Ui.DiskBackupBeforeColor=$Ui.Backup.ForeColor;$Ui.DiskBackupWarningActive=$true}
     Set-LauncherUiProperty $Ui.Backup Text 'Backup blocked: account details are missing. See warning and live log.'
     Set-LauncherUiProperty $Ui.Backup ForeColor ([Drawing.Color]::FromArgb(255,185,95))
     if($notice.Token -and $Ui.LastDiskBackupWarning -cne $notice.Token){
         $Ui.LastDiskBackupWarning=$notice.Token
         Show-DiskBackupWarning -Message ([string]$notice.Message)
+        Clear-DiskBackupNotice @{ConfigFilePath=$Ui.ConfigPath} ([string]$notice.Token)
+        Reset-DiskBackupWarningUi
     }
 }
 function Show-DiskBackupWarning {
@@ -5208,7 +5252,7 @@ function Show-DiskBackupWarning {
 function Set-DiskBackupNotice {
     param([string[]]$Issues)
     $directory=(Get-LauncherConfigRoot $Config.ConfigFilePath)
-    $notice=@{Token=[guid]::NewGuid().ToString('N');Message=('No new backups were created. Missing or unreadable packages/account data:'+"`r`n`r`n"+($Issues -join "`r`n")+"`r`n`r`nInstall missing packages or log in to the affected game apps. Close all emulators, then start again.");CreatedUtc=[datetime]::UtcNow.ToString('o')}
+    $notice=@{Token=[guid]::NewGuid().ToString('N');Message=('No new backups were created. Missing or unreadable packages/account data:'+"`r`n`r`n"+($Issues -join "`r`n")+"`r`n`r`nInstall missing packages or log in to the affected game apps. Close the affected emulators, then start again.");CreatedUtc=[datetime]::UtcNow.ToString('o')}
     Write-TemplateStageManifest (Join-Path $directory 'backup-warning.json') $notice
 }
 function Get-DiskBackupEntry {
@@ -5246,6 +5290,21 @@ function Assert-AllBackupEmulatorsClosed {
     [LauncherOfflineSession]::AssertAllClosed()
     $inventory=Get-BootInventory $Settings
     foreach($entry in $inventory.Values){if($entry.ProcessId -gt 0 -or $entry.AndroidStarted -or $entry.UiProcessId -gt 0 -or $entry.VmProcessId -gt 0){throw 'An emulator is still running. Backup requires every instance, including excluded IDs and template 0, to be closed.'}}
+}
+function Clear-DiskBackupNotice {
+    param($Settings=$Config,[string]$Token)
+    $path=Join-Path (Get-LauncherConfigRoot $Settings.ConfigFilePath) 'backup-warning.json'
+    if(-not [IO.File]::Exists($path)){return}
+    if($Token){try{$notice=ConvertFrom-Json ([IO.File]::ReadAllText($path));if($notice.Token -cne $Token){return}}catch{return}}
+    [IO.File]::Delete($path)
+}
+function Reset-DiskBackupWarningUi {
+    if(-not $Ui.DiskBackupWarningActive){return}
+    if($Ui.Backup.Text -like 'Backup blocked:*'){
+        Set-LauncherUiProperty $Ui.Backup Text ([string]$Ui.DiskBackupBeforeText)
+        Set-LauncherUiProperty $Ui.Backup ForeColor $Ui.DiskBackupBeforeColor
+    }
+    $Ui.DiskBackupWarningActive=$false
 }
 function Initialize-OfflineDiskNative {
 if('LauncherSessionFiles' -as [type]){return};$gate=[string]::Intern('Launcher.SessionFiles.Native');[Threading.Monitor]::Enter($gate);try{if(-not ('LauncherSessionFiles' -as [type])){Add-Type -ReferencedAssemblies @('System.dll','System.Core.dll','System.Drawing.dll','System.IO.Compression.dll','System.IO.Compression.FileSystem.dll') -TypeDefinition @'
@@ -7978,6 +8037,8 @@ function Get-GameAppDataRoot {param($Settings=$Config)return (Get-DiskBackupRoot
 
 function Initialize-GameAppDataStore {
     $null=Initialize-LauncherPiaGroups $Config -RequireSelection -CachedOnly
+    Clear-DiskBackupNotice $Config
+    $null=Get-LauncherPiaSavedAssignments $Config
     Apply-LauncherStartupLdConfig $Config
     try{Initialize-LauncherIdentityCache $Config}catch{Set-DiskBackupNotice @($_.Exception.GetBaseException().Message);throw}
     if($Config.LauncherVpnOnly){Ensure-LauncherMissingInstanceRecovery $Config;Write-Host 'VPN-only launch: new native backups are skipped.';return}
