@@ -2291,7 +2291,17 @@ function Save-LauncherLaunchChoices {
     try{Set-LauncherConfigValues $Ui.ConfigPath $values}catch{Add-LauncherUiLog ('Launch choices could not be saved: '+$_.Exception.Message+"`r`n")}
 }
 function Get-LauncherPiaReader {return @{Base64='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';Sha256='7647B21C1F64382E72AA446DED38737FFC894BF6A39AA6398C91ACD5FABC551E'}}
-
+function Test-LauncherPiaLocation {
+    param($Screen,[string]$Location)
+    if($Location -and -not (Test-LauncherPiaText $Screen $Location)){
+        $locationFound=$false
+        foreach($node in @(Get-LauncherPiaNodes $Screen)){
+            if($node.GetAttribute('content-desc').Trim() -cmatch ('(?:^|:\s*)'+[regex]::Escape($Location)+'\s*$')){$locationFound=$true;break}
+        }
+        if(-not $locationFound){return $false}
+    }
+    return $true
+}
 function New-LauncherPiaConnectionTimeout {
     param($Location,[Exception]$Cause)
     $failure=[TimeoutException]::new(('PIA connection timed out at '+$Location.Name+'.'),$Cause)
@@ -2345,7 +2355,10 @@ function Get-LauncherPiaColor {
     if($color -cin @('Green','Yellow','Red')){return $color}
     return 'Unknown'
 }
-
+function Get-LauncherPiaPowerState {
+    param($Screen)
+    switch(Get-LauncherPiaColor $Screen){'Green'{return 'Active'};'Yellow'{return 'Active'};'Red'{return 'Off'};default{return 'Unknown'}}
+}
 
 function Get-LauncherPiaCandidate {
     $null=Get-LauncherPiaAvailableLocations $Config
@@ -2522,8 +2535,74 @@ function Get-LauncherPiaNodes {
     param($Screen)
     return @($Screen.SelectNodes('//node')|Where-Object{$_.GetAttribute('package') -ceq 'com.privateinternetaccess.android' -and $_.GetAttribute('visible') -cne 'false'})
 }
+function Invoke-LauncherPiaAssignedConnection {
+    param($Assignment,[switch]$ReuseVisibleScreen)
+    $location=Get-LauncherPiaCandidate
+    if($location.Id -cne $Assignment.LocationId){throw 'The saved PIA location changed before reconnecting. Its assignment was kept.'}
+    $script:PiaSelectedLocation=[string]$location.Name
+    $deadline=(Get-LauncherVpnTime).AddSeconds([int]$Config.CommandTimeout);$screen=$null
+    if($ReuseVisibleScreen){$current=Get-LauncherPiaVisualUi $deadline;if(Test-LauncherPiaReady $current){$screen=$current}}
+    if(-not $screen){
+        Open-LauncherPia
+        $deadline=(Get-LauncherVpnTime).AddSeconds([int]$Config.CommandTimeout)
+        $screen=Wait-LauncherPiaColor {param($ui)Test-LauncherPiaReady $ui} $deadline 'waiting for the PIA top-bar color'
+    }
+    Initialize-LauncherPiaReader
+    $deadline=(Get-LauncherVpnTime).AddSeconds([int]$Config.CommandTimeout)
+    $selected=Get-LauncherPiaUi $deadline
+    if(-not (Test-LauncherPiaLocation $selected ([string]$location.Name))){
+        Write-FlowStatus ('Selecting saved PIA location: '+$location.Name+'.') -Key PiaLocation -Emulator
+        Invoke-LauncherPiaAction locations -Deadline $deadline
+        Wait-FlowPause ([math]::Max(1,[int]$Config.VpnPollInterval))
+        $deadline=(Get-LauncherVpnTime).AddSeconds([int]$Config.CommandTimeout)
+        Invoke-LauncherPiaAction search $location.Name $deadline
+        $found=$false
+        while((Get-LauncherVpnTime) -lt $deadline){
+            if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped while selecting the saved PIA location.')}
+            $found=[bool](Invoke-LauncherPiaAction select $location.Name $deadline)
+            if($found){break}
+            $remaining=($deadline-(Get-LauncherVpnTime)).TotalSeconds
+            if($remaining -gt 0){Wait-FlowPause ([math]::Min([math]::Max(1,[int]$Config.VpnPollInterval),$remaining))}
+        }
+        if(-not $found){throw [TimeoutException]::new('The saved PIA location did not appear in search. Retrying the same assigned location.')}
+        $null=Invoke-LauncherPiaAction confirm -Deadline $deadline
+        $screen=Wait-LauncherPiaColor {param($ui)Test-LauncherPiaReady $ui} $deadline 'returning to the PIA main screen'
+    }
+    while($true){
+        Write-FlowStatus ('Reconnecting saved PIA location: '+$location.Name+'.') -Key PiaLocation -Emulator
+        $deadline=(Get-LauncherVpnTime).AddSeconds([int]$Config.CommandTimeout)
+        Wait-LauncherPiaOff $screen $deadline -RetryUntilRed
+        $deadline=(Get-LauncherVpnTime).AddSeconds([int]$Config.PiaProtectedTimeout);$connecting=$false
+        Write-FlowStatus ("PIA is off (red). Connecting; waiting up to $($Config.PiaProtectedTimeout)s after yellow for green.") -Key PiaProtectedWait -Emulator
+        while($true){
+            Assert-PoolSetupTurn
+            if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped while reconnecting the saved PIA location.')}
+            $readDeadline=(Get-LauncherVpnTime).AddSeconds([int]$Config.CommandTimeout)
+            $screen=Get-LauncherPiaVisualUi $readDeadline;$color=Get-LauncherPiaColor $screen
+            if($color -ceq 'Green'){return [string]$location.Name}
+            if($color -ceq 'Red'){
+                $connecting=$false;$deadline=(Get-LauncherVpnTime).AddSeconds([int]$Config.PiaProtectedTimeout)
+                try{Invoke-LauncherPiaAction connect -Deadline $readDeadline}
+                catch [System.Management.Automation.PipelineStoppedException]{throw}
+                catch [OperationCanceledException]{throw}
+                catch [TimeoutException]{if($_.Exception.Data['PiaScreenshotUnavailable']){throw}}
+            }elseif($color -ceq 'Yellow'){
+                if(-not $connecting){$connecting=$true;$deadline=(Get-LauncherVpnTime).AddSeconds([int]$Config.PiaProtectedTimeout)}
+                if((Get-LauncherVpnTime) -ge $deadline){
+                    Write-FlowStatus 'PIA stayed yellow past the connection timeout. Disconnecting and retrying the same saved location.' -Key PiaYellowRetry -Emulator
+                    break
+                }
+            }elseif((Get-LauncherVpnTime) -ge $deadline){throw (New-LauncherPiaConnectionTimeout $location)}
+            $pause=[math]::Max(1,[int]$Config.VpnPollInterval)
+            if($color -cne 'Red'){$pause=[math]::Min($pause,[math]::Max(1,($deadline-(Get-LauncherVpnTime)).TotalSeconds))}
+            Wait-FlowPause $pause
+        }
+    }
+}
 function Invoke-LauncherPiaConnection {
     param([switch]$ReuseVisibleScreen)
+    $assignment=Read-LauncherPiaAssignment
+    if($assignment){return (Invoke-LauncherPiaAssignedConnection $assignment -ReuseVisibleScreen:$ReuseVisibleScreen)}
     $deadline=(Get-LauncherVpnTime).AddSeconds([int]$Config.CommandTimeout)
     $screen=$null
     if($ReuseVisibleScreen){
@@ -2883,7 +2962,27 @@ function Test-LauncherPiaUiReady {
     $selected=@($Ui.PiaCachedGroups|Where-Object{$keys -ccontains [string]$_.Country})
     return ($keys.Count -gt 0 -and $selected.Count -eq $keys.Count -and @($selected|ForEach-Object{$_.Locations}|Where-Object{-not $_.Offline}).Count -gt 0)
 }
-
+function Wait-LauncherPiaOff {
+    param($Screen,[datetime]$Deadline,[switch]$RetryUntilRed)
+    while((Get-LauncherVpnTime) -lt $Deadline){
+        Assert-PoolSetupTurn
+        if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped while turning PIA off.')}
+        $state=Get-LauncherPiaPowerState $Screen
+        if($state -eq 'Off'){return}
+        if($state -eq 'Active'){
+            if($RetryUntilRed){$Deadline=(Get-LauncherVpnTime).AddSeconds([int]$Config.CommandTimeout)}
+            Write-FlowStatus 'Turning PIA off; waiting for the red top bar.' -Key PiaDisconnect -Emulator
+            try{Invoke-LauncherPiaAction disconnect -Deadline $Deadline}
+            catch [System.Management.Automation.PipelineStoppedException]{throw}
+            catch [OperationCanceledException]{throw}
+            catch [TimeoutException]{}
+        }
+        $remaining=[int][math]::Ceiling(($Deadline-(Get-LauncherVpnTime)).TotalSeconds)
+        if($remaining -gt 0){Wait-FlowPause ([math]::Min([int]$Config.VpnPollInterval,$remaining))}
+        try{$Screen=Get-LauncherPiaVisualUi $Deadline}catch [TimeoutException]{$Screen=[xml]'<hierarchy foreground="" vpn-color="Unknown"></hierarchy>'}
+    }
+    throw [TimeoutException]::new('PIA timed out: waiting for PIA to turn off.')
+}
 function Get-LauncherPiaCachePath {
     param($Settings=$Config)
     return (Join-Path (Get-LauncherConfigRoot $Settings.ConfigFilePath) 'pia-server-groups.json')
@@ -3208,7 +3307,11 @@ function Set-LauncherPiaAssumedReady {
     $script:VpnConnectionFailureCount=0;$script:PiaRecoveryPending=$false;$script:PiaRejected=@{};$script:PiaPendingProtected=$null
     Write-FlowStatus 'A game app is running. PIA setup is treated as already checked.' -Key PiaAssumed -Emulator
 }
-
+function Test-LauncherPiaText {
+    param($Screen,[string]$Text)
+    foreach($node in @(Get-LauncherPiaNodes $Screen)){if($node.GetAttribute('text').Trim() -ceq $Text){return $true}}
+    return $false
+}
 function Reject-LauncherPiaLocation {
     param([string]$Location)
     if(Read-LauncherPiaAssignment){return}
@@ -7721,18 +7824,7 @@ function Ensure-SessionVpn {
     $reusePiaScreen=$false
     while($true){
         try{
-            if(-not $reconnect -and (Test-LauncherRunningGameApp)){Set-LauncherPiaAssumedReady;$script:RecoveryScope='Game';return}
-            if(-not $reconnect -and $script:PiaStartupVpnCheckBoot -ne $script:AppDataBootIdentity){
-                $assignment=Read-LauncherPiaAssignment
-                if($assignment -and (Test-LauncherPiaSavedVpnConnected)){
-                    $script:PiaStartupVpnCheckBoot=$script:AppDataBootIdentity
-                    $script:VpnVerifiedBoot=$script:AppDataBootIdentity;$script:PiaVerifiedGroup=$Config.PiaServerGroup
-                    $script:VpnConnectionFailureCount=0;$script:PiaRecoveryPending=$false;$script:PiaPendingProtected=$null;$script:PiaCaptureRetryBoot=0
-                    Write-FlowStatus 'Saved VPN assignment found; VPN is already connected. PIA setup skipped.' -Key PiaStartupVpn -Emulator
-                    $script:RecoveryScope='Game';return
-                }
-                $script:PiaStartupVpnCheckBoot=$script:AppDataBootIdentity
-            }
+            if(Test-LauncherRunningGameApp){Set-LauncherPiaAssumedReady;$script:RecoveryScope='Game';return}
             if($script:PiaWaitingForLocation){$reserved=Get-LauncherPiaCandidate;$script:PiaReservedNext=@{Location=$reserved;Boot=$script:AppDataBootIdentity;Country=$Config.PiaServerGroup}}
             $name=if($script:PiaRecoveryPending){Get-LauncherPiaPendingProtected}else{$null}
             if(-not $name){
