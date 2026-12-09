@@ -151,6 +151,7 @@ function Invoke-LauncherMonitorAppCheck {
                 if($app.RecoveryPending -and -not $app.CleanupCloseCompleted -and -not $app.RecoveryCloseCompleted){Request-LauncherMonitorCleanup -Package $package -AlreadyClosed:($state -eq 'Closed') -Reason $(if($app.RecoveryReason){$package+': '+$app.RecoveryReason}else{Get-LauncherCleanupAppReason $package $state})}
                 continue
             }
+            Update-LauncherEarlyDisconnectState $package $state
             if($state -ceq 'InGame'){
                 $app.Ready=$true;$app.NeedsFreshJoin=$false;$app.LinkSentUtc=$null;$app.JoiningUtc=$null;$app.OpenRequestUtc=$null;$app.RecoveryCheckUtc=$null;$app.NegativeCount=0
                 Reset-JoinedAppCrashCount -Package $package;Reset-FlowStageTimeout -Stage Game
@@ -167,6 +168,7 @@ function Invoke-LauncherMonitorAppCheck {
             }
             Request-LauncherMonitorCleanup -Package $package -AlreadyClosed:($state -eq 'Closed') -Reason (Get-LauncherCleanupAppReason $package $state)
         }
+        Assert-LauncherEarlyDisconnectRestoration
         if($needsSetup){Assert-PoolSetupTurn}
         return 'Monitoring'
     }finally{$Config=$base}
@@ -1937,7 +1939,10 @@ function Complete-HybridHealthySetup {
         foreach($package in $base.GamePackages){
             $Config=$base.Clone();$Config.GamePackage=$package;$Config.LauncherPackage=$package;$script:PoolActivePackage=$package
             $app=$script:HybridApps[$package]
-            if((Get-LauncherSessionState -RequireReady:([bool]$app.LinkSentUtc)) -cne 'InGame'){return $false}
+            $state=Get-LauncherSessionState -RequireReady:([bool]$app.LinkSentUtc)
+            Update-LauncherEarlyDisconnectState $package $state
+            Assert-LauncherEarlyDisconnectRestoration
+            if($state -cne 'InGame'){return $false}
         }
         foreach($package in $base.GamePackages){
             $Config=$base.Clone();$Config.GamePackage=$package;$Config.LauncherPackage=$package
@@ -2058,7 +2063,7 @@ function Get-LauncherSupportedConfigValues {
         MaxLoadingInstances = '5'; InstancesPerRow = '10'; LoadingInstanceThreshold = '10'; MaxLoadingInstancesAboveThreshold = '3'
         MaxLoadingApps = '2'
         AutoRestartHours = '0'; SkipRepairNextStart = '0'
-        InstanceOpenTimeoutLimit = '2'; GameOpenTimeoutLimit = '2'; AppCrashLimit = '2'; AppAttemptFailureLimit = '3'
+        InstanceOpenTimeoutLimit = '2'; GameOpenTimeoutLimit = '2'; AppCrashLimit = '2'; AppAttemptFailureLimit = '3'; EarlyDisconnectWindowSeconds = '300'; EarlyDisconnectFailureLimit = '2'
         PackageCheckFailuresBeforeRestart = '2'; PackageCheckRecoveryCyclesBeforeRestore = '2'; PackageCheckRetryDelay = '10'
         MaxRestoringInstances = '1'; RestoreBackupFile = ''; RecoveryMode = 'Backup'; RecoveryTemplateId = '0'; ResetInstanceCount = '20'
         MaxInstanceLaunchAttempts = '3'; LauncherRelaunchDelay = '3'; MaxServerLinkAttempts = '0'
@@ -2470,6 +2475,15 @@ function Get-LauncherPiaVisualUi {
     $ui.DocumentElement.SetAttribute('vpn-color-detail',[string]$color.Detail)
     return $ui
 }
+function New-LauncherPiaColorUnavailable {
+    param([string]$Stage,[string]$Detail)
+    $message='PIA color check unavailable: '+$Stage+'.'
+    if($Detail){$message+=' Last capture: '+$Detail}
+    $failure=[TimeoutException]::new($message)
+    $failure.Data['PiaScreenshotUnavailable']=$true
+    $failure.Data['PiaCaptureStage']='Windows renderer capture'
+    return $failure
+}
 function Wait-LauncherPiaProtected {
     param([string]$Location,[datetime]$Deadline=[datetime]::MaxValue)
     $ownDeadline=$Deadline -eq [datetime]::MaxValue
@@ -2504,6 +2518,7 @@ function Wait-LauncherPiaProtected {
         if($remaining -gt 0){Wait-FlowPause ([math]::Min([int]$Config.VpnPollInterval,$remaining))}
     }
     $detail=if($lastDetail){' '+$lastDetail}else{''}
+    if($lastColor -ceq 'Unknown'){throw (New-LauncherPiaColorUnavailable 'waiting for a readable connection color' $lastDetail)}
     throw [TimeoutException]::new(('PIA timed out: the top bar did not turn green. Last color: '+$lastColor+'.'+$detail))
 }
 function Wait-LauncherPiaColor {
@@ -2516,8 +2531,7 @@ function Wait-LauncherPiaColor {
         $remaining=[int][math]::Ceiling(($Deadline-(Get-LauncherVpnTime)).TotalSeconds)
         if($remaining -gt 0){Wait-FlowPause ([math]::Min([int]$Config.VpnPollInterval,$remaining))}
     }
-    $detail=if($lastDetail){' Last capture: '+$lastDetail}else{''}
-    throw [TimeoutException]::new("PIA timed out: $Stage."+$detail)
+    throw (New-LauncherPiaColorUnavailable $Stage $lastDetail)
 }
 function Assert-LauncherPiaEmulatorsClosed {
     param($Settings=$Config)
@@ -2609,7 +2623,7 @@ function Invoke-LauncherPiaAssignedConnection {
                     Write-FlowStatus 'PIA stayed yellow past the connection timeout. Disconnecting and retrying the same saved location.' -Key PiaYellowRetry -Emulator
                     break
                 }
-            }elseif((Get-LauncherVpnTime) -ge $deadline){throw (New-LauncherPiaConnectionTimeout $location)}
+            }elseif((Get-LauncherVpnTime) -ge $deadline){throw (New-LauncherPiaColorUnavailable 'waiting for the saved location connection color' $screen.DocumentElement.GetAttribute('vpn-color-detail'))}
             $pause=[math]::Max(1,[int]$Config.VpnPollInterval)
             if($color -cne 'Red'){$pause=[math]::Min($pause,[math]::Max(1,($deadline-(Get-LauncherVpnTime)).TotalSeconds))}
             Wait-FlowPause $pause
@@ -2783,9 +2797,9 @@ function Invoke-LauncherPiaAction {
         $color=$null
         if($Action -ne 'back'){
             $color=Get-LauncherPiaScreenshotColor $Deadline
-            if(-not $color.Visible){throw [TimeoutException]::new('PIA color capture is unavailable.')}
+            if(-not $color.Visible){throw (New-LauncherPiaColorUnavailable 'the PIA window could not be read' ([string]$color.Detail))}
             if(($Action -eq 'disconnect' -and $color.Color -eq 'Red') -or ($Action -eq 'connect' -and $color.Color -in @('Green','Yellow'))){return}
-            if($color.Color -eq 'Unknown'){throw [TimeoutException]::new('PIA top-bar color is not ready.')}
+            if($color.Color -eq 'Unknown'){throw (New-LauncherPiaColorUnavailable 'the top-bar color is not ready' ([string]$color.Detail))}
         }
         $width=480;$height=270
         if($script:PiaScreenshotSize -and $script:PiaScreenshotSize.Boot -eq $script:AppDataBootIdentity){$width=[int]$script:PiaScreenshotSize.Width;$height=[int]$script:PiaScreenshotSize.Height}
@@ -2998,6 +3012,7 @@ function Wait-LauncherPiaOff {
         if($remaining -gt 0){Wait-FlowPause ([math]::Min([int]$Config.VpnPollInterval,$remaining))}
         try{$Screen=Get-LauncherPiaVisualUi $Deadline}catch [TimeoutException]{$Screen=[xml]'<hierarchy foreground="" vpn-color="Unknown"></hierarchy>'}
     }
+    if((Get-LauncherPiaPowerState $Screen) -ceq 'Unknown'){throw (New-LauncherPiaColorUnavailable 'waiting for a readable disconnection color' $Screen.DocumentElement.GetAttribute('vpn-color-detail'))}
     throw [TimeoutException]::new('PIA timed out: waiting for PIA to turn off.')
 }
 function Get-LauncherPiaCachePath {
@@ -3097,7 +3112,8 @@ public static class LauncherPiaColorPixels {
  public sealed class Result{public string Color="Unknown",Detail="";public bool Visible;public int Width,Height,PowerX=-1,PowerY=-1,BarProbesMatched,BarProbesTotal,BackgroundProbesMatched,BackgroundProbesTotal;}
  static bool OwnsWindow(IntPtr handle,int pid){uint owner;return pid>0&&IsWindow(handle)&&GetWindowThreadProcessId(handle,out owner)!=0&&owner==(uint)pid;}
  static bool OwnsRenderer(IntPtr main,IntPtr renderer,int pid){return OwnsWindow(main,pid)&&IsWindow(renderer)&&(GetAncestor(renderer,2)==main||GetAncestor(renderer,3)==main);}
- static System.Drawing.Bitmap PrintClient(IntPtr window,double pixelScale){
+ static System.Drawing.Bitmap PrintClient(IntPtr window,double pixelScale){return PrintClient(window,pixelScale,3);}
+ static System.Drawing.Bitmap PrintClient(IntPtr window,double pixelScale,uint flags){
   WindowRect r;if(!GetClientRect(window,out r))throw new System.IO.IOException("Window client dimensions are unavailable.");
   int width=(int)Math.Round((r.Right-r.Left)*pixelScale),height=(int)Math.Round((r.Bottom-r.Top)*pixelScale);
   if(width<8||height<8||(long)width*height>16777216)throw new System.IO.IOException("Window client dimensions are invalid ("+width+"x"+height+").");
@@ -3105,22 +3121,25 @@ public static class LauncherPiaColorPixels {
   try{
    using(var graphics=System.Drawing.Graphics.FromImage(bitmap)){
     graphics.Clear(System.Drawing.Color.Magenta);var dc=graphics.GetHdc();bool printed;int error;
-    try{printed=PrintWindow(window,dc,3);error=Marshal.GetLastWin32Error();}finally{graphics.ReleaseHdc(dc);}
+    try{printed=PrintWindow(window,dc,flags);error=Marshal.GetLastWin32Error();}finally{graphics.ReleaseHdc(dc);}
     if(!printed)throw new System.IO.IOException("PrintWindow failed (Windows error "+error+")."+(error==5?" Run launcher and LDPlayer with matching administrator permissions.":""));
    }
    return bitmap;
   }catch{bitmap.Dispose();throw;}
  }
- static Result InspectWindowBitmap(System.Drawing.Bitmap bitmap,int left,int top,int width,int height,int androidWidth,int androidHeight,string detail){
+ static Result InspectWindowBitmap(System.Drawing.Bitmap bitmap,int left,int top,int width,int height,int androidWidth,int androidHeight,string detail){return InspectWindowBitmapCore(bitmap,left,top,width,height,androidWidth,androidHeight,detail,0);}
+ static Result InspectMainWindowBitmap(System.Drawing.Bitmap bitmap,int rendererHeight,int androidWidth,int androidHeight,string detail){return InspectWindowBitmapCore(bitmap,0,0,bitmap.Width,bitmap.Height,androidWidth,androidHeight,detail,Math.Max(0,bitmap.Height-rendererHeight)+2);}
+ static Result InspectWindowBitmapCore(System.Drawing.Bitmap bitmap,int left,int top,int width,int height,int androidWidth,int androidHeight,string detail,int windowChrome){
   if(left<0&&left>=-2){width+=left;left=0;}if(top<0&&top>=-2){height+=top;top=0;}
   if(left+width>bitmap.Width&&left+width-bitmap.Width<=2)width=bitmap.Width-left;
   if(top+height>bitmap.Height&&top+height-bitmap.Height<=2)height=bitmap.Height-top;
   if(width<8||height<8||left<0||top<0||left+width>bitmap.Width||top+height>bitmap.Height)throw new System.IO.IOException("Renderer bounds are outside the captured window client.");
   int oldLeft=left,oldTop=top,oldWidth=width,oldHeight=height;
   TrimCapturePadding(bitmap,ref left,ref top,ref width,ref height);
+  int prefixLimit=Math.Max(height*22/100,windowChrome-Math.Max(0,top-oldTop));
   if(left!=oldLeft||top!=oldTop||width!=oldWidth||height!=oldHeight)detail+="; painted area "+left+","+top+" "+width+"x"+height;
   var result=new Result{Visible=true,Width=androidWidth,Height=androidHeight};
-  int[] columns={46,50,54};int step=Math.Max(1,Math.Min(2,height/200)),limit=Math.Min(height-1,Math.Max(4,height*45/100));
+  int[] columns={46,50,54};int step=Math.Max(1,Math.Min(2,height/200)),limit=Math.Min(height-1,Math.Max(Math.Max(4,height*45/100),windowChrome+Math.Max(4,(height-windowChrome)*22/100)));
   int candidate=0,rows=0,matched=0,gaps=0,total=0;bool painted=false;
   for(int y=0;y<=limit;y+=step){
    int[] counts=new int[4];int padding=0;
@@ -3132,6 +3151,7 @@ public static class LauncherPiaColorPixels {
    int found=0;for(int c=1;c<=3;c++)if(counts[c]>=2)found=c;
    if(found==0){
     if(candidate==0&&padding>=2){gaps=0;continue;}
+    if(candidate==0&&y<=prefixLimit){gaps=0;continue;}
     if(++gaps<=2)continue;break;
    }
    gaps=0;if(candidate!=found){candidate=found;rows=0;matched=0;}
@@ -3142,7 +3162,7 @@ public static class LauncherPiaColorPixels {
    }
   }
   if(!painted)throw new System.IO.IOException("Window capture returned blank or unpainted center pixels.");
-  result.BarProbesMatched=matched;result.BarProbesTotal=total;result.Detail=detail+"; center PIA strip 46/50/54%: no two matching color rows ("+matched+"/"+total+" samples)";return result;
+  result.BarProbesMatched=matched;result.BarProbesTotal=total;result.Detail=detail+"; center PIA strip 46/50/54%: no two matching color rows ("+matched+"/"+total+" samples); center RGB at top/10%/20%: "+(bitmap.GetPixel(left+width/2,top).ToArgb()&0xffffff).ToString("X6")+"/"+(bitmap.GetPixel(left+width/2,top+height/10).ToArgb()&0xffffff).ToString("X6")+"/"+(bitmap.GetPixel(left+width/2,top+height/5).ToArgb()&0xffffff).ToString("X6");return result;
  }
  static bool Painted(int rgb){return rgb!=0&&rgb!=0xff00ff;}
  static bool PaintedRow(System.Drawing.Bitmap bitmap,int x,int y,int width){for(int i=0;i<=12;i++)if(Painted(bitmap.GetPixel(x+(width-1)*i/12,y).ToArgb()&0xffffff))return true;return false;}
@@ -3181,10 +3201,21 @@ public static class LauncherPiaColorPixels {
     try{using(var bitmap=PrintClient(main,pixelScale)){
      Result fallback=null;
      try{fallback=InspectWindowBitmap(bitmap,origin.X,origin.Y,width,height,androidWidth,androidHeight,detail+"; main-window renderer crop");}catch(System.IO.IOException){}
-     if(fallback==null||fallback.Color=="Unknown"){var full=InspectWindowBitmap(bitmap,0,0,bitmap.Width,bitmap.Height,androidWidth,androidHeight,detail+"; main-window painted area");if(full.Color!="Unknown"||fallback==null)fallback=full;}
+     if(fallback==null||fallback.Color=="Unknown"){var full=InspectMainWindowBitmap(bitmap,height,androidWidth,androidHeight,detail+"; main-window painted area");if(full.Color!="Unknown"||fallback==null)fallback=full;}
      if(fallback.Color!="Unknown"||result==null)result=fallback;
     }}
-    catch(System.IO.IOException failure){if(result==null)throw new System.IO.IOException("Renderer capture: "+rendererFailure+" Main-window capture: "+failure.Message);}
+    catch(System.IO.IOException failure){rendererFailure+=" Main-window capture: "+failure.Message;}
+   }
+   if(result==null||result.Color=="Unknown"){
+    if(!OwnsRenderer(main,renderer,pid))throw new System.IO.IOException("PIA emulator changed during capture.");
+    try{using(var bitmap=PrintClient(main,pixelScale,1)){
+     var origin=new Point();MapWindowPoints(renderer,main,ref origin,1);origin.X=(int)Math.Round(origin.X*pixelScale);origin.Y=(int)Math.Round(origin.Y*pixelScale);
+     Result fallback=null;
+     try{fallback=InspectWindowBitmap(bitmap,origin.X,origin.Y,width,height,androidWidth,androidHeight,detail+"; compatible main-window renderer crop");}catch(System.IO.IOException){}
+     if(fallback==null||fallback.Color=="Unknown"){var full=InspectMainWindowBitmap(bitmap,height,androidWidth,androidHeight,detail+"; compatible main-window painted area");if(full.Color!="Unknown"||fallback==null)fallback=full;}
+     if(fallback.Color!="Unknown"||result==null)result=fallback;
+     else result.Detail+="; compatible capture also had no PIA bar";
+    }}catch(System.IO.IOException failure){if(result==null)throw new System.IO.IOException("Renderer capture: "+rendererFailure+" Compatible capture: "+failure.Message);result.Detail+="; compatible capture unavailable: "+failure.Message;}
    }
    if(!OwnsRenderer(main,renderer,pid))throw new System.IO.IOException("PIA emulator changed during capture.");
    return result;
@@ -4062,6 +4093,8 @@ function Get-LauncherDefaultConfigValues {
         'MaxRestoringInstances'='1'
         'AppStateRecoveryTimeout'='30'
         'AppAttemptFailureLimit'='3'
+        'EarlyDisconnectWindowSeconds'='300'
+        'EarlyDisconnectFailureLimit'='2'
         'InstancesPerRow'='10'
         'ResetInstanceCount'='20'
         'SkipRepairNextStart'='1'
@@ -4814,6 +4847,7 @@ function Select-EmulatorPoolMonitorCandidate {
     return $Candidates[0]
 }
 function Reset-InstanceRestorationRuntime {
+    $script:EarlyDisconnectTracking=@{};$script:EarlyDisconnectRestorationPending=$null
     $script:PendingInstanceRestoration=$false;$script:PendingEmulatorRestore=$null
     $script:PendingRecoveryKind=$null;$script:PendingRecoveryReason=$null;$script:PackageCheckRestartPending=$false
     $script:ActiveInstanceRestorationToken=$null
@@ -5273,6 +5307,7 @@ function Get-HybridWindowSnapshot {
     $script:AppWindowSnapshot=$windows;$script:AppWindowSnapshotInstance=$InstanceIndex;$script:AppWindowSnapshotTicks=[Diagnostics.Stopwatch]::GetTimestamp()
     return $windows
 }
+function Get-LauncherEarlyDisconnectTime {return [datetime]::UtcNow}
 function Assert-LauncherEndpointProxy {
     param([string]$Value)
     if([string]::IsNullOrWhiteSpace($Value)){return}
@@ -5531,6 +5566,7 @@ function Assert-HybridRecoveryPrecedence {
         $failure.Data['PoolNeedsSetup']=$true;throw $failure
     }
     if($script:CurrentEmulatorInstance){Sync-AppCrashBoot -BootIdentity ([long]$script:CurrentEmulatorInstance.ProcessId)}
+    Assert-LauncherEarlyDisconnectRestoration
     if($script:AppAttemptReplacementPending){
         $Config=$Config.Clone();$Config.GamePackage=[string]$script:AppAttemptReplacementPending
         Request-InstanceRestoration 'The app/game attempt limit was already reached. Completing instance restoration before checking Roblox endpoint status.'
@@ -5569,6 +5605,12 @@ function Confirm-HybridUnavailableAppState {
         return 'Recovered'
     }
     return 'Opening'
+}
+function Assert-LauncherEarlyDisconnectRestoration {
+    if(-not $script:EarlyDisconnectRestorationPending){return}
+    $pending=$script:EarlyDisconnectRestorationPending
+    $Config=$Config.Clone();$Config.GamePackage=[string]$pending.Package
+    Request-InstanceRestoration ([string]$pending.Reason)
 }
 function Get-HybridMarkerPhase {
     param([int[]]$Bounds)
@@ -5774,6 +5816,38 @@ function Get-HybridMarkerBounds {
         if($rank -gt $best){$selected=@($x,$y,$width,$height);$best=$rank}
     }
     return $selected
+}
+function Update-LauncherEarlyDisconnectState {
+    param([string]$Package,[string]$State)
+    if($Config.LauncherVpnOnly){return}
+    if(-not $script:EarlyDisconnectTracking){$script:EarlyDisconnectTracking=@{}}
+    if(-not $script:EarlyDisconnectTracking.ContainsKey($Package)){$script:EarlyDisconnectTracking[$Package]=@{Count=0;JoinedUtc=$null;Boot=0L}}
+    $entry=$script:EarlyDisconnectTracking[$Package]
+    $boot=if($script:CurrentEmulatorInstance){[long]$script:CurrentEmulatorInstance.ProcessId}else{[long]$script:AppDataBootIdentity}
+    if($boot -gt 0 -and $entry.Boot -ne $boot){$entry.JoinedUtc=$null;$entry.Boot=$boot}
+    $window=300;if($Config.EarlyDisconnectWindowSeconds){$window=[int]$Config.EarlyDisconnectWindowSeconds}
+    $limit=2;if($Config.EarlyDisconnectFailureLimit){$limit=[int]$Config.EarlyDisconnectFailureLimit}
+    $now=Get-LauncherEarlyDisconnectTime
+    if($State -ceq 'InGame'){
+        if(-not $entry.JoinedUtc){$entry.JoinedUtc=$now}
+        if(($now-$entry.JoinedUtc).TotalSeconds -ge $window -and $entry.Count -gt 0){
+            $entry.Count=0
+            Write-FlowStatus "Stayed in game for ${window}s. Early-disconnect count reset." -Key EarlyDisconnect
+        }
+        return
+    }
+    if($State -cnotin @('Disconnected','Home')){$entry.JoinedUtc=$null;return}
+    if(-not $entry.JoinedUtc){return}
+    $elapsed=[math]::Max(0,($now-$entry.JoinedUtc).TotalSeconds);$entry.JoinedUtc=$null
+    if($elapsed -ge $window){
+        if($entry.Count -gt 0){$entry.Count=0;Write-FlowStatus "Stayed in game for ${window}s. Early-disconnect count reset." -Key EarlyDisconnect}
+        return
+    }
+    $entry.Count=1+[int]$entry.Count
+    Write-FlowStatus ("Early disconnect $($entry.Count)/${limit} after $([int][math]::Floor($elapsed))s in game (window: ${window}s).") -Key EarlyDisconnect
+    if($entry.Count -ge $limit -and -not $script:EarlyDisconnectRestorationPending){
+        $script:EarlyDisconnectRestorationPending=@{Package=$Package;Reason="Early disconnect limit reached: $($entry.Count)/$limit disconnects within ${window}s of joining."}
+    }
 }
 
 function Get-DiskBackupRoot {
@@ -7027,7 +7101,7 @@ function Read-FlowConfig {
         MaxLoadingInstances = '5'; InstancesPerRow = '10'; LoadingInstanceThreshold = '10'; MaxLoadingInstancesAboveThreshold = '3'
         MaxLoadingApps = '2'
         AutoRestartHours = '0'; SkipRepairNextStart = '0'
-        InstanceOpenTimeoutLimit = '2'; GameOpenTimeoutLimit = '2'; AppCrashLimit = '2'; AppAttemptFailureLimit = '3'
+        InstanceOpenTimeoutLimit = '2'; GameOpenTimeoutLimit = '2'; AppCrashLimit = '2'; AppAttemptFailureLimit = '3'; EarlyDisconnectWindowSeconds = '300'; EarlyDisconnectFailureLimit = '2'
         PackageCheckFailuresBeforeRestart = '2'; PackageCheckRecoveryCyclesBeforeRestore = '2'; PackageCheckRetryDelay = '10'
         MaxRestoringInstances = '1'; RestoreBackupFile = ''; RecoveryMode = 'Backup'; RecoveryTemplateId = '0'; ResetInstanceCount = '20'
         MaxInstanceLaunchAttempts = '3'; LauncherRelaunchDelay = '3'; MaxServerLinkAttempts = '0'
@@ -7098,7 +7172,7 @@ function Read-FlowConfig {
     $values.LogSnapshotDirectory=Join-Path (Get-LauncherConfigRoot $Path) 'logs'
     $values.UniversalAdbInterval=Get-UniversalAdbInterval $values
     $values.PollInterval=$values.UniversalAdbInterval;$values.MinCheckDelay=$values.UniversalAdbInterval
-    foreach ($key in @('MaxLoadingInstances', 'EmulatorsPerServerLink', 'LdPlayerOpenTimeout',   'LauncherOpenTimeout', 'GameJoinTimeout', 'GameHomeTimeout', 'AppStateRecoveryTimeout', 'CommandTimeout', 'PollInterval', 'MinCheckDelay', 'RetryDelay', 'InstanceLaunchDelay', 'InstanceRelaunchDelay', 'MaxInstanceLaunchAttempts',  'LauncherRelaunchDelay', 'MaxServerLinkAttempts', 'MonitorGame', 'GameCheckInterval',  'SkipRepairNextStart','PackageCheckRetryDelay')) {
+    foreach ($key in @('MaxLoadingInstances', 'EmulatorsPerServerLink', 'LdPlayerOpenTimeout',   'LauncherOpenTimeout', 'GameJoinTimeout', 'GameHomeTimeout', 'AppStateRecoveryTimeout', 'EarlyDisconnectWindowSeconds', 'CommandTimeout', 'PollInterval', 'MinCheckDelay', 'RetryDelay', 'InstanceLaunchDelay', 'InstanceRelaunchDelay', 'MaxInstanceLaunchAttempts',  'LauncherRelaunchDelay', 'MaxServerLinkAttempts', 'MonitorGame', 'GameCheckInterval',  'SkipRepairNextStart','PackageCheckRetryDelay')) {
         $number = 0
         $minimum = 1
         if ($key -in @('RetryDelay', 'InstanceLaunchDelay', 'InstanceRelaunchDelay', 'MaxInstanceLaunchAttempts',  'LauncherRelaunchDelay', 'MaxServerLinkAttempts', 'MonitorGame','SkipRepairNextStart')) { $minimum = 0 }
@@ -7121,7 +7195,7 @@ function Read-FlowConfig {
     if ($values.MonitorGame -gt 1) { throw 'MonitorGame must be 0 (off) or 1 (on).' }
     
     if ($values.SkipRepairNextStart -gt 1) { throw 'SkipRepairNextStart must be 0 (off) or 1 (on).' }
-    foreach($key in @('InstanceOpenTimeoutLimit','GameOpenTimeoutLimit','AppCrashLimit','AppAttemptFailureLimit','MaxRestoringInstances','PackageCheckFailuresBeforeRestart','PackageCheckRecoveryCyclesBeforeRestore')){
+    foreach($key in @('InstanceOpenTimeoutLimit','GameOpenTimeoutLimit','AppCrashLimit','AppAttemptFailureLimit','EarlyDisconnectFailureLimit','MaxRestoringInstances','PackageCheckFailuresBeforeRestart','PackageCheckRecoveryCyclesBeforeRestore')){
         $number=0
         if(-not [int]::TryParse($values[$key],[ref]$number) -or $number -lt 1 -or $number -gt 1000){throw "$key must be a whole number from 1 to 1000."}
         $values[$key]=$number
@@ -9524,6 +9598,8 @@ function Invoke-ResilientEmulatorFlow {
                     if($state -notin @('Unknown','Minimized','Closed')){Write-FlowStatus "Status: $label." -Key Status}
                     $app.LastState=$state
                 }
+                Update-LauncherEarlyDisconnectState $package $state
+                Assert-LauncherEarlyDisconnectRestoration
                 if($state -in @('Unknown','Minimized','Closed')){
                     $confirmation=Confirm-HybridUnavailableAppState $state $package $app
                     if($confirmation -eq 'Waiting'){if($groupSetup){break};continue}
@@ -10561,6 +10637,8 @@ function Read-LauncherUiSettings {
         VpnFailuresBeforeInstanceRestoration='Consecutive VPN failures before instance restoration'
         AppCrashLimit='Crashes of the same app before instance restoration'
         AppAttemptFailureLimit='Failed app opens or joins before instance restoration'
+        EarlyDisconnectWindowSeconds='Early-disconnect window after joining (seconds)'
+        EarlyDisconnectFailureLimit='Consecutive early disconnects before instance restoration (per app)'
         MaxServerLinkAttempts='Server-link send attempts (0 unlimited)'
         PiaProtectedTimeout='Wait for PIA green top bar (seconds)'
         LdPlayerOpenTimeout='Android startup timeout (seconds)'
@@ -10582,8 +10660,8 @@ function Read-LauncherUiSettings {
     foreach($key in $simpleLabels.Keys){$labels[$key]=$simpleLabels[$key]}
     $groups=[ordered]@{
         'Instances and workload'=@('LdPlayerInstallPath','LdConsolePath','GamePackages','MaxLoadingInstances','LoadingInstanceThreshold','MaxLoadingInstancesAboveThreshold','MaxRestoringInstances','EmulatorsPerServerLink','InstancesPerRow')
-        'Timeout and failure counts'=@('VpnFailuresBeforeInstanceRestoration','InstanceOpenTimeoutLimit','PackageCheckFailuresBeforeRestart','AppCrashLimit','AppAttemptFailureLimit','MaxServerLinkAttempts')
-        'Timeouts (seconds)'=@('PiaProtectedTimeout','LdPlayerOpenTimeout','LauncherOpenTimeout','GameJoinTimeout','GameHomeTimeout','AppStateRecoveryTimeout','CommandTimeout')
+        'Timeout and failure counts'=@('VpnFailuresBeforeInstanceRestoration','InstanceOpenTimeoutLimit','PackageCheckFailuresBeforeRestart','AppCrashLimit','AppAttemptFailureLimit','EarlyDisconnectFailureLimit','MaxServerLinkAttempts')
+        'Timeouts (seconds)'=@('PiaProtectedTimeout','LdPlayerOpenTimeout','LauncherOpenTimeout','GameJoinTimeout','GameHomeTimeout','AppStateRecoveryTimeout','EarlyDisconnectWindowSeconds','CommandTimeout')
         'Check intervals and retry delays (seconds)'=@('VpnPollInterval','UniversalAdbInterval','GameCheckInterval','PollInterval','MinCheckDelay','RetryDelay','PackageCheckRetryDelay','InstanceLaunchDelay','InstanceRelaunchDelay','LauncherRelaunchDelay')
         'Scheduled restart and shutdown'=@('AutoRestartHours')
         'Game monitoring'=@('RobloxEndpointProxy','MonitorGame','GameReadyLogMarker','LogSnapshotLdPlayerId')
