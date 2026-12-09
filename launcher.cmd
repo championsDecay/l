@@ -21,7 +21,44 @@ powershell.exe -NoProfile -STA -NonInteractive %flowWindow% -Command "$content =
 set "flowExit=%ERRORLEVEL%"
 if not "%flowExit%"=="0" pause
 exit /b %flowExit%
-:LAUNCHER_POWERSHELLfunction Update-LauncherLogSelectionControl {
+:LAUNCHER_POWERSHELLfunction Update-LauncherSettingsScrollLayout {
+    if(-not $Ui.SettingsScroll -or -not $Ui.Settings -or $Ui.SettingsScrollSizing){return}
+    $Ui.SettingsScrollSizing=$true
+    try{
+        $grid=$Ui.Settings
+        $grid.AutoResizeRows([Windows.Forms.DataGridViewAutoSizeRowsMode]::AllCells)
+        $height=[math]::Max(60,$grid.ColumnHeadersHeight+$grid.Rows.GetRowsHeight([Windows.Forms.DataGridViewElementStates]::Visible)+2)
+        if($grid.Height -ne $height){$grid.Height=$height}
+    }finally{$Ui.SettingsScrollSizing=$false}
+}
+function Initialize-LauncherSettingsScroll {
+    param($Layout,$Links,$Grid,$Tab)
+    $scroll=New-Object Windows.Forms.Panel;$Ui.SettingsScroll=$scroll
+    $scroll.Dock='Fill';$scroll.AutoScroll=$true;$scroll.BorderStyle='None'
+    $Tab.Controls.Remove($Layout);$Tab.Controls.Add($scroll);$scroll.Controls.Add($Layout)
+    $Layout.Dock='Top';$Layout.AutoSize=$true;$Layout.AutoSizeMode='GrowAndShrink'
+    $Layout.RowStyles.Clear()
+    $null=$Layout.RowStyles.Add([Windows.Forms.RowStyle]::new([Windows.Forms.SizeType]::AutoSize))
+    $null=$Layout.RowStyles.Add([Windows.Forms.RowStyle]::new([Windows.Forms.SizeType]::AutoSize))
+    $Grid.Dock='Top';$Grid.ScrollBars='None'
+    $Grid.Add_RowsAdded({Update-LauncherSettingsScrollLayout})
+    $Grid.Add_RowsRemoved({Update-LauncherSettingsScrollLayout})
+    $Grid.Add_ColumnWidthChanged({Update-LauncherSettingsScrollLayout})
+    $Grid.Add_RowHeightChanged({Update-LauncherSettingsScrollLayout})
+    $Grid.Add_CellEndEdit({Update-LauncherSettingsScrollLayout})
+    $scroll.Add_SizeChanged({Update-LauncherSettingsScrollLayout})
+    $Grid.Add_MouseWheel({
+        param($sender,$event)
+        if($Ui.SettingsScroll -and $Ui.SettingsScroll.VerticalScroll.Visible){
+            $offset=-$Ui.SettingsScroll.AutoScrollPosition.Y
+            $step=[math]::Max(28,$Ui.Settings.Font.Height*3)
+            $Ui.SettingsScroll.AutoScrollPosition=[Drawing.Point]::new(0,[int][math]::Max(0,$offset-[math]::Sign($event.Delta)*$step))
+            if($event -is [Windows.Forms.HandledMouseEventArgs]){$event.Handled=$true}
+        }
+    })
+    Update-LauncherSettingsScrollLayout
+}
+function Update-LauncherLogSelectionControl {
     if(-not $Ui.LogSelectionControl -or $Ui.LogSelectionRevision -eq $Ui.LogSelection.Revision){return}
     $Ui.LogSelectionUpdating=$true;$selected=[string]$Ui.LogSelectionControl.SelectedItem;$Ui.LogSelectionControl.BeginUpdate()
     try{
@@ -4718,7 +4755,7 @@ function Invoke-InstanceRestoration {
     $mutex=[Threading.Mutex]::new($false,($Config.RestoreMutexName+'-Restoration-'+$id));$held=$false;$journal=$null;$stage='';$locks=[Collections.Generic.List[object]]::new();$stageLocks=@{}
     try{
         while(-not $held){if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped before instance restoration.')};try{$held=$mutex.WaitOne(500)}catch [Threading.AbandonedMutexException]{$held=$true}}
-        Enter-EmulatorRestoreSlot;$script:ReplacementFileTransaction=$true;if(-not (Read-PendingInstanceRestoration)){Write-LauncherInstanceRestorationRequest $Config $id ([string]$script:PendingRecoveryReason)};$journal=Read-PendingInstanceRestoration;if(-not $journal){Reset-InstanceRestorationRuntime;return}
+        Enter-EmulatorRestoreSlot;if($PoolWorkerControl){$PoolWorkerControl.ActiveRestoration=$true};$script:ReplacementFileTransaction=$true;if(-not (Read-PendingInstanceRestoration)){Write-LauncherInstanceRestorationRequest $Config $id ([string]$script:PendingRecoveryReason)};$journal=Read-PendingInstanceRestoration;if(-not $journal){Reset-InstanceRestorationRuntime;return}
         $cache=Get-LauncherIdentityCache $Config ([string]$journal.CacheToken) -Verify
         $journal|Add-Member NoteProperty CacheToken $cache.Token -Force;$journal.Phase='Closing';Write-TemplateStageManifest $path $journal;Set-EmulatorLiveObservation -EmulatorState InstanceRestoring -ResetApps
         Close-InstanceForRestoration -OldId $id -Settings $Config -Journal $journal -JournalPath $path;Assert-InstanceRestorationClosed $Config $id $journal
@@ -4786,7 +4823,7 @@ function Invoke-InstanceRestoration {
         }
         throw $failure
     }
-    finally{foreach($lock in $stageLocks.Values){$lock.Dispose()};foreach($lock in $locks){$lock.Dispose()};if($stage){Remove-LauncherSessionRecoveryStage $stage $root};$script:ReplacementFileTransaction=$false;Exit-EmulatorRestoreSlot;if($held){$mutex.ReleaseMutex()};$mutex.Dispose()}
+    finally{if($PoolWorkerControl){$PoolWorkerControl.ActiveRestoration=$false};foreach($lock in $stageLocks.Values){$lock.Dispose()};foreach($lock in $locks){$lock.Dispose()};if($stage){Remove-LauncherSessionRecoveryStage $stage $root};$script:ReplacementFileTransaction=$false;Exit-EmulatorRestoreSlot;if($held){$mutex.ReleaseMutex()};$mutex.Dispose()}
 }
 
 
@@ -9737,7 +9774,7 @@ function Publish-EmulatorWorkerStatus {
     $State.NextPublish=[datetime]::UtcNow.AddMilliseconds(200)
     $models=@(foreach($worker in $Workers){
         $id=if(-not $Stopped -and $worker.Task -and $worker.Record){[int]$worker.Record.Id}else{$null}
-        @{Role=[string]$worker.Role;Number=[int]$worker.Number;InstanceId=$id;Retiring=[bool]$worker.Retiring}
+        @{Role=[string]$worker.Role;Number=[int]$worker.Number;InstanceId=$id;Retiring=[bool]$worker.Retiring;Restoring=([bool](-not $Stopped -and $worker.Task -and $worker.Record -and $worker.Record.ActiveRestoration))}
     })
     
      
@@ -11120,6 +11157,8 @@ function Update-LauncherUiWorkerStatus {
             $name+': '+$value
         })
         $text='Workers: '+($items -join '  |  ')
+        $restoring=@($status.Workers|Where-Object{$_.Restoring -and $null -ne $_.InstanceId}|ForEach-Object{[int]$_.InstanceId}|Sort-Object -Unique)
+        if($restoring.Count){$text+="`r`nInstance restoration: "+(@($restoring|ForEach-Object{"LDPlayer $_"}) -join ', ')}
         
         
         $policyPath=Join-Path $Record.RunDirectory 'loading-policy.json'
@@ -11387,6 +11426,7 @@ function Show-LauncherUi {
     $groupLinkInput=New-Object Windows.Forms.TextBox;$Ui.GroupServerLink=$groupLinkInput;$groupLinkInput.Dock='Top';$groupLinkInput.MaxLength=8192;$groupLinkInput.Margin=[Windows.Forms.Padding]::new(3,3,3,8);$linkPanel.Controls.Add($groupLinkInput,0,5)
 
     $settingsLayout.Controls.Add($linkPanel,0,0);$settingsLayout.Controls.Add($grid,0,1)
+    Initialize-LauncherSettingsScroll $settingsLayout $linkPanel $grid $settingsTab
     $linksInput.Add_TextChanged({Update-LauncherUiInputSizes -Part Links});$linksInput.Add_SizeChanged({Update-LauncherUiInputSizes -Part Links})
     $grid.Add_CellDoubleClick({param($sender,$event) if($event.RowIndex -ge 0 -and $event.ColumnIndex -eq 1 -and -not $Ui.Settings.ReadOnly){$null=$Ui.Settings.BeginEdit($true)}})
     $grid.Add_EditingControlShowing({param($sender,$event) $event.Control.remove_TextChanged($Ui.ResizeEditorHandler);$event.Control.add_TextChanged($Ui.ResizeEditorHandler);Update-LauncherUiInputSizes -Part Setting})
