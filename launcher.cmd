@@ -818,6 +818,20 @@ function Close-LauncherBackupInstance {
     Close-InstanceForRestoration -OldId $Id -Settings $Settings
     Assert-LauncherBackupInstanceClosed $Settings $Id
 }
+function Get-LauncherNativeSessionFingerprints {
+    param($Settings,[string]$Data,[string]$Work)
+    $accounts=Read-OfflineBackupAccounts $Data $Settings.GamePackages $Work;$fingerprints=@{}
+    try{foreach($package in $Settings.GamePackages){
+        $account=$accounts[$package]
+        if(-not $account -or @($account.Missing).Count -or [string]::IsNullOrEmpty([string]$account.Session)){throw "Login/account data is missing for $package."}
+        $fingerprints[$package]=@{Profile=$account.Profile;SessionHash=[LauncherSessionFiles]::Hash([Text.Encoding]::UTF8.GetBytes([string]$account.Session))}
+    };return $fingerprints}
+    finally{foreach($package in $Settings.GamePackages){if($accounts[$package]){$accounts[$package].Session=$null}}}
+}
+function Get-LauncherNativeArchiveTool {
+    param($Settings)
+    $tool=Join-Path $Settings.LdPlayerInstallPath '7za.exe';if(-not [IO.File]::Exists($tool)){throw 'LDPlayer 7za.exe is missing. Repair the LDPlayer installation.'};return $tool
+}
 function Assert-LauncherNativeArchive {
     param($Settings,[string]$Archive,[string]$Work,[string]$StopPath)
     if(-not [IO.File]::Exists($Archive) -or ([IO.FileInfo]$Archive).Length -lt 32){throw 'The native instance backup is missing or incomplete.'}
@@ -827,10 +841,6 @@ function Assert-LauncherNativeArchive {
     $entries=@($result.Output -split '\r?\n\r?\n'|Where-Object{$_ -match '(?m)^Path = data\.vmdk\r?$'});$offset=-1L;$length=0L
     if($entries.Count -eq 1 -and $entries[0] -match '(?m)^Method = Copy\r?$' -and $entries[0] -match '(?m)^Block = 0\r?$' -and $entries[0] -match '(?m)^Size = (\d+)\r?$'){$length=[long]$Matches[1];$stream=[IO.File]::Open($Archive,'Open','Read','Read');try{$null=$stream.Seek(32,[IO.SeekOrigin]::Begin);$magic=[byte[]]::new(4);$null=$stream.Read($magic,0,4);if([Text.Encoding]::ASCII.GetString($magic) -ceq 'KDMV' -and $length -le $stream.Length-32){$offset=32}}finally{$stream.Dispose()}}
     return @{DataOffset=$offset;DataLength=$length}
-}
-function Get-LauncherNativeArchiveTool {
-    param($Settings)
-    $tool=Join-Path $Settings.LdPlayerInstallPath '7za.exe';if(-not [IO.File]::Exists($tool)){throw 'LDPlayer 7za.exe is missing. Repair the LDPlayer installation.'};return $tool
 }
 function Save-LauncherExportSessionBackup {
     param($Settings,[int]$Id,$Sources,$Accounts)
@@ -896,6 +906,17 @@ function Save-LauncherExportSessionBackup {
         Write-Host "LDPlayer $Id : app data saved; confirmed model/image assets excluded, uncertain files kept."
     }finally{if($policy){$policy.Configure('','','')};if($disk){$disk.Dispose()};Assert-LauncherManagedPath $stage $root;if([IO.Directory]::Exists($stage)){[IO.Directory]::Delete($stage,$true)}}
 }
+function Get-LauncherNativeCoreProof {
+    param($Disk,[string]$Package)
+    foreach($name in Get-LauncherSessionFileNames){
+        $relative=Get-LauncherSessionRelativePath $name;$bytes=$Disk.TryRead('data/'+$Package+'/'+$relative)
+        if($null -eq $bytes -and $name -ceq 'prefs.xml'){$relative='shared_prefs/pref.xml';$bytes=$Disk.TryRead('data/'+$Package+'/'+$relative)}
+        if($null -eq $bytes -or $bytes.Length -eq 0){throw "$Package : $name is missing."}
+        $meta=$Disk.TargetedFileMetadata('data/'+$Package+'/'+$relative)
+        [pscustomobject]@{RelativePath=$relative;Length=$bytes.LongLength;Sha256=[LauncherSessionFiles]::Hash($bytes);Mode=$meta.Mode;Uid=$meta.Uid;Gid=$meta.Gid}
+    }
+    foreach($suffix in @('-wal','-journal')){$relative='app_webview/Default/Cookies'+$suffix;$bytes=$Disk.TryRead('data/'+$Package+'/'+$relative);if($null -ne $bytes){$meta=$Disk.TargetedFileMetadata('data/'+$Package+'/'+$relative);[pscustomobject]@{RelativePath=$relative;Length=$bytes.LongLength;Sha256=[LauncherSessionFiles]::Hash($bytes);Mode=$meta.Mode;Uid=$meta.Uid;Gid=$meta.Gid}}}
+}
 function Test-LauncherNativeRestoredAccounts {
     param($Settings,[string]$Data,$Backup,[string]$Work)
     Initialize-OfflineDiskNative;$disk=[LauncherOfflineDisk]::new($Data)
@@ -906,6 +927,29 @@ function Test-LauncherNativeRestoredAccounts {
     }}finally{$disk.Dispose()}
     $accounts=Read-OfflineBackupAccounts $Data $Settings.GamePackages $Work
     try{foreach($package in $Settings.GamePackages){if(@($accounts[$package].Missing).Count){throw ("Restored $package has missing login/account data.")};foreach($field in @('userId','username','displayName')){if([string]$accounts[$package].Profile[$field] -cne [string]$Backup.Manifest.Apps.$package.Profile.$field){throw "Restored account differs from the saved native backup for $package."}}}}finally{foreach($package in $Settings.GamePackages){$accounts[$package].Session=$null}}
+}
+function Get-LauncherRecoveredNativeProof {
+    param($Settings,[string]$Data,$Backup,$Before,[string]$Work)
+    $after=Get-LauncherNativeSessionFingerprints $Settings $Data $Work
+    foreach($package in $Settings.GamePackages){
+        if(-not $Before[$package] -or -not $after[$package] -or $after[$package].SessionHash -cne $Before[$package].SessionHash){throw (New-LauncherJournalRecoveryError "Journal replay changed the saved login session for $package. Restoration paused; the original backup is unchanged.")}
+        foreach($field in @('userId','username','displayName')){
+            if([string]$after[$package].Profile[$field] -cne [string]$Before[$package].Profile[$field] -or [string]$after[$package].Profile[$field] -cne [string]$Backup.Manifest.Apps.$package.Profile.$field){throw (New-LauncherJournalRecoveryError "Journal replay changed saved account field $field for $package. Restoration paused; the original backup is unchanged.")}
+        }
+    }
+    $disk=[LauncherOfflineDisk]::new($Data);$apps=@{};$changed=0
+    try{foreach($package in $Settings.GamePackages){
+        $proof=@(Get-LauncherNativeCoreProof $disk $package)
+        foreach($file in $proof){$previous=@($Backup.Manifest.Apps.$package.CoreProof|Where-Object RelativePath -CEQ $file.RelativePath);if($previous.Count -ne 1 -or $previous[0].Sha256 -cne $file.Sha256 -or $previous[0].Length -ne $file.Length -or $previous[0].Mode -ne $file.Mode -or $previous[0].Uid -ne $file.Uid -or $previous[0].Gid -ne $file.Gid){$changed++}}
+        $apps[$package]=@{Profile=$after[$package].Profile;CoreProof=$proof}
+    }}finally{$disk.Dispose()}
+    $manifest=@{}
+    if($Backup.Manifest -is [Collections.IDictionary]){foreach($key in $Backup.Manifest.Keys){$manifest[$key]=$Backup.Manifest[$key]}}
+    else{foreach($property in $Backup.Manifest.PSObject.Properties){if($property.MemberType -in @('NoteProperty','Property')){$manifest[$property.Name]=$property.Value}}}
+    $manifest.Apps=$apps;$working=@{Directory=$Backup.Directory;ArchivePath=$Backup.ArchivePath;Manifest=$manifest}
+    Test-LauncherNativeRestoredAccounts $Settings $Data $working $Work
+    if($changed){Write-FlowStatus "Journal replay updated $changed session file(s); account and login session verified unchanged." -Key InstanceRestorationJournal -Emulator}
+    return $working
 }
 function Repair-LauncherRestoredJournal {
     param($Settings,[string]$Data,[string]$Work,[string]$StopPath)
@@ -1018,17 +1062,6 @@ function Get-LauncherPinnedNativeBackup {
         return @{Directory=$directory;Manifest=$manifest;ArchivePath=$archive}
     }
     return (Get-DiskBackupEntry $Settings $Id)
-}
-function Get-LauncherNativeCoreProof {
-    param($Disk,[string]$Package)
-    foreach($name in Get-LauncherSessionFileNames){
-        $relative=Get-LauncherSessionRelativePath $name;$bytes=$Disk.TryRead('data/'+$Package+'/'+$relative)
-        if($null -eq $bytes -and $name -ceq 'prefs.xml'){$relative='shared_prefs/pref.xml';$bytes=$Disk.TryRead('data/'+$Package+'/'+$relative)}
-        if($null -eq $bytes -or $bytes.Length -eq 0){throw "$Package : $name is missing."}
-        $meta=$Disk.TargetedFileMetadata('data/'+$Package+'/'+$relative)
-        [pscustomobject]@{RelativePath=$relative;Length=$bytes.LongLength;Sha256=[LauncherSessionFiles]::Hash($bytes);Mode=$meta.Mode;Uid=$meta.Uid;Gid=$meta.Gid}
-    }
-    foreach($suffix in @('-wal','-journal')){$relative='app_webview/Default/Cookies'+$suffix;$bytes=$Disk.TryRead('data/'+$Package+'/'+$relative);if($null -ne $bytes){$meta=$Disk.TargetedFileMetadata('data/'+$Package+'/'+$relative);[pscustomobject]@{RelativePath=$relative;Length=$bytes.LongLength;Sha256=[LauncherSessionFiles]::Hash($bytes);Mode=$meta.Mode;Uid=$meta.Uid;Gid=$meta.Gid}}}
 }
 function Invoke-LauncherLegacyAppDataExport {
     param($Settings,[string]$StopPath)
@@ -4705,14 +4738,31 @@ function Invoke-InstanceRestoration {
             $null=Invoke-LauncherNativeArchiveCommand $Config restore $id $backup.ArchivePath $nativeWork ([string]$Config.StopFilePath);Assert-InstanceRestorationClosed $Config $id $journal;[IO.Directory]::CreateDirectory($stage)|Out-Null;Protect-DiskBackupDirectory $stage
             foreach($name in @('data.vmdk','sdcard.vmdk','leidian.vbox','leidian.config')){$source=if($name -ceq 'leidian.config'){$targetConfig}else{Join-Path $root $name};if(-not [IO.File]::Exists($source)){throw ('Native restore did not create '+$name+'.')};[IO.File]::Move($source,(Join-Path $stage $name))}
         }
-        $data=Join-Path $stage 'data.vmdk';$journal.Step='RecoveringFilesystem';Write-TemplateStageManifest $path $journal
+        $data=Join-Path $stage 'data.vmdk';$journal.Step='CheckingSavedSessions';Write-TemplateStageManifest $path $journal
+        try{Test-LauncherNativeRestoredAccounts $Config $data $backup $stage}
+        catch [System.Management.Automation.PipelineStoppedException]{throw}
+        catch [OperationCanceledException]{throw}
+        catch{throw (New-LauncherJournalRecoveryError ('Saved-session verification failed before journal recovery: '+$_.Exception.GetBaseException().Message+' Original backup kept.'))}
+        $sessionBefore=Get-LauncherNativeSessionFingerprints $Config $data $stage
+        $journal.Step='RecoveringFilesystem';Write-TemplateStageManifest $path $journal
         $journalRecovered=Repair-LauncherRestoredJournal $Config $data $stage ([string]$Config.StopFilePath)
+        $validationBackup=$backup
+        if($journalRecovered){
+            try{$validationBackup=Get-LauncherRecoveredNativeProof $Config $data $backup $sessionBefore $stage}
+            catch [System.Management.Automation.PipelineStoppedException]{throw}
+            catch [OperationCanceledException]{throw}
+            catch{throw (New-LauncherJournalRecoveryError ('Post-journal session verification failed: '+$_.Exception.GetBaseException().Message+' Original backup kept.'))}
+        }
         $journal.Step='ApplyingCachedIdentity';Write-TemplateStageManifest $path $journal;Write-FlowStatus 'Applying cached LDPlayer 0 identifiers and SD card...' -Key InstanceRestoration -Emulator
         $plan=New-LauncherCachedRestorationPlan $Config $id $cache (Join-Path $stage 'leidian.vbox') (Join-Path $stage 'leidian.config') $attempt
         $plan.IdentityFiles=@(Set-LauncherCachedIdentity $Config $data $cache $stage ([string]$Config.StopFilePath))
         $sd=Join-Path $stage 'sdcard.vmdk';[IO.File]::Copy($cache.SdPath,$sd,$true);Flush-ReplacementFile $sd;$sdProof=@($cache.Manifest.Files|Where-Object Name -ceq 'sdcard.vmdk')[0];if(([IO.FileInfo]$sd).Length -ne $sdProof.Length -or (Get-FileHash -LiteralPath $sd).Hash -ine $sdProof.Sha256){throw 'The copied cached SD card did not verify.'}
         Set-TemplateDiskHostUuid $data $plan.DataUuid;Set-TemplateDiskHostUuid $sd $plan.SdUuid;Write-ReplacementTextFile (Join-Path $stage 'leidian.vbox') $plan.VmText $root;Write-ReplacementTextFile (Join-Path $stage 'leidian.config') $plan.ConfigText $root
-        if($native){try{Test-LauncherNativeRestoredAccounts $Config $data $backup $stage}catch{if($journalRecovered){throw (New-LauncherJournalRecoveryError 'Journal recovery completed, but the recovered login data no longer matches the saved proofs. Restoration is paused; the original backup was kept. Cleanly open and close the original instance, then create a new backup.')};throw}};Test-LauncherRecoveryIdentity $Config $id $plan $stage (Join-Path $stage 'leidian.config')
+        try{Test-LauncherNativeRestoredAccounts $Config $data $validationBackup $stage}
+        catch [System.Management.Automation.PipelineStoppedException]{throw}
+        catch [OperationCanceledException]{throw}
+        catch{throw (New-LauncherJournalRecoveryError ('Session verification failed after applying cached identifiers: '+$_.Exception.GetBaseException().Message+' Original backup kept.'))}
+        Test-LauncherRecoveryIdentity $Config $id $plan $stage (Join-Path $stage 'leidian.config')
         foreach($name in @('data.vmdk','sdcard.vmdk')){$stageLocks[$name]=[IO.File]::Open((Join-Path $stage $name),'Open','Read','Read')}
         $journal.Phase='Installing';$journal.Step='InstallingFiles';Write-TemplateStageManifest $path $journal
         foreach($name in @('data.vmdk','sdcard.vmdk','leidian.vbox','leidian.config')){
