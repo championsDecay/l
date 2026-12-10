@@ -21,7 +21,33 @@ powershell.exe -NoProfile -STA -NonInteractive %flowWindow% -Command "$content =
 set "flowExit=%ERRORLEVEL%"
 if not "%flowExit%"=="0" pause
 exit /b %flowExit%
-:LAUNCHER_POWERSHELLfunction Update-LauncherSettingsScrollLayout {
+:LAUNCHER_POWERSHELLfunction Start-LauncherDisplayKeepAlive {
+    if(-not ('LauncherDisplayKeepAlive' -as [type])){Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Threading;
+public static class LauncherDisplayKeepAlive {
+ [DllImport("kernel32.dll")]static extern uint SetThreadExecutionState(uint flags);
+ static readonly object sync=new object();static Timer timer;static bool active;static string stop;
+ public const int IntervalMilliseconds=30000;
+ public static bool LastSucceeded {get;private set;}
+ static void Tick(object ignored){lock(sync){
+  if(!active)return;
+  if(!String.IsNullOrEmpty(stop)&&System.IO.File.Exists(stop)){Stop();return;}
+  try{LastSucceeded=SetThreadExecutionState(0x00000002)!=0;}catch{LastSucceeded=false;}
+ }}
+ public static void Start(string stopFile){lock(sync){
+  Stop();stop=stopFile;active=true;Tick(null);
+  if(active)timer=new Timer(Tick,null,IntervalMilliseconds,IntervalMilliseconds);
+ }}
+ public static void Stop(){lock(sync){active=false;if(timer!=null){timer.Dispose();timer=null;}stop=null;}}
+}
+
+'@}
+    [LauncherDisplayKeepAlive]::Start([string]$Config.StopFilePath)
+}
+function Stop-LauncherDisplayKeepAlive {if('LauncherDisplayKeepAlive' -as [type]){[LauncherDisplayKeepAlive]::Stop()}}
+function Update-LauncherSettingsScrollLayout {
     if(-not $Ui.SettingsScroll -or -not $Ui.Settings -or $Ui.SettingsScrollSizing){return}
     $Ui.SettingsScrollSizing=$true
     try{
@@ -2313,6 +2339,7 @@ function Save-LauncherLaunchChoices {
     try{Set-LauncherConfigValues $Ui.ConfigPath $values}catch{Add-LauncherUiLog ('Launch choices could not be saved: '+$_.Exception.Message+"`r`n")}
 }
 function Get-LauncherPiaReader {return @{Base64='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';Sha256='7647B21C1F64382E72AA446DED38737FFC894BF6A39AA6398C91ACD5FABC551E'}}
+function Get-LauncherPiaCaptureHost {return @{Base64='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';Sha256='8856D4F57CC8D8EB237FA5C439BF68A09E307364D8223C9D15D914695E7D652D';Extension='exe'}}
 function Test-LauncherPiaLocation {
     param($Screen,[string]$Location)
     if($Location -and -not (Test-LauncherPiaText $Screen $Location)){
@@ -2399,8 +2426,7 @@ function Get-LauncherPiaCandidate {
 function Get-LauncherPiaScreenshotColor {
     param([datetime]$Deadline=[datetime]::MaxValue)
     Assert-PoolSetupTurn
-    Initialize-LauncherPiaColorsNative
-    $captureStage='emulator window lookup'
+    $captureStage='emulator window lookup';$entry=$null;$systemChecked=$false
     try{
         if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped before the PIA window capture.')}
         $seconds=[int]$Config.CommandTimeout
@@ -2414,12 +2440,15 @@ function Get-LauncherPiaScreenshotColor {
         if($Deadline -lt [datetime]::MaxValue){$seconds=[math]::Min($seconds,[math]::Ceiling(($Deadline-(Get-LauncherVpnTime)).TotalSeconds))}
         if($seconds -le 0){throw [TimeoutException]::new('PIA window capture reached its deadline.')}
         $captureStage='Windows renderer capture'
-        $color=[LauncherPiaColorPixels]::ReadWindow($entry.Handle,$entry.Renderer,$entry.ProcessId,$entry.ResolutionWidth,$entry.ResolutionHeight,([math]::Min(5000,$seconds*1000)),[string]$Config.StopFilePath)
+        $color=Invoke-LauncherPiaWindowCapture $entry ([math]::Min(5000,$seconds*1000))
+        $systemChecked=$true
+        Assert-LauncherPiaAndroidSystem -ExpectedBoot $entry.ProcessId -Force:([bool](-not $color.Visible -or $color.Color -ceq 'Unknown'))
         if($color.Visible){$script:PiaScreenshotSize=@{Boot=$script:AppDataBootIdentity;Width=$color.Width;Height=$color.Height}}
         return $color
     }catch [OperationCanceledException]{throw}
     catch{
         if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped during the PIA window capture.')}
+        if(-not $systemChecked -and $entry -and $captureStage -ceq 'Windows renderer capture'){Assert-LauncherPiaAndroidSystem -ExpectedBoot $entry.ProcessId -Force}
         $failure=[TimeoutException]::new(('PIA '+$captureStage+': '+$_.Exception.GetBaseException().Message))
         $failure.Data['PiaScreenshotUnavailable']=$true;$failure.Data['PiaCaptureStage']=$captureStage;throw $failure
     }
@@ -2700,6 +2729,40 @@ function Invoke-LauncherPiaConnection {
         return $location.Name
     }
 }
+function Invoke-LauncherPiaWindowCapture {
+    param($Entry,[int]$Milliseconds=5000)
+    $watch=[Diagnostics.Stopwatch]::StartNew();$process=$null;$job=$null;$started=$false;$wasMinimized=$false
+    try{
+        if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped before PIA capture.')}
+        Initialize-LauncherPiaColorsNative
+        $wasMinimized=[LauncherPiaColorPixels]::IsMinimizedWindow($Entry.Handle,$Entry.ProcessId)
+        $file=Get-LauncherPiaReaderFile (Get-LauncherPiaCaptureHost)
+        $null=New-LauncherAccountFormJob ([IntPtr]::Zero)
+        $remaining=$Milliseconds-[int]$watch.ElapsedMilliseconds
+        if($remaining -le 0){throw [IO.IOException]::new('PIA capture preparation reached its deadline.')}
+        $stopArgument=if($Config.StopFilePath){[string]$Config.StopFilePath}else{'-'}
+        $captureArguments=@([string]$Entry.Handle,[string]$Entry.Renderer,[string]$Entry.ProcessId,[string]$Entry.ResolutionWidth,[string]$Entry.ResolutionHeight,[string]$remaining,$stopArgument)
+        $info=[Diagnostics.ProcessStartInfo]::new();$info.FileName=$file;$info.Arguments=($captureArguments|ForEach-Object{ConvertTo-NativeArgument $_}) -join ' ';$info.UseShellExecute=$false;$info.CreateNoWindow=$true;$info.RedirectStandardOutput=$true;$info.RedirectStandardError=$true
+        $process=[Diagnostics.Process]::new();$process.StartInfo=$info
+        if(-not $process.Start()){throw [IO.IOException]::new('PIA capture helper did not start.')};$started=$true
+        $job=New-LauncherAccountFormJob $process.Handle
+        $stdout=$process.StandardOutput.ReadToEndAsync();$stderr=$process.StandardError.ReadToEndAsync()
+        while(-not $process.WaitForExit(40)){
+            if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped during PIA capture.')}
+            if($watch.ElapsedMilliseconds -ge $Milliseconds){throw [IO.IOException]::new('PIA window capture timed out. The capture helper was stopped; the next check will start fresh.')}
+        }
+        $remaining=[int][math]::Max(1,$Milliseconds-$watch.ElapsedMilliseconds)
+        if(-not [Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($stdout,$stderr),$remaining)){throw [IO.IOException]::new('PIA capture output timed out.')}
+        $output=$stdout.GetAwaiter().GetResult().Trim()
+        if($output -match '^PIA_CAPTURE_ERROR\|([A-Za-z0-9+/=]+)$'){throw [IO.IOException]::new([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Matches[1])))}
+        if($process.ExitCode -ne 0 -or $output.Length -gt 16384 -or $output -notmatch '^PIA_CAPTURE_OK\|(Green|Yellow|Red|Unknown)\|([01])\|(\d+)\|(\d+)\|([A-Za-z0-9+/=]*)$'){throw [IO.IOException]::new('PIA capture helper returned an invalid result.')}
+        return @{Color=$Matches[1];Visible=($Matches[2] -ceq '1');Width=[int]$Matches[3];Height=[int]$Matches[4];Detail=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Matches[5]))}
+    }finally{
+        if($job){$job.Dispose()}
+        if($process){if($started){try{if(-not $process.HasExited){$process.Kill()};$null=$process.WaitForExit(250)}catch{}};$process.Dispose()}
+        if($wasMinimized){[LauncherPiaColorPixels]::PreserveMinimizedWindow($Entry.Handle,$Entry.ProcessId)}
+    }
+}
 function Get-LauncherPiaPoolKeys {
     param([string]$Selection,$Groups)
     $selection=ConvertTo-LauncherPiaPoolSelection $Selection
@@ -2847,6 +2910,25 @@ function Test-LauncherPiaNodeId {
     param($Node,[string]$Id)
     return $Node.GetAttribute('resource-id').EndsWith($Id,[StringComparison]::Ordinal)
 }
+function Assert-LauncherPiaAndroidSystem {
+    param([long]$ExpectedBoot,[switch]$Force)
+    $now=Get-LauncherVpnTime
+    if(-not $Force -and $script:PiaSystemUiCheckBoot -eq $ExpectedBoot -and $script:PiaSystemUiCheckUtc -and ($now-$script:PiaSystemUiCheckUtc).TotalSeconds -lt 10){return}
+    $script:PiaSystemUiCheckBoot=$ExpectedBoot;$script:PiaSystemUiCheckUtc=$now
+    try{$windows=Invoke-LauncherPiaNative 'shell dumpsys -t 3 window windows' ($now.AddSeconds([math]::Min(6,[int]$Config.CommandTimeout)))}
+    catch [System.Management.Automation.PipelineStoppedException]{throw}
+    catch [OperationCanceledException]{throw}
+    catch [TimeoutException]{return}
+    $reason=Get-LauncherPiaSystemUiFailure $windows
+    if(-not $reason){return}
+    $instance=Get-NoRootInstance
+    if(-not $instance -or $instance.ProcessId -ne $ExpectedBoot){$signal=[OperationCanceledException]::new('The emulator process changed before System UI recovery. Setup will check the current instance.');$signal.Data['PoolNeedsSetup']=$true;throw $signal}
+    Write-FlowStatus ($reason+' Restarting this emulator.') -Key PiaSystemUi -Emulator
+    Close-NoRootManagedInstance
+    $script:PiaRecoveryPending=$false;$script:PiaReaderBoot=0;$script:PiaPendingProtected=$null;$script:VpnVerifiedBoot=0;$script:NoRootReadyBoot=0;$script:NoRootAdbCheckedBoot=0;$script:PiaSystemUiCheckUtc=$null;$script:RequiredAppsCheckedKey=$null
+    Invoke-SpacedEmulatorLaunch -Relaunch
+    $signal=[OperationCanceledException]::new('System UI recovery restarted the emulator. Normal setup will continue on its next turn.');$signal.Data['PoolNeedsSetup']=$true;throw $signal
+}
 function Read-LauncherPiaGroups {
     param($Settings=$Config)
     $path=Get-LauncherPiaCachePath $Settings
@@ -2870,6 +2952,19 @@ function Read-LauncherPiaGroups {
         foreach($country in $singleCountries.Keys){if($seen.ContainsKey($country)){throw 'A country belongs to more than one group.'}}
         return $cache
     }catch{return $null}
+}
+function Get-LauncherPiaSystemUiFailure {
+    param([string]$Windows)
+    $title='(?:Application Not Responding|Application Error):\s*(?:com\.android\.systemui|System\s*UI)(?=\s|\})'
+    $active=[regex]::Match($Windows,('(?im)^\s*(?:mCurrentFocus|mFocusedWindow)=Window\{[^\r\n]*'+$title))
+    if($active.Success){return 'Android System UI is not responding or has crashed.'}
+    foreach($block in [regex]::Matches($Windows,'(?ms)^[\t ]*Window #\d+ Window\{[^\r\n]*\r?\n.*?(?=^[\t ]*Window #\d+ Window\{|\z)')){
+        $header=($block.Value -split '\r?\n',2)[0]
+        if($header -notmatch $title){continue}
+        if($block.Value -match 'mHasSurface=false|isOnScreen=false|isVisible=false|mViewVisibility=0x[48]'){continue}
+        if($block.Value -match 'mHasSurface=true|isOnScreen=true|isVisible=true|mViewVisibility=0x0'){return 'Android System UI is not responding or has crashed.'}
+    }
+    return ''
 }
 function Test-LauncherPiaInternet {
     $reply=Invoke-LauncherPiaNative 'shell ping -c 3 -W 5 google.com; echo LAUNCHER_PING_DONE'
@@ -2902,7 +2997,8 @@ function ConvertTo-LauncherPiaGroups {
 function Get-LauncherPiaReaderFile {
     param($Reader)
     $directory=Join-Path (Get-LauncherConfigRoot $Config.ConfigFilePath) 'restore\pia-ui'
-    $path=Join-Path $directory ($Reader.Sha256.ToLowerInvariant()+'.dex')
+    $extension=if($Reader.Extension -ceq 'exe'){'exe'}else{'dex'}
+    $path=Join-Path $directory ($Reader.Sha256.ToLowerInvariant()+'.'+$extension)
     $gate=[string]::Intern('Launcher.PiaReader.'+$path.ToLowerInvariant());[Threading.Monitor]::Enter($gate)
     try{
         if([IO.File]::Exists($path) -and (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ceq $Reader.Sha256){return $path}
@@ -3090,6 +3186,7 @@ public static class LauncherPiaColorPixels {
  [DllImport("user32.dll")]static extern bool IsWindow(IntPtr h);
  [DllImport("user32.dll")]static extern bool GetClientRect(IntPtr h,out WindowRect r);
  [DllImport("user32.dll",SetLastError=true)]static extern bool PrintWindow(IntPtr h,IntPtr dc,uint flags);
+ [DllImport("user32.dll")]static extern bool RedrawWindow(IntPtr h,IntPtr rectangle,IntPtr region,uint flags);
  [DllImport("user32.dll")]static extern int MapWindowPoints(IntPtr from,IntPtr to,ref Point point,uint count);
  [DllImport("user32.dll")]static extern bool ShowWindowAsync(IntPtr h,int command);
  [StructLayout(LayoutKind.Sequential)]struct WindowRect{public int Left,Top,Right,Bottom;}
@@ -3112,6 +3209,8 @@ public static class LauncherPiaColorPixels {
  public sealed class Result{public string Color="Unknown",Detail="";public bool Visible;public int Width,Height,PowerX=-1,PowerY=-1,BarProbesMatched,BarProbesTotal,BackgroundProbesMatched,BackgroundProbesTotal;}
  static bool OwnsWindow(IntPtr handle,int pid){uint owner;return pid>0&&IsWindow(handle)&&GetWindowThreadProcessId(handle,out owner)!=0&&owner==(uint)pid;}
  static bool OwnsRenderer(IntPtr main,IntPtr renderer,int pid){return OwnsWindow(main,pid)&&IsWindow(renderer)&&(GetAncestor(renderer,2)==main||GetAncestor(renderer,3)==main);}
+ public static bool IsMinimizedWindow(long main,int pid){return OwnsWindow(new IntPtr(main),pid)&&IsIconic(new IntPtr(main));}
+ public static void PreserveMinimizedWindow(long main,int pid){var h=new IntPtr(main);if(OwnsWindow(h,pid)&&!IsIconic(h))ShowWindowAsync(h,7);}
  static System.Drawing.Bitmap PrintClient(IntPtr window,double pixelScale){return PrintClient(window,pixelScale,3);}
  static System.Drawing.Bitmap PrintClient(IntPtr window,double pixelScale,uint flags){
   WindowRect r;if(!GetClientRect(window,out r))throw new System.IO.IOException("Window client dimensions are unavailable.");
@@ -3176,24 +3275,8 @@ public static class LauncherPiaColorPixels {
   while(right>x&&!PaintedColumn(bitmap,right,y,bottom-y+1))right--;
   if(right-x+1>=8&&bottom-y+1>=8){left=x;top=y;width=right-x+1;height=bottom-y+1;}
  }
- static Result CaptureWindow(long mainHandle,long renderHandle,int pid,int androidWidth,int androidHeight){
-  using(var pixels=new CapturePixels()){
-  var main=new IntPtr(mainHandle);var renderer=new IntPtr(renderHandle);
-  if(!OwnsRenderer(main,renderer,pid))throw new System.IO.IOException("PIA renderer is not attached to the current emulator window (main="+mainHandle+", renderer="+renderHandle+", process="+pid+").");
-  bool minimized=IsIconic(main);
-  try{
-   if(minimized){
-    if(!ShowWindowAsync(main,4))throw new System.IO.IOException("Windows could not prepare the minimized emulator for capture.");
-    for(int i=0;i<20&&IsIconic(main);i++)System.Threading.Thread.Sleep(20);
-    if(IsIconic(main))throw new System.IO.IOException("The minimized emulator renderer is unavailable.");
-    System.Threading.Thread.Sleep(80);
-   }
-   if(!OwnsRenderer(main,renderer,pid))throw new System.IO.IOException("PIA emulator closed during capture.");
-   WindowRect r;if(!GetClientRect(renderer,out r))throw new System.IO.IOException("PIA renderer size is unavailable.");
-   double pixelScale=pixels.Physical?1:LegacyCaptureScale(renderer);
-   int width=(int)Math.Round((r.Right-r.Left)*pixelScale),height=(int)Math.Round((r.Bottom-r.Top)*pixelScale);
-   if(width<8||height<8||(long)width*height>16777216||androidWidth<32||androidHeight<32)throw new System.IO.IOException("PIA renderer dimensions are invalid.");
-   string detail=(minimized?"Emulator window capture; minimized state preserved":"Emulator window capture")+"; "+width+"x"+height+" physical pixels",rendererFailure="";Result result=null;
+ static Result CaptureFrames(IntPtr main,IntPtr renderer,int pid,int width,int height,int androidWidth,int androidHeight,double pixelScale,string detail){
+   string rendererFailure="";Result result=null;
    try{using(var bitmap=PrintClient(renderer,pixelScale)){result=InspectWindowBitmap(bitmap,0,0,width,height,androidWidth,androidHeight,detail);}}catch(System.IO.IOException failure){rendererFailure=failure.Message;}
    if(result==null||result.Color=="Unknown"){
     if(!OwnsRenderer(main,renderer,pid))throw new System.IO.IOException("PIA emulator changed during capture.");
@@ -3218,6 +3301,39 @@ public static class LauncherPiaColorPixels {
     }}catch(System.IO.IOException failure){if(result==null)throw new System.IO.IOException("Renderer capture: "+rendererFailure+" Compatible capture: "+failure.Message);result.Detail+="; compatible capture unavailable: "+failure.Message;}
    }
    if(!OwnsRenderer(main,renderer,pid))throw new System.IO.IOException("PIA emulator changed during capture.");
+   return result;
+ }
+ static Result CaptureWindow(long mainHandle,long renderHandle,int pid,int androidWidth,int androidHeight){
+  using(var pixels=new CapturePixels()){
+  var main=new IntPtr(mainHandle);var renderer=new IntPtr(renderHandle);
+  if(!OwnsRenderer(main,renderer,pid))throw new System.IO.IOException("PIA renderer is not attached to the current emulator window (main="+mainHandle+", renderer="+renderHandle+", process="+pid+").");
+  bool minimized=IsIconic(main);
+  try{
+   if(minimized){
+    if(!ShowWindowAsync(main,4))throw new System.IO.IOException("Windows could not prepare the minimized emulator for capture.");
+    for(int i=0;i<20&&IsIconic(main);i++)System.Threading.Thread.Sleep(20);
+    if(IsIconic(main))throw new System.IO.IOException("The minimized emulator renderer is unavailable.");
+    System.Threading.Thread.Sleep(80);
+   }
+   if(!OwnsRenderer(main,renderer,pid))throw new System.IO.IOException("PIA emulator closed during capture.");
+   WindowRect r;if(!GetClientRect(renderer,out r))throw new System.IO.IOException("PIA renderer size is unavailable.");
+   double pixelScale=pixels.Physical?1:LegacyCaptureScale(renderer);
+   int width=(int)Math.Round((r.Right-r.Left)*pixelScale),height=(int)Math.Round((r.Bottom-r.Top)*pixelScale);
+   if(width<8||height<8||(long)width*height>16777216||androidWidth<32||androidHeight<32)throw new System.IO.IOException("PIA renderer dimensions are invalid.");
+   string detail=(minimized?"Emulator window capture; minimized state preserved":"Emulator window capture")+"; "+width+"x"+height+" physical pixels";
+   Result result=null;string failure="";
+   try{result=CaptureFrames(main,renderer,pid,width,height,androidWidth,androidHeight,pixelScale,detail);}catch(System.IO.IOException error){failure=error.Message;}
+   if(result==null||result.Color=="Unknown"){
+    if(!OwnsRenderer(main,renderer,pid))throw new System.IO.IOException("PIA emulator changed before repaint.");
+    bool mainRequested=RedrawWindow(main,IntPtr.Zero,IntPtr.Zero,0x0083),rendererRequested=RedrawWindow(renderer,IntPtr.Zero,IntPtr.Zero,0x0083);
+    if(mainRequested||rendererRequested){
+     System.Threading.Thread.Sleep(80);
+     try{var fresh=CaptureFrames(main,renderer,pid,width,height,androidWidth,androidHeight,pixelScale,detail+"; repaint retry");if(result==null||fresh.Color!="Unknown")result=fresh;else result.Detail+="; repaint retry also had no PIA bar";}
+     catch(System.IO.IOException error){failure+=" Repaint capture: "+error.Message;}
+    }else if(result!=null)result.Detail+="; window repaint request unavailable";
+   }
+   if(!OwnsRenderer(main,renderer,pid))throw new System.IO.IOException("PIA emulator changed during capture.");
+   if(result==null)throw new System.IO.IOException(failure);
    return result;
   }finally{if(minimized&&OwnsWindow(main,pid))ShowWindowAsync(main,7);}
   }
@@ -11756,6 +11872,7 @@ try {
     $definitions = $functions.Extent.Text -join "`n"
     Initialize-LauncherServerGroup $Config
     if($Config.LauncherServerGroup){[IO.File]::WriteAllText((Join-Path $runDirectory 'server-group.json'),(@{Number=$Config.LauncherServerGroup;Ids=@($Config.LauncherGroupIds);Origins=@($Config.LauncherGroupOrigins)}|ConvertTo-Json -Compress),[Text.UTF8Encoding]::new($false))}
+    Start-LauncherDisplayKeepAlive
     Initialize-GameAppDataStore
     if(@(Get-ActiveRestoreInstanceIds).Count -gt 0){Write-Host 'Waiting for an existing instance restoration to finish before starting repairs or emulators...'}
     while(@(Get-ActiveRestoreInstanceIds).Count -gt 0 -and -not (Test-FlowStopRequested)){Start-Sleep -Seconds 1}
@@ -11784,6 +11901,7 @@ catch {
     exit 1
 }
 finally {
+    Stop-LauncherDisplayKeepAlive
     try {Clear-LauncherRunState -Directory $runDirectory}
     catch {Write-Host ('Temporary state cleanup was skipped: '+$_.Exception.Message)}
     finally {
