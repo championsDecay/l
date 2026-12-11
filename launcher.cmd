@@ -152,25 +152,6 @@ function Invoke-LauncherCleanupCommand {
         return $reply.Trim()
     }finally{if($job){$job.Dispose()}elseif($started){try{if(-not $process.HasExited){$process.Kill()}}catch{}};$process.Dispose();if($lease){$lease.Dispose()}}
 }
-function Add-LauncherCleanupRequest {
-    param($Record,$Settings,[long]$Boot,[string]$Package,[switch]$Emulator,[switch]$AlreadyClosed,[string]$Reason='', [Parameter(Mandatory=$true)][ValidateSet('Monitor','Controller')][string]$Source)
-    if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped before queuing cleanup.')}
-    if(($Source -ceq 'Monitor' -and $Record.BusyRole -cne 'Monitor') -or ($Source -ceq 'Controller' -and $Record.BusyRole)){throw 'Cleanup cannot enter an emulator owned by another worker.'}
-    $Config=$Settings;$InstanceIndex=[int]$Record.Id;$record=$Record;$expected=$Boot
-    if(-not $Emulator -and $Settings.GamePackages -cnotcontains $Package){throw 'Cleanup package is outside the configured game apps.'}
-    $kind=if($Emulator){'Emulator'}else{'App'}
-    $pending=$record.CleanupRequest
-    if($pending -and $pending.Boot -ne $expected){throw 'The emulator process changed while queuing cleanup.'}
-    if(-not $pending){$pending=@{Token=[guid]::NewGuid().ToString('N');Id=[int]$InstanceIndex;Boot=$expected;Kind=$kind;Packages=@();AlreadyClosed=@();Reasons=@()};$record.CleanupRequest=$pending}
-    if(-not $Reason){$Reason=if($Emulator){'Emulator recovery requested'}else{Get-LauncherCleanupAppReason $Package $(if($AlreadyClosed){'Closed'}else{''})}}
-    $Reason=([regex]::Replace($Reason,'\s+',' ')).Trim().TrimEnd('.')
-    if($Reason.Length -gt 512){$Reason=$Reason.Substring(0,512)}
-    if(@($pending.Reasons) -cnotcontains $Reason){$pending.Reasons=@($pending.Reasons)+@($Reason)}
-    if($Emulator){$pending.Kind='Emulator'}else{
-        $pending.Packages=@(@($pending.Packages)+@($Package)|Sort-Object -Unique)
-        if($AlreadyClosed){$pending.AlreadyClosed=@(@($pending.AlreadyClosed)+@($Package)|Sort-Object -Unique)}
-    }
-}
 function Sync-LauncherEndpointCleanup {
     param($Workers,$Records,$Settings,$Inventory)
     if($Settings.LauncherVpnOnly -or -not $Inventory -or (Test-FlowStopRequested)){return}
@@ -190,14 +171,18 @@ function Sync-LauncherEndpointCleanup {
             if(-not $app -or $app.CleanupCloseCompleted -or $app.RecoveryCloseCompleted -or $app.LastState -ceq 'Closed' -or -not $accounts.ContainsKey($key)){continue}
             if(-not ($app.Ready -or $app.Opened -or $app.OpenedUtc -or $app.LastState -cin @('InGame','Disconnected','Home'))){continue}
             $user=[long]$accounts[$key];if(-not $batch.ContainsKey($user)){continue};$sample=$batch[$user]
-            if(-not $sample.Available -or $sample.Type -notin @(0,1) -or [long]$sample.SampleTicks -le 0 -or [long]$sample.SampleTicks -le [long]$app.EndpointCleanupSampleTicks){continue}
+            if($sample.Available -and $sample.Type -eq 2 -and [long]$sample.SampleTicks -gt [long]$app.EndpointObservationSampleTicks){
+                if(Test-LauncherEndpointCleanupSample $user $sample){Save-LauncherEndpointDisconnectObservation $record $package 'InGame' $row;$app.EndpointObservationSampleTicks=[long]$sample.SampleTicks}
+            }
+            if(-not $sample.Available -or $sample.Type -ne 0 -or [long]$sample.SampleTicks -le 0 -or [long]$sample.SampleTicks -le [long]$app.EndpointCleanupSampleTicks){continue}
             $newerAction=$false
             $joined=if($record.State.EarlyDisconnectTracking -and $record.State.EarlyDisconnectTracking.ContainsKey($package)){$record.State.EarlyDisconnectTracking[$package].JoinedUtc}else{$null}
             foreach($stamp in @($app.OpenedUtc,$app.OpenRequestUtc,$app.LinkSentUtc,$joined)){
-                if($stamp -and ([datetime]$stamp).ToUniversalTime().Ticks -ge [long]$sample.SampleTicks){$newerAction=$true;break}
+                $firstTicks=if([long]$sample.FirstSampleTicks -gt 0){[long]$sample.FirstSampleTicks}else{[long]$sample.SampleTicks}
+                if($stamp -and ([datetime]$stamp).ToUniversalTime().Ticks -ge $firstTicks){$newerAction=$true;break}
             }
             if($newerAction){continue}
-            $state=if($sample.Type -eq 0){'Disconnected'}else{'Home'}
+            $state='Disconnected'
             if(-not (Test-LauncherEndpointCleanupSample $user $sample)){return}
             $Config=$record.Config;$reason=(Get-LauncherCleanupAppReason $package $state)+' (Roblox endpoint)'
             Add-LauncherCleanupRequest -Record $record -Settings $record.Config -Boot $row.ProcessId -Package $package -Reason $reason -Source Controller
@@ -224,10 +209,13 @@ function Invoke-LauncherMonitorAppCheck {
             $Config=$base.Clone();$Config.GamePackage=$package;$Config.LauncherPackage=$package;$script:PoolActivePackage=$package
             $observations[$package]=Get-LauncherSessionState -UseWindowSnapshot -WindowSnapshot $windows
         }
-        if(-not (Test-LauncherMonitorEndpoint $base -CachedOnly)){Stop-LauncherMonitorForEndpoint}
         foreach($package in $base.GamePackages){
             $Config=$base.Clone();$Config.GamePackage=$package;$Config.LauncherPackage=$package;$script:PoolActivePackage=$package
             $app=$Apps[$package];$state=$observations[$package]
+            if($state -ceq 'Visible'){
+                if($app.RecoveryPending -or $app.NeedsFreshJoin){$needsSetup=$true}
+                continue
+            }
             if($state -cne $app.LastState){
                 $label=switch($state){'InGame'{'In game'};'Minimized'{'Hidden'};'NotResponding'{'Not responding'};default{$state}}
                 Write-FlowStatus "Status: $label." -Key Status
@@ -259,15 +247,6 @@ function Invoke-LauncherMonitorAppCheck {
         if($needsSetup){Assert-PoolSetupTurn}
         return 'Monitoring'
     }finally{$Config=$base}
-}
-function Sync-LauncherMonitorCleanup {
-    param($Workers,$Records,$Settings,[string]$Definitions)
-    foreach($worker in @($Workers|Where-Object{$_.Role -ceq 'Cleanup' -and -not $_.Task})){$worker.Runspace.Close();$worker.Runspace.Dispose();$null=$Workers.Remove($worker)}
-    if(Test-FlowStopRequested){return}
-    foreach($record in @($Records|Where-Object{$_.CleanupRequest -and -not $_.BusyRole}|Sort-Object {[int]$_.Id})){
-        try{$null=Start-LauncherMonitorCleanup $Workers $record $Settings $Definitions}
-        catch{Write-Host "[LDPlayer $($record.Id)] Cleanup worker could not start. Will retry."}
-    }
 }
 function Invoke-LauncherMonitorCleanup {
     param($Settings,$Request)
@@ -315,10 +294,14 @@ function Invoke-LauncherMonitorCleanup {
     }
     return $result
 }
-function Stop-LauncherMonitorForEndpoint {
-    $signal=[OperationCanceledException]::new('Monitoring paused until the Roblox endpoint responds successfully.')
-    $signal.Data['MonitorEndpointUnavailable']=$true
-    throw $signal
+function Sync-LauncherMonitorCleanup {
+    param($Workers,$Records,$Settings,[string]$Definitions)
+    foreach($worker in @($Workers|Where-Object{$_.Role -ceq 'Cleanup' -and -not $_.Task})){$worker.Runspace.Close();$worker.Runspace.Dispose();$null=$Workers.Remove($worker)}
+    if(Test-FlowStopRequested){return}
+    foreach($record in @($Records|Where-Object{$_.CleanupRequest -and -not $_.BusyRole}|Sort-Object {[int]$_.Id})){
+        try{$null=Start-LauncherMonitorCleanup $Workers $record $Settings $Definitions}
+        catch{Write-Host "[LDPlayer $($record.Id)] Cleanup worker could not start. Will retry."}
+    }
 }
 function Start-LauncherMonitorCleanup {
     param($Workers,$Record,$Settings,[string]$Definitions)
@@ -342,18 +325,24 @@ function Get-LauncherEndpointCleanupBatch {
     Initialize-HybridStatusNative
     return [LauncherPcPresence]::CachedBatch()
 }
-function Test-LauncherMonitorEndpoint {
-    param($Settings=$Config,[switch]$CachedOnly)
-    if($Settings.LauncherVpnOnly){return $true}
-    Initialize-HybridStatusNative
-    if(-not $CachedOnly){
-        $Config=$Settings
-        $accounts=Get-HybridSavedAccounts
-        $ids=[long[]]@($accounts.Values|Sort-Object -Unique)
-        if(-not $ids.Count){return $false}
-        $null=[LauncherPcPresence]::Get($ids[0],$ids,[math]::Max(3,[int]$Settings.GameCheckInterval),[string]$Settings.StopFilePath,[string]$Settings.RobloxEndpointProxy)
+function Add-LauncherCleanupRequest {
+    param($Record,$Settings,[long]$Boot,[string]$Package,[switch]$Emulator,[switch]$AlreadyClosed,[string]$Reason='', [Parameter(Mandatory=$true)][ValidateSet('Monitor','Controller')][string]$Source)
+    if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped before queuing cleanup.')}
+    if(($Source -ceq 'Monitor' -and $Record.BusyRole -cne 'Monitor') -or ($Source -ceq 'Controller' -and $Record.BusyRole)){throw 'Cleanup cannot enter an emulator owned by another worker.'}
+    $Config=$Settings;$InstanceIndex=[int]$Record.Id;$record=$Record;$expected=$Boot
+    if(-not $Emulator -and $Settings.GamePackages -cnotcontains $Package){throw 'Cleanup package is outside the configured game apps.'}
+    $kind=if($Emulator){'Emulator'}else{'App'}
+    $pending=$record.CleanupRequest
+    if($pending -and $pending.Boot -ne $expected){throw 'The emulator process changed while queuing cleanup.'}
+    if(-not $pending){$pending=@{Token=[guid]::NewGuid().ToString('N');Id=[int]$InstanceIndex;Boot=$expected;Kind=$kind;Packages=@();AlreadyClosed=@();Reasons=@()};$record.CleanupRequest=$pending}
+    if(-not $Reason){$Reason=if($Emulator){'Emulator recovery requested'}else{Get-LauncherCleanupAppReason $Package $(if($AlreadyClosed){'Closed'}else{''})}}
+    $Reason=([regex]::Replace($Reason,'\s+',' ')).Trim().TrimEnd('.')
+    if($Reason.Length -gt 512){$Reason=$Reason.Substring(0,512)}
+    if(@($pending.Reasons) -cnotcontains $Reason){$pending.Reasons=@($pending.Reasons)+@($Reason)}
+    if($Emulator){$pending.Kind='Emulator'}else{
+        $pending.Packages=@(@($pending.Packages)+@($Package)|Sort-Object -Unique)
+        if($AlreadyClosed){$pending.AlreadyClosed=@(@($pending.AlreadyClosed)+@($Package)|Sort-Object -Unique)}
     }
-    return [LauncherPcPresence]::CanMonitor()
 }
 function Get-LauncherCleanupAppReason {
     param([string]$Package,[string]$State)
@@ -365,6 +354,19 @@ function Get-LauncherCleanupAppReason {
         default{'recovery requested'}
     }
     return ($label+' '+$description)
+}
+function Update-LauncherEndpointChecks {
+    param($Settings=$Config,[switch]$CachedOnly)
+    if($Settings.LauncherVpnOnly){return $true}
+    Initialize-HybridStatusNative
+    if(-not $CachedOnly){
+        $Config=$Settings
+        $accounts=Get-HybridSavedAccounts
+        $ids=[long[]]@($accounts.Values|Sort-Object -Unique)
+        if(-not $ids.Count){return $false}
+        $null=[LauncherPcPresence]::Get($ids[0],$ids,[math]::Max(1,[int]$Settings.RobloxEndpointInterval),[string]$Settings.StopFilePath,[string]$Settings.RobloxEndpointProxy)
+    }
+    return [LauncherPcPresence]::CanMonitor()
 }
 function Complete-LauncherMonitorCleanup {
     param($Worker,$Settings)
@@ -2205,7 +2207,7 @@ function Get-LauncherSupportedConfigValues {
         PackageCheckFailuresBeforeRestart = '2'; PackageCheckRecoveryCyclesBeforeRestore = '2'; PackageCheckRetryDelay = '10'
         MaxRestoringInstances = '1'; RestoreBackupFile = ''; RecoveryMode = 'Backup'; RecoveryTemplateId = '0'; ResetInstanceCount = '15'
         MaxInstanceLaunchAttempts = '3'; LauncherRelaunchDelay = '3'; MaxServerLinkAttempts = '0'
-        MonitorGame = '1'; GameCheckInterval = '5'; RobloxEndpointProxy = ''
+        MonitorGame = '1'; GameCheckInterval = '5'; RobloxEndpointInterval = '10'; RobloxEndpointProxy = ''
         }
     $defaults=Get-LauncherDefaultConfigValues
     foreach($key in $defaults.Keys){$values[$key]=$defaults[$key]}
@@ -2451,7 +2453,7 @@ function Save-LauncherLaunchChoices {
     try{Set-LauncherConfigValues $Ui.ConfigPath $values}catch{Add-LauncherUiLog ('Launch choices could not be saved: '+$_.Exception.Message+"`r`n")}
 }
 function Get-LauncherPiaReader {return @{Base64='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';Sha256='7647B21C1F64382E72AA446DED38737FFC894BF6A39AA6398C91ACD5FABC551E'}}
-function Get-LauncherPiaCaptureHost {return @{Base64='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';Sha256='BBC193CF717EFC97077C1DC691BC28B9297217FD1C25E795D2475832FD00F1FF';Extension='exe'}}
+function Get-LauncherPiaCaptureHost {return @{Base64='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';Sha256='5B455A072132ED58448F9D6767D54B3CF7BBEC7A70728BD7182F953FDF8E258E';Extension='exe'}}
 function Test-LauncherPiaLocation {
     param($Screen,[string]$Location)
     if($Location -and -not (Test-LauncherPiaText $Screen $Location)){
@@ -4331,6 +4333,7 @@ function Get-LauncherDefaultConfigValues {
         'MinCheckDelay'='2'
         'MonitorGame'='1'
         'GameCheckInterval'='20'
+        'RobloxEndpointInterval'='10'
         'RobloxEndpointProxy'=''
         'InstanceOpenTimeoutLimit'='2'
         'AppCrashLimit'='2'
@@ -5620,6 +5623,7 @@ public sealed class LauncherPresenceResult {
     public bool Available;
     public int Type=-1;
     public long SampleTicks;
+    public long FirstSampleTicks;
     public string Error="";
 }
 public sealed class LauncherEndpointStatus {
@@ -5632,6 +5636,7 @@ public static class LauncherPcPresence {
     static readonly object gate=new object();
     static readonly Dictionary<long,LauncherPresenceResult> results=new Dictionary<long,LauncherPresenceResult>();
     static readonly HashSet<long> requested=new HashSet<long>();
+    static readonly Dictionary<long,LauncherPresenceResult> firstSamples=new Dictionary<long,LauncherPresenceResult>();
     static bool busy;
     static DateTime next=DateTime.MinValue;
     static string failure="Waiting for a Roblox endpoint response.";
@@ -5670,8 +5675,8 @@ public static class LauncherPcPresence {
         lock(gate){
             var copy=new Dictionary<long,LauncherPresenceResult>();
             if(!CanMonitor())return copy;
-            foreach(long id in requested){LauncherPresenceResult value;if(!results.TryGetValue(id,out value)||!value.Available)return new Dictionary<long,LauncherPresenceResult>();copy[id]=new LauncherPresenceResult{Available=true,Type=value.Type,SampleTicks=value.SampleTicks};}
-            return copy.Count==requestedCount?copy:new Dictionary<long,LauncherPresenceResult>();
+            foreach(long id in requested){LauncherPresenceResult value;if(results.TryGetValue(id,out value)&&value.Available)copy[id]=new LauncherPresenceResult{Available=true,Type=value.Type,SampleTicks=value.SampleTicks,FirstSampleTicks=value.FirstSampleTicks};}
+            return copy;
         }
     }
     public static bool IsCurrentSample(long id,long ticks,int type){
@@ -5682,26 +5687,25 @@ public static class LauncherPcPresence {
     }
     public static LauncherPresenceResult Get(long id,long[] ids,int interval,string stop,string proxy){
         lock(gate){
-            requested.Clear();
-            foreach(long user in ids)if(user>0)requested.Add(user);
-            if(id>0)requested.Add(id);
+            var wanted=new HashSet<long>();foreach(long user in ids)if(user>0)wanted.Add(user);if(id>0)wanted.Add(id);
+            if(!busy&&!requested.SetEquals(wanted)){requested.Clear();requested.UnionWith(wanted);firstSamples.Clear();results.Clear();next=DateTime.MinValue;freshUntilTicks=0;endpointState="Waiting";}
             DateTime now=DateTime.UtcNow;
             if(!busy&&now>=next&&!File.Exists(stop)){
                 busy=true;var batch=new List<long>(requested);batch.Sort();
-                Task.Run(delegate{Fetch(batch,Math.Max(3,interval),stop,proxy);});
+                Task.Run(delegate{Fetch(batch,Math.Max(1,interval),stop,proxy);});
             }
             LauncherPresenceResult value;
             int batchDelay=Math.Max(interval,((requested.Count+49)/50)*2);
-            if(results.TryGetValue(id,out value)&&now.Ticks-value.SampleTicks<=TimeSpan.FromSeconds(Math.Max(10,batchDelay*2)).Ticks){
-                return new LauncherPresenceResult{Available=true,Type=value.Type,SampleTicks=value.SampleTicks};
+            if(results.TryGetValue(id,out value)&&value.Available&&(value.Type!=0||CanMonitor())&&now.Ticks-value.SampleTicks<=TimeSpan.FromSeconds(Math.Max(10,batchDelay*2)).Ticks){
+                return new LauncherPresenceResult{Available=true,Type=value.Type,SampleTicks=value.SampleTicks,FirstSampleTicks=value.FirstSampleTicks};
             }
-            return new LauncherPresenceResult{Available=false,Error=failure};
+            return new LauncherPresenceResult{Available=false,Error=results.TryGetValue(id,out value)&&!value.Available?"Waiting for the next Roblox endpoint check to confirm offline status.":failure};
         }
     }
     static void Fetch(List<long> ids,int interval,string stop,string proxy){
         int delay=Math.Max(interval,((ids.Count+49)/50)*2);string error="";
-        int received=0;bool cancelled=false;
-        lock(gate){requestedCount=ids.Count;returnedCount=0;}
+        int received=0;bool cancelled=false;var fetched=new Dictionary<long,LauncherPresenceResult>();
+        lock(gate){requestedCount=requested.Count;returnedCount=0;}
         try{
             for(int start=0;start<ids.Count;start+=50){
                 if(File.Exists(stop)){cancelled=true;return;}
@@ -5744,12 +5748,11 @@ public static class LauncherPcPresence {
                         long ticks=DateTime.UtcNow.Ticks;
                         var seen=new HashSet<long>();
                         lock(gate){
-                            foreach(long user in batch)results.Remove(user);
                             foreach(object item in rows){
                                 var row=item as Dictionary<string,object>;object user,kind;
                                 if(row==null||!row.TryGetValue("userId",out user)||!row.TryGetValue("userPresenceType",out kind))continue;
                                 long number=Convert.ToInt64(user);int type=Convert.ToInt32(kind);
-                                if(batch.Contains(number)&&type>=0&&type<=3){results[number]=new LauncherPresenceResult{Available=true,Type=type,SampleTicks=ticks};seen.Add(number);}
+                                if(batch.Contains(number)&&type>=0&&type<=3){fetched[number]=new LauncherPresenceResult{Available=true,Type=type,SampleTicks=ticks};seen.Add(number);}
                             }
                             received+=seen.Count;returnedCount=received;
                         }
@@ -5768,12 +5771,24 @@ public static class LauncherPcPresence {
         finally{
             lock(gate){
                 if(!cancelled&&error.Length==0&&received!=ids.Count)error="Some account statuses were missing from the response.";
-                if(error.Length>0){results.Clear();freshUntilTicks=0;delay=1;failure=error;}
+                if(error.Length>0){results.Clear();firstSamples.Clear();freshUntilTicks=0;delay=1;failure=error;}
                 else{failure="Waiting for a Roblox endpoint response.";}
                 lastCompletedTicks=DateTime.UtcNow.Ticks;
-                if(cancelled){endpointState="Stopped";endpointError="";}
+                if(cancelled){results.Clear();firstSamples.Clear();freshUntilTicks=0;endpointState="Stopped";endpointError="";}
                 else if(error.Length>0){endpointState="Error";endpointError=error;}
-                else if(ids.Count>0&&received==ids.Count){endpointState="Success";endpointError="";lastSuccessTicks=lastCompletedTicks;freshUntilTicks=DateTime.UtcNow.AddSeconds(Math.Max(10,delay*2)).Ticks;}
+                else if(ids.Count>0&&received==ids.Count){
+                    results.Clear();
+                    foreach(var item in fetched){
+                        LauncherPresenceResult previous;
+                        if(item.Value.Type==0){
+                            if(firstSamples.TryGetValue(item.Key,out previous)){item.Value.FirstSampleTicks=previous.SampleTicks;}
+                            else{firstSamples[item.Key]=item.Value;item.Value.Available=false;}
+                        }else{firstSamples.Remove(item.Key);}
+                        results[item.Key]=item.Value;
+                    }
+                    endpointState="Success";endpointError="";lastSuccessTicks=lastCompletedTicks;returnedCount=requested.Count;
+                    freshUntilTicks=DateTime.UtcNow.AddSeconds(Math.Max(10,delay*2)).Ticks;
+                }
                 else{endpointState="Incomplete";endpointError="Some account statuses were missing from the response.";}
                 next=DateTime.UtcNow.AddSeconds(delay);busy=false;
             }
@@ -5972,7 +5987,7 @@ function Get-LauncherEndpointUiModel {
     $detail+="`r`nTotal HTTP requests this run: $($Endpoint.RequestCount)"
     if($Endpoint.InFlight){return @{Text=('Roblox endpoint: requesting...'+$suffix);Color='Checking';Detail=$detail.Trim()}}
     if($Endpoint.State -eq 'Error'){
-        $detail+="`r`nMonitoring is paused. Failed requests retry every second."
+        $detail+="`r`nEndpoint cleanup is paused. Android monitoring continues. Failed requests retry every second."
         $retry=0
         if([long]$Endpoint.NextRequestTicks -gt $Now.Ticks){$retry=[int][math]::Ceiling(([long]$Endpoint.NextRequestTicks-$Now.Ticks)/[double][timespan]::TicksPerSecond)}
         $state=if([int]$Endpoint.HttpStatus -eq 429){'rate limited (HTTP 429)'}elseif([int]$Endpoint.HttpStatus -gt 0){"failed (HTTP $($Endpoint.HttpStatus))"}else{'request failed'}
@@ -6032,7 +6047,7 @@ function Get-HybridPresence {
     $accounts=Get-HybridSavedAccounts;$key="$InstanceIndex|$Package"
     if(-not $accounts.ContainsKey($key)){return @{Available=$false;Type=-1;SampleTicks=0L;Error='Saved user ID is missing for this app.'}}
     $ids=[long[]]@($accounts.Values|Sort-Object -Unique)
-    return [LauncherPcPresence]::Get([long]$accounts[$key],$ids,[math]::Max(3,$Config.GameCheckInterval),[string]$Config.StopFilePath,[string]$Config.RobloxEndpointProxy)
+    return [LauncherPcPresence]::Get([long]$accounts[$key],$ids,[math]::Max(1,[int]$Config.RobloxEndpointInterval),[string]$Config.StopFilePath,[string]$Config.RobloxEndpointProxy)
 }
 function Resolve-HybridGameStatusReadFailure {
     param([Exception]$Failure)
@@ -7380,7 +7395,7 @@ function Read-FlowConfig {
         PackageCheckFailuresBeforeRestart = '2'; PackageCheckRecoveryCyclesBeforeRestore = '2'; PackageCheckRetryDelay = '10'
         MaxRestoringInstances = '1'; RestoreBackupFile = ''; RecoveryMode = 'Backup'; RecoveryTemplateId = '0'; ResetInstanceCount = '15'
         MaxInstanceLaunchAttempts = '3'; LauncherRelaunchDelay = '3'; MaxServerLinkAttempts = '0'
-        MonitorGame = '1'; GameCheckInterval = '5'; RobloxEndpointProxy = ''
+        MonitorGame = '1'; GameCheckInterval = '5'; RobloxEndpointInterval = '10'; RobloxEndpointProxy = ''
         }
     $capturedDefaults=Get-LauncherDefaultConfigValues
     foreach($key in $capturedDefaults.Keys){$values[$key]=$capturedDefaults[$key]}
@@ -7447,7 +7462,7 @@ function Read-FlowConfig {
     $values.LogSnapshotDirectory=Join-Path (Get-LauncherConfigRoot $Path) 'logs'
     $values.UniversalAdbInterval=Get-UniversalAdbInterval $values
     $values.PollInterval=$values.UniversalAdbInterval;$values.MinCheckDelay=$values.UniversalAdbInterval
-    foreach ($key in @('MaxLoadingInstances', 'EmulatorsPerServerLink', 'LdPlayerOpenTimeout',   'LauncherOpenTimeout', 'GameJoinTimeout', 'GameHomeTimeout', 'AppStateRecoveryTimeout', 'EarlyDisconnectWindowSeconds', 'CommandTimeout', 'PollInterval', 'MinCheckDelay', 'RetryDelay', 'InstanceLaunchDelay', 'InstanceRelaunchDelay', 'MaxInstanceLaunchAttempts',  'LauncherRelaunchDelay', 'MaxServerLinkAttempts', 'MonitorGame', 'GameCheckInterval',  'SkipRepairNextStart','PackageCheckRetryDelay')) {
+    foreach ($key in @('MaxLoadingInstances', 'EmulatorsPerServerLink', 'LdPlayerOpenTimeout',   'LauncherOpenTimeout', 'GameJoinTimeout', 'GameHomeTimeout', 'AppStateRecoveryTimeout', 'EarlyDisconnectWindowSeconds', 'CommandTimeout', 'PollInterval', 'MinCheckDelay', 'RetryDelay', 'InstanceLaunchDelay', 'InstanceRelaunchDelay', 'MaxInstanceLaunchAttempts',  'LauncherRelaunchDelay', 'MaxServerLinkAttempts', 'MonitorGame', 'GameCheckInterval','RobloxEndpointInterval',  'SkipRepairNextStart','PackageCheckRetryDelay')) {
         $number = 0
         $minimum = 1
         if ($key -in @('RetryDelay', 'InstanceLaunchDelay', 'InstanceRelaunchDelay', 'MaxInstanceLaunchAttempts',  'LauncherRelaunchDelay', 'MaxServerLinkAttempts', 'MonitorGame','SkipRepairNextStart')) { $minimum = 0 }
@@ -8911,6 +8926,7 @@ function Get-LauncherSessionState {
     $presentation=Convert-AppWindowsToPresentation $windows $package
     if($presentation.State -in @('Minimized','Background')){return (Publish-GameAppObservation 'Minimized')}
     if($presentation.State -ne 'Visible'){return (Publish-GameAppObservation 'Unknown')}
+    if($script:PoolRole -ceq 'Monitor'){return 'Visible'}
     $presence=Get-HybridPresence -Package $package
     if($null -eq $script:HybridPresenceSamples){$script:HybridPresenceSamples=@{}}
     $script:HybridPresenceSamples[$package]=$presence
@@ -10009,7 +10025,6 @@ function Invoke-PoolInstanceTurn {
     $InstanceIndex=[int]$Record.Id;$UiDumpPath='/sdcard/launcher-flow.xml'
     $LaunchStateFile=$Settings.PoolLaunchStateFile;$LaunchMutexName=$Settings.PoolLaunchMutexName
     try{
-        if($Role -ceq 'Monitor' -and -not (Test-LauncherMonitorEndpoint $Config)){Stop-LauncherMonitorForEndpoint}
         if($Role -eq 'Monitor' -and (Read-LauncherPiaCaptureRequest)){Request-HybridMonitorSetup 'Saving the current connected VPN location is pending.'}
         if($Role -eq 'Setup'){
             if(Complete-HybridHealthySetup $Record){return 'Monitoring'}
@@ -10021,7 +10036,6 @@ function Invoke-PoolInstanceTurn {
         if($status -in @('WaitingForData','Monitoring')){return [string]$status}
         return 'Monitoring'
     }catch [OperationCanceledException]{
-        if($_.Exception.Data['MonitorEndpointUnavailable']){$Record.EndpointPaused=$true;return 'Monitoring'}
         if($Role -eq 'Monitor' -and $_.Exception.Data['LdCommandTimedOut']){
             $null=Request-MonitorQuickRecovery -Package $Config.GamePackage -EmulatorUnresponsive
             return 'NeedsSetup'
@@ -10070,12 +10084,13 @@ function Wait-EmulatorPoolWork {
     
     
     $deadline=[datetime]::UtcNow.AddSeconds(3)
-    if($EndpointPending){
-        $endpoint=Get-LauncherEndpointSnapshot
+    $endpoint=Get-LauncherEndpointSnapshot
+    if($EndpointPending -or $endpoint.InFlight -or [long]$endpoint.NextRequestTicks -gt 0){
         $milliseconds=1000
         if($endpoint.InFlight){$milliseconds=100}
         elseif([long]$endpoint.NextRequestTicks -gt [datetime]::UtcNow.Ticks){$milliseconds=[math]::Max(1,[math]::Min(1000,[math]::Ceiling(([long]$endpoint.NextRequestTicks-[datetime]::UtcNow.Ticks)/[double][timespan]::TicksPerMillisecond)))}
-        $deadline=[datetime]::UtcNow.AddMilliseconds($milliseconds)
+        $endpointDeadline=[datetime]::UtcNow.AddMilliseconds($milliseconds)
+        if($endpointDeadline -lt $deadline){$deadline=$endpointDeadline}
     }
     while([datetime]::UtcNow -lt $deadline){
         if(Test-FlowStopRequested){return}
@@ -10134,7 +10149,6 @@ function Complete-EmulatorPoolTurn {
         if($status -in @('Monitoring')){$record.StartupReplacementPriority=$false}
         $delay=[math]::Max(1,[int]$Settings.GameCheckInterval)
         if($status -eq 'NeedsSetup'){$delay=[math]::Max(1,[int]$Settings.RetryDelay)}
-        if($record.EndpointPaused){$delay=1;$record.EndpointPaused=$false}
         $record.NextCheckAt=[datetime]::UtcNow.AddSeconds($delay)
         $Worker.Task.Dispose();$Worker.Task=$null;$Worker.Handle=$null;$Worker.Record=$null
     }
@@ -10306,7 +10320,7 @@ function Invoke-FixedEmulatorWorkerPool {
             catch{Write-Host ('Emulator setup queue will retry: '+$_.Exception.Message)}
             
             
-            $endpointReady=Test-LauncherMonitorEndpoint $Settings
+            $endpointReady=Update-LauncherEndpointChecks $Settings
             if($endpointReady){Sync-LauncherEndpointCleanup $workers $records $Settings $scheduler.Inventory}
             Sync-LauncherMonitorCleanup $workers $records $Settings $cleanupDefinitions
             $dispatchLimit=$count
@@ -10364,8 +10378,7 @@ function Invoke-FixedEmulatorWorkerPool {
             $monitor=$workers[0]
             Write-EmulatorPoolTurnMessages $monitor;$null=Complete-EmulatorPoolTurn $monitor $Settings
             Sync-LauncherMonitorCleanup $workers $records $Settings $cleanupDefinitions
-            $endpointReady=Test-LauncherMonitorEndpoint $Settings
-            if(-not $monitor.Task -and $endpointReady -and (Test-EmulatorPoolWorkDue $monitor)){
+            if(-not $monitor.Task -and (Test-EmulatorPoolWorkDue $monitor)){
                 $eligible=@(Get-EmulatorPoolMonitorCandidates $records)
                 $candidate=Select-EmulatorPoolMonitorCandidate $eligible $lastMonitorId
                 if(-not $candidate){$candidate=$eligible|Select-Object -First 1}
@@ -10888,7 +10901,7 @@ function Read-LauncherUiSettings {
 
     if(-not $values.Contains('RecoveryMode')){$values['RecoveryMode']='Backup'}
     if(-not $values.Contains('RecoveryTemplateId')){$values['RecoveryTemplateId']='0'}
-    $labels=@{PiaProtectedTimeout='Wait for PIA green top bar (seconds)';VpnPollInterval='VPN check interval (seconds)';VpnFailuresBeforeInstanceRestoration='Consecutive VPN failures before instance restoration';UniversalAdbInterval='Universal ADB interval (seconds)';RobloxEndpointProxy='Roblox endpoint proxy (login:password@host:port)';AppStateRecoveryTimeout='Unknown/hidden/closed app timeout (seconds)';AppAttemptFailureLimit='Failed app/game attempts before instance restoration';GamePackages='Game app packages';MaxLoadingInstances='Emulators loading at once';MaxRestoringInstances='Concurrent instance restorations';InstanceOpenTimeoutLimit='Startup timeouts before instance restoration';GameOpenTimeoutLimit='Game timeouts before instance restoration';RestoreBackupFile='Restore backup (.ldbk)';AutoRestartHours='Restart after (hours)';ExcludedLdPlayerIds='Excluded emulator IDs';LdPlayerInstallPath='LDPlayer installation folder';GameCheckInterval='Game check interval (seconds)';GameHomeTimeout='Home timeout after link (seconds)';GameJoinTimeout='Join timeout (seconds)';LauncherOpenTimeout='Game app opening timeout (seconds)'}
+    $labels=@{PiaProtectedTimeout='Wait for PIA green top bar (seconds)';VpnPollInterval='VPN check interval (seconds)';VpnFailuresBeforeInstanceRestoration='Consecutive VPN failures before instance restoration';UniversalAdbInterval='Universal ADB interval (seconds)';RobloxEndpointInterval='Roblox endpoint interval (seconds)';RobloxEndpointProxy='Roblox endpoint proxy (login:password@host:port)';AppStateRecoveryTimeout='Unknown/hidden/closed app timeout (seconds)';AppAttemptFailureLimit='Failed app/game attempts before instance restoration';GamePackages='Game app packages';MaxLoadingInstances='Emulators loading at once';MaxRestoringInstances='Concurrent instance restorations';InstanceOpenTimeoutLimit='Startup timeouts before instance restoration';GameOpenTimeoutLimit='Game timeouts before instance restoration';RestoreBackupFile='Restore backup (.ldbk)';AutoRestartHours='Restart after (hours)';ExcludedLdPlayerIds='Excluded emulator IDs';LdPlayerInstallPath='LDPlayer installation folder';GameCheckInterval='Game check interval (seconds)';GameHomeTimeout='Home timeout after link (seconds)';GameJoinTimeout='Join timeout (seconds)';LauncherOpenTimeout='Game app opening timeout (seconds)'}
     $Ui.Settings.Rows.Clear()
     $labels['InstancesPerRow']='Instances per row'
     $labels['ResetInstanceCount']='Game emulators after reset (plus template 0)'
@@ -10940,7 +10953,7 @@ function Read-LauncherUiSettings {
         'Instances and workload'=@('LdPlayerInstallPath','LdConsolePath','GamePackages','MaxLoadingInstances','LoadingInstanceThreshold','MaxLoadingInstancesAboveThreshold','MaxRestoringInstances','EmulatorsPerServerLink','InstancesPerRow')
         'Timeout and failure counts'=@('VpnFailuresBeforeInstanceRestoration','InstanceOpenTimeoutLimit','PackageCheckFailuresBeforeRestart','AppCrashLimit','AppAttemptFailureLimit','EarlyDisconnectFailureLimit','MaxServerLinkAttempts')
         'Timeouts (seconds)'=@('PiaProtectedTimeout','LdPlayerOpenTimeout','LauncherOpenTimeout','GameJoinTimeout','GameHomeTimeout','AppStateRecoveryTimeout','EarlyDisconnectWindowSeconds','CommandTimeout')
-        'Check intervals and retry delays (seconds)'=@('VpnPollInterval','UniversalAdbInterval','GameCheckInterval','PollInterval','MinCheckDelay','RetryDelay','PackageCheckRetryDelay','InstanceLaunchDelay','InstanceRelaunchDelay','LauncherRelaunchDelay')
+        'Check intervals and retry delays (seconds)'=@('VpnPollInterval','UniversalAdbInterval','GameCheckInterval','RobloxEndpointInterval','PollInterval','MinCheckDelay','RetryDelay','PackageCheckRetryDelay','InstanceLaunchDelay','InstanceRelaunchDelay','LauncherRelaunchDelay')
         'Scheduled restart and shutdown'=@('AutoRestartHours')
         'Game monitoring'=@('RobloxEndpointProxy','MonitorGame','GameReadyLogMarker','LogSnapshotLdPlayerId')
     }
