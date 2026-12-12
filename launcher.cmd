@@ -787,7 +787,7 @@ function Start-LauncherUiRenewal {
         $targets=@(Get-LauncherDeltaTargets $settings)
         if(-not $targets.Count){throw 'No non-excluded emulator is available.'}
         $message="Replace /sdcard/Delta on LDPlayer $($targets -join ', ') with the cached copy from LDPlayer 0?`r`n`r`nThis deletes local files inside Delta, including files absent from the cache. Other SD-card folders are kept. Keep all emulators closed. Cancelling leaves completed replacements in place."
-        if([Windows.Forms.MessageBox]::Show($Ui.Form,$message,'Replace Delta','YesNo','Warning','Button2') -ne [Windows.Forms.DialogResult]::Yes){return}
+        if([Windows.Forms.MessageBox]::Show($Ui.Form,$message,'Replace Delta files','YesNo','Warning','Button2') -ne [Windows.Forms.DialogResult]::Yes){return}
     }else{
     Assert-LauncherRenewalClosed $settings
     $inventory=Get-BootInventory $settings;$journal=Read-LauncherRenewal $settings
@@ -839,7 +839,7 @@ function Complete-LauncherUiRenewal {
         $output=@($task.Worker.EndInvoke($task.Handle));if($task.Worker.HadErrors){throw $task.Worker.Streams.Error[0].Exception}
         if($task.Delta){
             $message="Replaced and verified Delta on $($output[-1].Count) emulator(s)."
-            Add-LauncherUiLog ($message+"`r`n");Show-LauncherAppDataNotice $message 'Replace Delta'
+            Add-LauncherUiLog ($message+"`r`n");Show-LauncherAppDataNotice $message 'Replace Delta files'
             return
         }
         $message='Renewed '+$output[-1].Count+' emulator(s). IDs kept; backups and temporary transfer data deleted.';Add-LauncherUiLog ($message+"`r`n");Show-LauncherAppDataNotice $message 'Renewal complete'
@@ -848,12 +848,12 @@ function Complete-LauncherUiRenewal {
         if($task.Delta){
             $message='Delta replacement stopped. '+$_.Exception.GetBaseException().Message
             Add-LauncherUiLog ($message+"`r`n")
-            if(-not [IO.File]::Exists($task.StopPath)){Show-LauncherAppDataNotice $message 'Replace Delta' -Failure}
+            if(-not [IO.File]::Exists($task.StopPath)){Show-LauncherAppDataNotice $message 'Replace Delta files' -Failure}
             return
         }
         $message='Renewal did not finish: '+$_.Exception.GetBaseException().Message+' Use Renew all emulators to resume.';Add-LauncherUiLog ($message+"`r`n")
         if(-not [IO.File]::Exists($task.StopPath)){Show-LauncherAppDataNotice $message 'Emulator renewal' -Failure}
-    }finally{$task.Worker.Dispose();if([IO.File]::Exists($task.StopPath)){[IO.File]::Delete($task.StopPath)};$Ui.RenewTask=$null;Set-LauncherUiProperty $Ui.ReplaceDelta Text 'Replace Delta';Set-LauncherUiProperty $Ui.Renew Text 'Renew all emulators'}
+    }finally{$task.Worker.Dispose();if([IO.File]::Exists($task.StopPath)){[IO.File]::Delete($task.StopPath)};$Ui.RenewTask=$null;Set-LauncherUiProperty $Ui.ReplaceDelta Text 'Replace Delta files';Set-LauncherUiProperty $Ui.Renew Text 'Renew all emulators'}
 }
 function Assert-LauncherRenewalClosed {
     param($Settings)
@@ -864,8 +864,8 @@ function Initialize-LauncherRenewalControl {
     $button=New-Object LauncherDarkButton;$button.Text='Renew all emulators';$button.Size=[Drawing.Size]::new(165,30);$Ui.Renew=$button
     $button.Add_Click({try{Start-LauncherUiRenewal}catch{Add-LauncherUiLog ($_.Exception.GetBaseException().Message+"`r`n");Show-LauncherAppDataNotice $_.Exception.GetBaseException().Message 'Emulator renewal' -Failure}})
     $Ui.ReplaceDelta=New-Object LauncherDarkButton
-    $Ui.ReplaceDelta.Text='Replace Delta'
-    $Ui.ReplaceDelta.Add_Click({try{Start-LauncherUiRenewal -ReplaceDelta}catch{Show-LauncherAppDataNotice $_.Exception.GetBaseException().Message 'Replace Delta' -Failure}})
+    $Ui.ReplaceDelta.Text='Replace Delta files'
+    $Ui.ReplaceDelta.Add_Click({try{Start-LauncherUiRenewal -ReplaceDelta}catch{Show-LauncherAppDataNotice $_.Exception.GetBaseException().Message 'Replace Delta files' -Failure}})
 }
 function Save-LauncherRenewalAppData {
     param($Settings,[int]$Id,[string]$Directory,[string]$StopPath)
@@ -2968,7 +2968,7 @@ function Arrange-LauncherCompactToolbar {
     $plan=@(
         @{Row=0;Name='Start';Width=72},@{Row=0;Name='Stop';Width=64},@{Row=0;Name='ServerGroup';Width=135},@{Row=0;Name='PiaGroupBox';Width=258},@{Row=0;Name='LaunchMode';Width=136},@{Row=0;Name='PiaCaptureCurrent';Width=220},
         @{Row=1;Name='Save';Width=110},@{Row=1;Name='Reload';Width=75},@{Row=1;Name='ArrangeBox';Width=196},@{Row=1;Name='AccountForm';Width=195},@{Row=1;Name='ExportData';Width=120},@{Row=1;Name='ImportData';Width=120},
-        @{Row=2;Name='Reset';Width=134},@{Row=2;Name='Renew';Width=165},@{Row=2;Name='ReplaceDelta';Width=124},@{Row=2;Name='StopClose';Width=178},@{Row=2;Name='CloseEmulators';Width=126},@{Row=2;Name='ForceClose';Width=158}
+        @{Row=2;Name='Reset';Width=134},@{Row=2;Name='Renew';Width=165},@{Row=2;Name='ReplaceDelta';Width=165},@{Row=2;Name='StopClose';Width=178},@{Row=2;Name='CloseEmulators';Width=126},@{Row=2;Name='ForceClose';Width=158}
     )
     foreach($item in $plan){
         $control=$Ui[$item.Name];if(-not $control){continue}
