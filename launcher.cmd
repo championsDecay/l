@@ -21,7 +21,144 @@ powershell.exe -NoProfile -STA -NonInteractive %flowWindow% -Command "$content =
 set "flowExit=%ERRORLEVEL%"
 if not "%flowExit%"=="0" pause
 exit /b %flowExit%
-:LAUNCHER_POWERSHELLfunction Start-LauncherDisplayKeepAlive {
+:LAUNCHER_POWERSHELLfunction Complete-LauncherUiManualRestoration {
+    $refresh=$Ui.ManualRestoreRefreshTask
+    if($refresh -and $refresh.Handle.IsCompleted){
+        try{$rows=@($refresh.Worker.EndInvoke($refresh.Handle));if($refresh.Worker.HadErrors){throw $refresh.Worker.Streams.Error[0].Exception};$checked=@($Ui.ManualRestoreList.CheckedItems|ForEach-Object{[int]$_.Id});$Ui.ManualRestoreList.Items.Clear();foreach($row in $rows){$index=$Ui.ManualRestoreList.Items.Add($row);if($checked -contains [int]$row.Id){$Ui.ManualRestoreList.SetItemChecked($index,$true)}};$Ui.ManualRestoreLoaded=$true;Set-LauncherUiProperty $Ui.ManualRestoreStatus Text ("$($rows.Count) emulator(s). Select offline instances with a saved backup.")}
+        catch{Set-LauncherUiProperty $Ui.ManualRestoreStatus Text $_.Exception.GetBaseException().Message}
+        finally{$refresh.Worker.Dispose();$Ui.ManualRestoreRefreshTask=$null}
+    }
+    $task=$Ui.ManualRestoreTask;if(-not $task){Update-LauncherManualRestorationControls;return}
+    while($task.InfoRead -lt $task.Worker.Streams.Information.Count){$message=[string]$task.Worker.Streams.Information[$task.InfoRead].MessageData;Add-LauncherUiLog ($message+"`r`n");Set-LauncherUiProperty $Ui.ManualRestoreStatus Text $message;$task.InfoRead++}
+    if(-not $task.Handle.IsCompleted -or $task.Completing){return};$task.Completing=$true
+    try{$result=@($task.Worker.EndInvoke($task.Handle));if($task.Worker.HadErrors){throw $task.Worker.Streams.Error[0].Exception};$message='Restored '+$result[-1].Count+' instance(s). All were left offline.';Add-LauncherUiLog ($message+"`r`n");Set-LauncherUiProperty $Ui.ManualRestoreStatus Text $message;Show-LauncherAppDataNotice $message 'Instance restoration complete'}
+    catch{$message='Manual restoration paused: '+$_.Exception.GetBaseException().Message;Add-LauncherUiLog ($message+"`r`n");Set-LauncherUiProperty $Ui.ManualRestoreStatus Text $message;if(-not [IO.File]::Exists($task.StopPath)){Show-LauncherAppDataNotice $message 'Instance restoration' -Failure}}
+    finally{$task.Worker.Dispose();if([IO.File]::Exists($task.StopPath)){[IO.File]::Delete($task.StopPath)};$Ui.ManualRestoreTask=$null;$Ui.AccountsFingerprint=$null;$Ui.ManualRestoreLoaded=$false;Update-LauncherManualRestorationControls}
+}
+function Stop-LauncherUiManualRestoration {
+    if($Ui.ManualRestoreTask){[IO.File]::WriteAllText($Ui.ManualRestoreTask.StopPath,'stop');Set-LauncherUiProperty $Ui.ManualRestoreStatus Text 'Stopping safely; unfinished restoration will remain resumable.'}
+}
+function Start-LauncherManualRestoreRefresh {
+    if($Ui.ManualRestoreTask -or $Ui.ManualRestoreRefreshTask){return}
+    if(Test-LauncherRunning $Ui.Directory){throw 'Stop the tool before refreshing offline restoration choices.'}
+    $settings=Read-FlowConfig $Ui.ConfigPath;$definitions=Get-LauncherManualRestorationDefinitions;$worker=[Management.Automation.PowerShell]::Create()
+    try{$null=$worker.AddScript('param($Definitions,$Settings);$ErrorActionPreference="Stop";. ([scriptblock]::Create($Definitions));Get-LauncherManualRestoreCandidates $Settings').AddArgument($definitions).AddArgument($settings);$Ui.ManualRestoreRefreshTask=@{Worker=$worker;Handle=$worker.BeginInvoke()};Set-LauncherUiProperty $Ui.ManualRestoreStatus Text 'Reading offline instances and backups...'}catch{$worker.Dispose();throw}
+}
+function Assert-LauncherManualTargetClosed {
+    param($Settings,[int[]]$Ids)
+    $inventory=Get-BootInventory $Settings
+    foreach($id in $Ids){
+        if($id -le 0 -or $Settings.ExcludedLdPlayerIds -contains $id){throw 'Manual restoration skips LDPlayer 0 and excluded IDs.'}
+        $row=$inventory[$id]
+        if($row -and ($row.ProcessId -gt 0 -or $row.AndroidStarted -or $row.UiProcessId -gt 0 -or $row.VmProcessId -gt 0)){throw "Close LDPlayer $id before manual restoration. It will not be closed automatically."}
+        if(@(Get-InstanceRestorationHostProcesses $Settings $id @() $inventory).Count){throw "LDPlayer $id still has a background process. Wait for it to exit, then retry."}
+    }
+}
+function Get-LauncherManualRestoreCandidates {
+    param($Settings)
+    $inventory=Get-BootInventory $Settings;$ids=[Collections.Generic.HashSet[int]]::new()
+    foreach($id in $inventory.Keys){if([int]$id -gt 0 -and $Settings.ExcludedLdPlayerIds -notcontains [int]$id){$null=$ids.Add([int]$id)}}
+    $root=Get-DiskBackupRoot $Settings
+    if([IO.Directory]::Exists($root)){foreach($folder in Get-ChildItem -LiteralPath $root -Directory){$id=0;if($folder.Name -match '^[1-9][0-9]{0,8}$' -and [int]::TryParse($folder.Name,[ref]$id) -and $Settings.ExcludedLdPlayerIds -notcontains $id){$null=$ids.Add($id)}}}
+    foreach($id in @($ids|Sort-Object)){
+        $row=$inventory[$id];$offline=(-not $row -or ($row.ProcessId -le 0 -and -not $row.AndroidStarted -and $row.UiProcessId -le 0 -and $row.VmProcessId -le 0));$ready=$false;$detail='No saved native backup'
+        try{$backup=Get-DiskBackupEntry $Settings $id;if(Test-LauncherNativeBackup $backup){$ready=$true;$detail='Backup ready'}}catch{$detail=$_.Exception.GetBaseException().Message}
+        $state=if($offline){'Offline'}else{'Running'}
+        [pscustomobject]@{Id=[int]$id;Offline=[bool]$offline;Ready=$ready;Label="LDPlayer $id | $state | $detail"}
+    }
+}
+function Initialize-LauncherManualRestorationTab {
+    if($Ui.ManualRestoreTab -or -not $Ui.Tabs){return}
+    $tab=[Windows.Forms.TabPage]::new();$tab.Text='Instance restoration';$Ui.ManualRestoreTab=$tab;$Ui.Tabs.TabPages.Add($tab)
+    $layout=[Windows.Forms.TableLayoutPanel]::new();$layout.Dock='Fill';$layout.ColumnCount=1;$layout.RowCount=4;$tab.Controls.Add($layout)
+    $null=$layout.RowStyles.Add([Windows.Forms.RowStyle]::new('AutoSize'));$null=$layout.RowStyles.Add([Windows.Forms.RowStyle]::new('AutoSize'));$null=$layout.RowStyles.Add([Windows.Forms.RowStyle]::new('Percent',100));$null=$layout.RowStyles.Add([Windows.Forms.RowStyle]::new('AutoSize'))
+    $hint=[Windows.Forms.Label]::new();$hint.Text='Restore saved backups one at a time. Stop the tool; keep LDPlayer 0 and selected instances offline. Restored instances stay closed. Uses saved exclusions.';$hint.AutoSize=$true;$hint.MaximumSize=[Drawing.Size]::new(1000,0);$hint.Margin=[Windows.Forms.Padding]::new(8);$layout.Controls.Add($hint,0,0)
+    $tools=[Windows.Forms.FlowLayoutPanel]::new();$tools.AutoSize=$true;$tools.Dock='Top';$layout.Controls.Add($tools,0,1)
+    foreach($entry in @(@('ManualRefresh','Refresh'),@('ManualSelectAll','Select offline'),@('ManualRestore','Restore selected'),@('ManualCancel','Cancel'))){$button=[LauncherDarkButton]::new();$button.Text=$entry[1];$button.AutoSize=$true;$button.Height=30;$Ui[$entry[0]]=$button;$tools.Controls.Add($button)}
+    $list=[Windows.Forms.CheckedListBox]::new();$list.Dock='Fill';$list.CheckOnClick=$true;$list.DisplayMember='Label';$Ui.ManualRestoreList=$list;$layout.Controls.Add($list,0,2)
+    $status=[Windows.Forms.Label]::new();$status.Text='Refresh to list emulators and saved backups.';$status.AutoSize=$true;$status.Margin=[Windows.Forms.Padding]::new(8);$Ui.ManualRestoreStatus=$status;$layout.Controls.Add($status,0,3)
+    $Ui.ManualRefresh.Add_Click({try{Start-LauncherManualRestoreRefresh}catch{Show-LauncherAppDataNotice $_.Exception.GetBaseException().Message 'Instance restoration' -Failure}})
+    $Ui.ManualSelectAll.Add_Click({for($i=0;$i -lt $Ui.ManualRestoreList.Items.Count;$i++){$item=$Ui.ManualRestoreList.Items[$i];$Ui.ManualRestoreList.SetItemChecked($i,([bool]$item.Offline -and [bool]$item.Ready))}})
+    $Ui.ManualRestore.Add_Click({try{Start-LauncherUiManualRestoration}catch{Add-LauncherUiLog ($_.Exception.GetBaseException().Message+"`r`n");Show-LauncherAppDataNotice $_.Exception.GetBaseException().Message 'Instance restoration' -Failure}})
+    $Ui.ManualCancel.Add_Click({Stop-LauncherUiManualRestoration})
+    $Ui.Tabs.Add_SelectedIndexChanged({if($Ui.Tabs.SelectedTab -eq $Ui.ManualRestoreTab -and -not $Ui.ManualRestoreLoaded -and -not $Ui.ManualRestoreRefreshTask -and -not $Ui.ManualRestoreTask){try{Start-LauncherManualRestoreRefresh}catch{Set-LauncherUiProperty $Ui.ManualRestoreStatus Text $_.Exception.GetBaseException().Message}}})
+    Update-LauncherManualRestorationControls
+}
+function Get-LauncherManualRestorationDefinitions {
+    $text=[IO.File]::ReadAllText($Ui.LauncherPath);$marker=':LAUNCHER_'+'POWERSHELL';$t=$null;$e=$null;$ast=[Management.Automation.Language.Parser]::ParseInput($text.Substring($text.LastIndexOf($marker)+$marker.Length),[ref]$t,[ref]$e)
+    if($e.Count){throw 'Could not prepare offline instance restoration.'}
+    return ($ast.FindAll({param($n)$n -is [Management.Automation.Language.FunctionDefinitionAst]},$true).Extent.Text -join "`n")
+}
+function Update-LauncherManualRestorationControls {
+    if(-not $Ui.ManualRestoreTab){return}
+    $busy=[bool]$Ui.ManualRestoreTask;$refresh=[bool]$Ui.ManualRestoreRefreshTask;$allowed=(-not $busy -and -not $refresh -and -not (Test-LauncherRunning $Ui.Directory) -and -not $Ui.RenewTask -and -not $Ui.ImportTask -and -not $Ui.ExportTask -and -not $Ui.AccountFormTask -and -not $Ui.ForceCloseTask -and -not $Ui.ForceClosePending)
+    foreach($key in @('ManualRefresh','ManualSelectAll','ManualRestore','ManualRestoreList')){Set-LauncherUiProperty $Ui[$key] Enabled $allowed}
+    Set-LauncherUiProperty $Ui.ManualCancel Enabled $busy
+}
+function Get-LauncherManualRestorePath {
+    param($Settings)
+    return (Join-Path (Get-LauncherRecoveryPaths $Settings).State 'manual-restoration.json')
+}
+function Invoke-LauncherManualRestoration {
+    param($Settings,[int[]]$Ids,[string]$StopPath)
+    $Config=$Settings.Clone();$Config.StopFilePath=$StopPath;$Config.ManualOfflineRestoration=$true;$Config.LauncherServerGroup=0;$Config.LauncherVpnOnly=$false;$Config.MaxRestoringInstances=1
+    $Ids=[int[]]@($Ids|Sort-Object -Unique);if(-not $Ids.Count){throw 'Select at least one offline emulator with a saved backup.'}
+    $Config.LdPlayerIds=@($Ids);$script:PoolRole='Setup';$LaunchStateFile=$null;$mutexes=@();$held=@()
+    $state=Get-LauncherManualRestorePath $Config;$journal=$null
+    try{
+        foreach($name in @((Get-LauncherRunPaths (Get-LauncherConfigRoot $Config.ConfigFilePath)).MutexName,$Config.ResetMutexName)){
+            if(-not $name){throw 'Manual restoration operation lock is unavailable.'}
+            $mutex=[Threading.Mutex]::new($false,$name);$mutexes+=,$mutex;$acquired=$false;try{$acquired=$mutex.WaitOne(0)}catch [Threading.AbandonedMutexException]{$acquired=$true};$held+=,$acquired
+            if(-not $acquired){throw 'Stop the tool and other emulator operations before manual restoration.'}
+        }
+        Assert-LauncherRenewalFinished $Config;Assert-LauncherManualTargetClosed $Config $Ids
+        foreach($id in $Ids){$backup=Get-DiskBackupEntry $Config $id -Verify;if(-not (Test-LauncherNativeBackup $backup)){throw "LDPlayer $id has no complete native backup."}}
+        if([IO.File]::Exists($state)){$journal=ConvertFrom-Json ([IO.File]::ReadAllText($state));if($journal.Kind -cne 'ManualInstanceRestoration' -or $journal.Version -ne 1){throw 'The manual restoration progress record is invalid.'}}
+        if(-not $journal -or $journal.Phase -ceq 'Completed' -or ((@($journal.Rows|ForEach-Object{[int]$_.Id}|Sort-Object) -join ',') -cne ($Ids -join ','))){$journal=ConvertFrom-Json (@{Version=1;Kind='ManualInstanceRestoration';Token=[guid]::NewGuid().ToString('N');Phase='Working';Rows=@($Ids|ForEach-Object{@{Id=$_;Phase='Pending';Error=''}})}|ConvertTo-Json -Depth 8)}
+        [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($state))|Out-Null;Protect-DiskBackupDirectory ([IO.Path]::GetDirectoryName($state))
+        $journal.Phase='Working';Write-TemplateStageManifest $state $journal
+        Write-Host 'Caching LDPlayer 0 identifiers and Delta folder for offline restoration...'
+        Initialize-LauncherIdentityCache $Config
+        foreach($row in @($journal.Rows)){
+            $id=[int]$row.Id;if($row.Phase -ceq 'Completed'){continue}
+            if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Manual restoration stopped. Select the same IDs to resume.')}
+            Assert-LauncherManualTargetClosed $Config @($id)
+            $InstanceIndex=$id;$PoolWorkerControl=@{Id=$id;BusyRole='Setup';ActiveRestoration=$false};$script:BootRequestRecord=$null
+            $nativePath=Get-InstanceRestorationPath $Config $id
+            if([IO.File]::Exists($nativePath)){$receipt=ConvertFrom-Json ([IO.File]::ReadAllText($nativePath));if($receipt.Id -eq $id -and $receipt.Phase -ceq 'Completed' -and $receipt.ManualBatchToken -ceq $journal.Token){$row.Phase='Completed';Write-TemplateStageManifest $state $journal;continue}}
+            $row.Phase='Restoring';$row.Error='';Write-TemplateStageManifest $state $journal
+            Write-LauncherInstanceRestorationRequest $Config $id 'Manual offline instance restoration.'
+            $request=Read-PendingInstanceRestoration $Config $id;$request|Add-Member NoteProperty ManualBatchToken $journal.Token -Force;Write-TemplateStageManifest $nativePath $request
+            Write-Host "LDPlayer $id : manual restoration started."
+            try{Invoke-InstanceRestoration;Assert-LauncherManualTargetClosed $Config @($id);$row.Phase='Completed';Write-TemplateStageManifest $state $journal;Write-Host "LDPlayer $id : restored and left offline."}
+            catch{$row.Phase='Pending';$row.Error=$_.Exception.GetBaseException().Message;Write-TemplateStageManifest $state $journal;throw}
+        }
+        $journal.Phase='Completed';Write-TemplateStageManifest $state $journal
+        return @{Count=@($journal.Rows|Where-Object Phase -CEQ 'Completed').Count;StatePath=$state}
+    }catch{if($journal){try{$journal.Phase='Paused';Write-TemplateStageManifest $state $journal}catch{}};throw}
+    finally{for($i=$mutexes.Count-1;$i -ge 0;$i--){if($held[$i]){$mutexes[$i].ReleaseMutex()};$mutexes[$i].Dispose()}}
+}
+function Start-LauncherUiManualRestoration {
+    if($Ui.ManualRestoreTask){return}
+    if((Test-LauncherRunning $Ui.Directory) -or ($Ui.Process -and -not $Ui.Process.HasExited) -or $Ui.ManualRestoreRefreshTask -or $Ui.RenewTask -or $Ui.ImportTask -or $Ui.ExportTask -or $Ui.AccountFormTask -or $Ui.ArrangeTask -or $Ui.ForceClosePending -or $Ui.ForceCloseTask){throw 'Stop the tool and wait for other operations before manual restoration.'}
+    $items=@($Ui.ManualRestoreList.CheckedItems);if(-not $items.Count){throw 'Select one or more offline emulators with a saved native backup.'}
+    if(@($items|Where-Object{-not $_.Offline -or -not $_.Ready}).Count){throw 'Only offline emulators with a complete saved backup can be restored.'}
+    $settings=Read-FlowConfig $Ui.ConfigPath;$reset=Get-LauncherResetSettings $Ui.ConfigPath;foreach($key in $reset.Keys){$settings[$key]=$reset[$key]}
+    $ids=[int[]]@($items.Id|Sort-Object -Unique);Assert-LauncherManualTargetClosed $settings $ids
+    $message='Restore LDPlayer '+($ids -join ', ')+' from their saved backups?'+"`r`n`r`nGame app data will be replaced. Each current SD card is kept; only a missing Delta folder or license files are inserted from template 0. Android identifiers come from template 0, with unique VM/disk UUIDs. Instances remain offline.`r`n`r`nKeep LDPlayer 0 and all selected instances closed. Restorations run one at a time. Cancelled or failed work can be resumed."
+    if([Windows.Forms.MessageBox]::Show($Ui.Form,$message,'Restore selected instances',[Windows.Forms.MessageBoxButtons]::YesNo,[Windows.Forms.MessageBoxIcon]::Warning) -ne [Windows.Forms.DialogResult]::Yes){return}
+    $definitions=Get-LauncherManualRestorationDefinitions;$worker=[Management.Automation.PowerShell]::Create();$stop=Join-Path ([IO.Path]::GetTempPath()) ('launcher-manual-restore-'+[guid]::NewGuid().ToString('N')+'.stop')
+    try{
+        $null=$worker.AddScript('param($Definitions,$Settings,$Ids,$StopPath);$ErrorActionPreference="Stop";. ([scriptblock]::Create($Definitions));Invoke-LauncherManualRestoration $Settings $Ids $StopPath').AddArgument($definitions).AddArgument($settings).AddArgument($ids).AddArgument($stop)
+        $Ui.ManualRestoreTask=@{Worker=$worker;Handle=$worker.BeginInvoke();StopPath=$stop;InfoRead=0;StatePath=(Get-LauncherManualRestorePath $settings)}
+        foreach($key in @('Start','Stop','Save','Reload','Reset','Renew','ReplaceDelta','SkipRepair','ExportData','ImportData','AccountForm','Arrange','InstancesPerRow','ServerGroup','PiaGroup','PiaRefresh','PiaCaptureCurrent','LaunchMode','ForceClose','StopClose','CloseEmulators','UsePlaceId','PlaceId')){Set-LauncherUiProperty $Ui[$key] Enabled $false}
+        foreach($key in @('Settings','ServerLinks','GroupServerLink','EndpointProxy')){Set-LauncherUiProperty $Ui[$key] ReadOnly $true}
+        Set-LauncherUiProperty $Ui.Status Text 'Restoring selected instances offline, one at a time'
+        Add-LauncherUiLog ('Manual instance restoration requested: '+($ids -join ', ')+".`r`n")
+        Update-LauncherManualRestorationControls
+    }catch{$worker.Dispose();throw}
+}
+function Start-LauncherDisplayKeepAlive {
     if(-not ('LauncherDisplayKeepAlive' -as [type])){Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
@@ -520,7 +657,9 @@ function Invoke-LauncherRenewalOne {
     [IO.Directory]::CreateDirectory($stage)|Out-Null;Protect-DiskBackupDirectory $stage
     try{
         Write-Host "LDPlayer $id : copying a fresh LDPlayer 0 template..."
-        foreach($name in @('data.vmdk','sdcard.vmdk')){Assert-LauncherRenewalContinue $Settings $StopPath;Copy-LauncherRenewalDisk (Join-Path $Template.Directory $name) (Join-Path $stage $name)}
+        Assert-LauncherRenewalContinue $Settings $StopPath;Copy-LauncherRenewalDisk (Join-Path $Template.Directory 'data.vmdk') (Join-Path $stage 'data.vmdk')
+        Copy-LauncherRenewalDisk (Join-Path $source 'current-sdcard.vmdk') (Join-Path $stage 'sdcard.vmdk')
+        $null=Set-LauncherCachedSdDelta $Settings (Join-Path $stage 'sdcard.vmdk') $Template $stage $StopPath
         $plan=New-LauncherCachedRestorationPlan $Settings $id $Template '' '' $attempt
         $plan.IdentityFiles=$Template.Proofs
         $proof=Invoke-LauncherRenewalAppData $Settings (Join-Path $stage 'data.vmdk') $saved $source $Template $stage $StopPath
@@ -548,25 +687,133 @@ function Remove-LauncherRenewalDirectory {
     if([IO.Path]::GetFullPath($Path) -ieq [IO.Path]::GetFullPath($Root)){throw 'Refusing to remove the renewal root.'}
     if([IO.Directory]::Exists($Path)){foreach($item in Get-ChildItem -LiteralPath $Path -Recurse -Force){Assert-LauncherManagedPath $item.FullName $Root};[IO.Directory]::Delete($Path,$true)}
 }
+function Get-LauncherDeltaTargets {
+    param($Settings)
+    $inventory=Get-BootInventory $Settings
+    $inventory.Keys | ForEach-Object {[int]$_} | Where-Object {$_ -gt 0 -and $Settings.ExcludedLdPlayerIds -notcontains $_} | Sort-Object -Unique
+}
+function Invoke-LauncherDeltaBatch {
+    param($Settings,[int[]]$Ids,[string]$StopPath)
+    Assert-LauncherResetNotPending (Get-LauncherConfigRoot $Settings.ConfigFilePath)
+    Assert-LauncherRenewalFinished $Settings
+    if(@(Get-AllLauncherPendingInstanceRestorations $Settings).Count){throw 'Finish pending instance restorations first.'}
+    if(-not $Ids.Count -or ($Ids -join ',') -cne ((Get-LauncherDeltaTargets $Settings) -join ',')){throw 'The emulator list changed. Review the targets again.'}
+    $cache=Get-LauncherIdentityCache $Settings -Verify
+    if($cache.Manifest.Version -ne 2){throw 'Start the tool to cache the full Delta folder first.'}
+    foreach($id in $Ids){
+        $InstanceIndex=$id
+        $root=Join-Path $Settings.LdPlayerInstallPath "vms/leidian$id"
+        $sd=Join-Path $root 'sdcard.vmdk'
+        Assert-LauncherManagedPath $sd (Join-Path $Settings.LdPlayerInstallPath 'vms')
+        $work=Join-Path $root ('.session-recovery-'+[guid]::NewGuid().ToString('N'))
+        $copy=Join-Path $work 'sdcard.vmdk'
+        Write-Host "LDPlayer $id - replacing Delta from cache..."
+        $lock=$null
+        try{
+            if([IO.File]::Exists($StopPath)){throw 'Cancelled.'}
+            Assert-AllBackupEmulatorsClosed $Settings
+            $lock=Lock-LauncherBackupSource $sd
+            [IO.Directory]::CreateDirectory($work)|Out-Null
+            Protect-DiskBackupDirectory $work
+            Copy-LauncherRenewalDisk $sd $copy
+            $result=Set-LauncherCachedSdDelta $Settings $copy $cache $work $StopPath -ReplaceAll
+            Flush-ReplacementFile $copy
+            Assert-AllBackupEmulatorsClosed $Settings
+            if([IO.File]::Exists($StopPath)){throw 'Cancelled.'}
+            $lock.Dispose();$lock=$null
+            [IO.File]::Replace($copy,$sd,[NullString]::Value)
+            Write-Host "LDPlayer $id - installed Delta ($($result.Files) verified files)."
+        }finally{
+            if($lock){$lock.Dispose()}
+            Remove-LauncherSessionRecoveryStage $work $root
+        }
+    }
+    return @{Count=$Ids.Count}
+}
+function New-LauncherDeltaRemovalPlan {
+    param($Tree,$Delta)
+    $remove=[Collections.Generic.List[string]]::new()
+    $prune=$false
+    foreach($old in $Tree){
+        if(-not $old.Path){continue}
+        Assert-LauncherSessionRelativePath $old.Path
+        $wanted=$Delta.ByPath[$old.Path]
+        if($old.Kind -ceq 'Directory'){
+            if($wanted.Kind -cne 'Directory' -or $wanted.Path -cne $old.Path){$prune=$true}
+        }else{
+            if($wanted.Kind -ceq 'Directory' -or $old.Kind -ceq 'Link'){$prune=$true}
+            $remove.Add("R`t/0/Delta/"+$old.Path)
+        }
+    }
+    return @{Prune=$prune;Remove=$remove}
+}
+function Clear-LauncherStagedDeltaTree {
+    param($Settings,$Sd,$Work,$StopPath,$Tree)
+    # The editor's R operation unlinks files. Use rmdir for obsolete directories.
+    $commands=[Collections.Generic.List[string]]::new()
+    foreach($old in $Tree){
+        if(-not $old.Path){continue}
+        $verb=if($old.Kind -ceq 'Directory'){'rmdir '}else{'rm '}
+        $commands.Add($verb+[LauncherImportArchive]::Quote('/0/Delta/'+$old.Path))
+    }
+    $commands.Reverse()
+    $plan=Join-Path $Work 'delta-clean.txt'
+    [IO.File]::WriteAllText($plan,($commands -join "`n")+"`n",[Text.UTF8Encoding]::new($false))
+    $raw=Join-Path $Work 'delta-clean.ext4'
+    $tools=Initialize-LauncherOfflineImportTools $Settings $StopPath
+    $disk=[LauncherOfflineDisk]::new($Sd)
+    try{$disk.CreateEditablePartition($raw,$StopPath)}finally{$disk.Dispose()}
+    $result=Invoke-LauncherOfflineTool (Join-Path $tools 'debugfs.exe') @('-w','-f',$plan,$raw) $Work $StopPath
+    if($result.ExitCode){throw ('Delta directory cleanup failed. '+$result.Error)}
+    [LauncherOfflineDisk]::ApplyEditablePartition($Sd,$raw,$StopPath)
+    $disk=[LauncherOfflineDisk]::new($Sd)
+    try{if($disk.TemplateDeltaTree().Length -ne 1){throw 'Delta directory cleanup did not verify.'}}finally{$disk.Dispose()}
+}
 function Start-LauncherUiRenewal {
+    param([switch]$ReplaceDelta)
+    if($Ui.ManualRestoreTask){throw 'Wait for manual restoration to finish, or cancel it in the Instance restoration tab.'}
+
+    if($Ui.RenewTask -and $Ui.RenewTask.Delta){
+        [IO.File]::WriteAllText($Ui.RenewTask.StopPath,'stop')
+        Set-LauncherUiProperty $Ui.ReplaceDelta Text 'Stopping...'
+        return
+    }
     if($Ui.RenewTask){[IO.File]::WriteAllText($Ui.RenewTask.StopPath,'stop');Set-LauncherUiProperty $Ui.Renew Text 'Stopping renewal...';return}
-    if((Test-LauncherRunning $Ui.Directory) -or ($Ui.Process -and -not $Ui.Process.HasExited) -or $Ui.ExportTask -or $Ui.ImportTask -or $Ui.AccountFormTask -or $Ui.ArrangeTask -or $Ui.ForceCloseTask -or $Ui.ForceClosePending){throw 'Stop the tool and wait for other operations before renewing emulators.'}
+    if((Test-LauncherRunning $Ui.Directory) -or ($Ui.Process -and -not $Ui.Process.HasExited) -or $Ui.ManualRestoreRefreshTask -or $Ui.ExportTask -or $Ui.ImportTask -or $Ui.AccountFormTask -or $Ui.ArrangeTask -or $Ui.ForceCloseTask -or $Ui.ForceClosePending){throw 'Stop the tool and wait for other operations before editing emulators.'}
     $settings=Read-FlowConfig $Ui.ConfigPath;$reset=Get-LauncherResetSettings $Ui.ConfigPath;foreach($key in $reset.Keys){$settings[$key]=$reset[$key]}
+    $targets=$null
+    if($ReplaceDelta){
+        Assert-AllBackupEmulatorsClosed $settings
+        $targets=@(Get-LauncherDeltaTargets $settings)
+        if(-not $targets.Count){throw 'No non-excluded emulator is available.'}
+        $message="Replace /sdcard/Delta on LDPlayer $($targets -join ', ') with the cached copy from LDPlayer 0?`r`n`r`nThis deletes local files inside Delta, including files absent from the cache. Other SD-card folders are kept. Keep all emulators closed. Cancelling leaves completed replacements in place."
+        if([Windows.Forms.MessageBox]::Show($Ui.Form,$message,'Replace Delta','YesNo','Warning','Button2') -ne [Windows.Forms.DialogResult]::Yes){return}
+    }else{
     Assert-LauncherRenewalClosed $settings
     $inventory=Get-BootInventory $settings;$journal=Read-LauncherRenewal $settings
     $count=if($journal -and $journal.Phase -cne 'Completed'){@($journal.Rows|Where-Object Phase -CNE 'Completed').Count}else{@($inventory.Keys|Where-Object{[int]$_ -gt 0 -and $settings.ExcludedLdPlayerIds -notcontains [int]$_}).Count}
     if(-not $count){throw 'No non-excluded emulator is available to renew.'}
-    $message="Renew $count emulator(s) using LDPlayer 0?`r`n`r`nKeeps emulator IDs and transfers their current Delta A/B and PIA VPN private app data. Uses template 0's system data, Android identifiers, MAC address and SD card, with unique VM/disk UUIDs. LDPlayer 0 and excluded emulators are skipped.`r`n`r`nEach verified renewal deletes that emulator's old backup and temporary app data. Unfinished transfers are retained for resuming from a fresh template copy. All emulators must remain closed; this does not launch them."
+    $message="Renew $count emulator(s) using LDPlayer 0?`r`n`r`nKeeps emulator IDs, current SD cards, and current Delta A/B and PIA VPN private app data. Uses template 0's system data, Android identifiers and MAC address, with unique VM/disk UUIDs. Missing Delta folders or license files are restored from the template cache. LDPlayer 0 and excluded emulators are skipped.`r`n`r`nEach verified renewal deletes that emulator's old backup and temporary transfer data. Unfinished transfers are retained for resuming from a fresh template copy. All emulators must remain closed; this does not launch them."
     if([Windows.Forms.MessageBox]::Show($Ui.Form,$message,'Renew all emulators',[Windows.Forms.MessageBoxButtons]::YesNo,[Windows.Forms.MessageBoxIcon]::Warning) -ne [Windows.Forms.DialogResult]::Yes){return}
+    }
     $text=[IO.File]::ReadAllText($Ui.LauncherPath);$marker=':LAUNCHER_'+'POWERSHELL';$t=$null;$e=$null;$ast=[Management.Automation.Language.Parser]::ParseInput($text.Substring($text.LastIndexOf($marker)+$marker.Length),[ref]$t,[ref]$e);if($e.Count){throw 'Could not prepare emulator renewal.'}
     $definitions=$ast.FindAll({param($n)$n -is [Management.Automation.Language.FunctionDefinitionAst]},$true).Extent.Text -join "`n";$worker=[Management.Automation.PowerShell]::Create()
     $stop=Join-Path ([IO.Path]::GetTempPath()) ('launcher-renewal-'+[guid]::NewGuid().ToString('N')+'.stop')
     try{
-        $null=$worker.AddScript('param($Definitions,$Settings,$StopPath);$ErrorActionPreference="Stop";. ([scriptblock]::Create($Definitions));Invoke-LauncherRenewal $Settings $StopPath').AddArgument($definitions).AddArgument($settings).AddArgument($stop)
-        $Ui.RenewTask=@{Worker=$worker;Handle=$worker.BeginInvoke();StopPath=$stop;InfoRead=0};Set-LauncherUiProperty $Ui.Renew Text 'Cancel renewal'
+        $null=$worker.AddScript('param($Definitions,$Settings,$StopPath,$Targets,$DeltaOnly);$ErrorActionPreference="Stop";. ([scriptblock]::Create($Definitions));Invoke-LauncherRenewal $Settings $StopPath -DeltaTargets $Targets -DeltaOnly:$DeltaOnly').AddArgument($definitions).AddArgument($settings).AddArgument($stop).AddArgument($targets).AddArgument([bool]$ReplaceDelta)
+        $Ui.RenewTask=@{Worker=$worker;Handle=$worker.BeginInvoke();StopPath=$stop;InfoRead=0;Delta=[bool]$ReplaceDelta}
+        Set-LauncherUiProperty $Ui.Renew Enabled (-not $ReplaceDelta)
+        Set-LauncherUiProperty $Ui.ReplaceDelta Enabled ([bool]$ReplaceDelta)
+        if($ReplaceDelta){Set-LauncherUiProperty $Ui.ReplaceDelta Text 'Cancel Delta'}else{Set-LauncherUiProperty $Ui.Renew Text 'Cancel renewal'}
         foreach($name in @('Start','Stop','Save','Reload','Reset','SkipRepair','ExportData','ImportData','AccountForm','Arrange','InstancesPerRow','ServerGroup','PiaGroup','PiaRefresh','PiaCaptureCurrent','LaunchMode','ForceClose','StopClose','CloseEmulators')){Set-LauncherUiProperty $Ui[$name] Enabled $false}
         foreach($name in @('Settings','ServerLinks','GroupServerLink','EndpointProxy')){Set-LauncherUiProperty $Ui[$name] ReadOnly $true}
-        if($Ui.Tabs){$Ui.Tabs.SelectedTab=$Ui.LogTab};Set-LauncherUiProperty $Ui.Status Text 'Renewing emulators - keep all instances closed'
+        if($Ui.Tabs){$Ui.Tabs.SelectedTab=$Ui.LogTab}
+        if($ReplaceDelta){
+            Set-LauncherUiProperty $Ui.Status Text 'Replacing Delta - keep all instances closed'
+            Add-LauncherUiLog "Replacing Delta from the LDPlayer 0 cache...`r`n"
+            return
+        }
+        Set-LauncherUiProperty $Ui.Status Text 'Renewing emulators - keep all instances closed'
         Add-LauncherUiLog "Emulator renewal started. Current Delta A/B and PIA data will transfer to fresh template copies.`r`n"
     }catch{$worker.Dispose();throw}
 }
@@ -590,12 +837,23 @@ function Complete-LauncherUiRenewal {
     if(-not $task.Handle.IsCompleted -or $task.Completing){return};$task.Completing=$true
     try{
         $output=@($task.Worker.EndInvoke($task.Handle));if($task.Worker.HadErrors){throw $task.Worker.Streams.Error[0].Exception}
+        if($task.Delta){
+            $message="Replaced and verified Delta on $($output[-1].Count) emulator(s)."
+            Add-LauncherUiLog ($message+"`r`n");Show-LauncherAppDataNotice $message 'Replace Delta'
+            return
+        }
         $message='Renewed '+$output[-1].Count+' emulator(s). IDs kept; backups and temporary transfer data deleted.';Add-LauncherUiLog ($message+"`r`n");Show-LauncherAppDataNotice $message 'Renewal complete'
         $Ui.AccountsFingerprint=$null
     }catch{
+        if($task.Delta){
+            $message='Delta replacement stopped. '+$_.Exception.GetBaseException().Message
+            Add-LauncherUiLog ($message+"`r`n")
+            if(-not [IO.File]::Exists($task.StopPath)){Show-LauncherAppDataNotice $message 'Replace Delta' -Failure}
+            return
+        }
         $message='Renewal did not finish: '+$_.Exception.GetBaseException().Message+' Use Renew all emulators to resume.';Add-LauncherUiLog ($message+"`r`n")
         if(-not [IO.File]::Exists($task.StopPath)){Show-LauncherAppDataNotice $message 'Emulator renewal' -Failure}
-    }finally{$task.Worker.Dispose();if([IO.File]::Exists($task.StopPath)){[IO.File]::Delete($task.StopPath)};$Ui.RenewTask=$null;Set-LauncherUiProperty $Ui.Renew Text 'Renew all emulators'}
+    }finally{$task.Worker.Dispose();if([IO.File]::Exists($task.StopPath)){[IO.File]::Delete($task.StopPath)};$Ui.RenewTask=$null;Set-LauncherUiProperty $Ui.ReplaceDelta Text 'Replace Delta';Set-LauncherUiProperty $Ui.Renew Text 'Renew all emulators'}
 }
 function Assert-LauncherRenewalClosed {
     param($Settings)
@@ -605,6 +863,9 @@ function Initialize-LauncherRenewalControl {
     if($Ui.Renew){return}
     $button=New-Object LauncherDarkButton;$button.Text='Renew all emulators';$button.Size=[Drawing.Size]::new(165,30);$Ui.Renew=$button
     $button.Add_Click({try{Start-LauncherUiRenewal}catch{Add-LauncherUiLog ($_.Exception.GetBaseException().Message+"`r`n");Show-LauncherAppDataNotice $_.Exception.GetBaseException().Message 'Emulator renewal' -Failure}})
+    $Ui.ReplaceDelta=New-Object LauncherDarkButton
+    $Ui.ReplaceDelta.Text='Replace Delta'
+    $Ui.ReplaceDelta.Add_Click({try{Start-LauncherUiRenewal -ReplaceDelta}catch{Show-LauncherAppDataNotice $_.Exception.GetBaseException().Message 'Replace Delta' -Failure}})
 }
 function Save-LauncherRenewalAppData {
     param($Settings,[int]$Id,[string]$Directory,[string]$StopPath)
@@ -628,7 +889,15 @@ function Save-LauncherRenewalAppData {
             }
             $apps[$package]=@{Scopes=$scopes}
         }
-        Assert-LauncherRenewalContinue $Settings $StopPath;Write-TemplateStageManifest $manifest @{Version=1;Id=$Id;Packages=$packages;Apps=$apps}
+        Assert-LauncherRenewalContinue $Settings $StopPath
+        $sdSource=Join-Path $Settings.LdPlayerInstallPath "vms/leidian$Id/sdcard.vmdk";$sdTarget=Join-Path $Directory 'current-sdcard.vmdk'
+        $sdLock=[IO.File]::Open($sdSource,'Open','Read','Read')
+        try{
+            $sdHash=(Get-FileHash -LiteralPath $sdSource).Hash;Copy-LauncherRenewalDisk $sdSource $sdTarget
+            if((Get-FileHash -LiteralPath $sdTarget).Hash -ine $sdHash){throw 'The renewal current SD-card copy did not verify.'}
+            $sdProof=@{Length=$sdLock.Length;Hash=$sdHash}
+        }finally{$sdLock.Dispose()}
+        Assert-LauncherRenewalContinue $Settings $StopPath;Write-TemplateStageManifest $manifest @{Version=1;Id=$Id;Packages=$packages;Apps=$apps;CurrentSd=$sdProof}
     }finally{if($disk){$disk.Dispose()};if($lock){$lock.Dispose()}}
 }
 function Clear-LauncherRenewalState {
@@ -641,12 +910,13 @@ function Initialize-LauncherRenewalTemplate {
     $target=Join-Path $Directory 'template';$manifest=Join-Path $target 'template.json';$source=Get-LauncherTemplateFiles $Settings;$stamps=Get-LauncherRenewalTemplateStamps $source
     if([IO.File]::Exists($manifest)){
         $saved=ConvertFrom-Json ([IO.File]::ReadAllText($manifest));if($saved.Token -cne $Token -or $saved.State -cne 'Ready'){throw 'The pinned renewal template is invalid.'}
-        $reusable=[bool]$saved.SourceStamps
-        foreach($name in @('data.vmdk','sdcard.vmdk','template.config','template.vbox')){
+        $reusable=([bool]$saved.SourceStamps -and [bool]$saved.DeltaEntries)
+        foreach($name in @('data.vmdk','template.config','template.vbox')){
             if(-not [IO.File]::Exists((Join-Path $target $name)) -or ([IO.FileInfo](Join-Path $target $name)).Length -ne $saved.Lengths.$name){$reusable=$false}
             foreach($key in @('Length','Ticks','Proof')){if([string]$saved.SourceStamps.$name.$key -cne [string]$stamps[$name][$key]){$reusable=$false}}
         }
-        if($reusable){return @{Directory=$target;Token=$Token;Proofs=@($saved.Proofs)}}
+        foreach($name in @('sdcard.vmdk')){foreach($key in @('Length','Ticks','Proof')){if([string]$saved.SourceStamps.$name.$key -cne [string]$stamps[$name][$key]){$reusable=$false}}}
+        if($reusable){return @{Directory=$target;Token=$Token;Proofs=@($saved.Proofs);DeltaEntries=@($saved.DeltaEntries)}}
     }
     Remove-LauncherRenewalDirectory $target $Directory
     $stage=Join-Path $Directory ('.session-recovery-'+[guid]::NewGuid().ToString('N'));[IO.Directory]::CreateDirectory($stage)|Out-Null
@@ -655,16 +925,17 @@ function Initialize-LauncherRenewalTemplate {
         foreach($file in @($source.ConfigFile,$source.VmFile,(Join-Path $source.VmDirectory 'data.vmdk'),(Join-Path $source.VmDirectory 'sdcard.vmdk'))){$locks.Add([IO.File]::Open($file,'Open','Read','Read'))}
         Assert-LauncherRenewalContinue $Settings $StopPath
         $stamps=Get-LauncherRenewalTemplateStamps $source
-        foreach($name in @('data.vmdk','sdcard.vmdk')){Copy-LauncherRenewalDisk (Join-Path $source.VmDirectory $name) (Join-Path $stage $name)}
+        Copy-LauncherRenewalDisk (Join-Path $source.VmDirectory 'data.vmdk') (Join-Path $stage 'data.vmdk')
+        $delta=@(Save-LauncherDeltaCache (Join-Path $source.VmDirectory 'sdcard.vmdk') $stage $StopPath)
         [IO.File]::Copy($source.ConfigFile,(Join-Path $stage 'template.config'));[IO.File]::Copy($source.VmFile,(Join-Path $stage 'template.vbox'))
         $null=Repair-LauncherRestoredJournal $Settings (Join-Path $stage 'data.vmdk') $stage $StopPath
         $null=New-LauncherCachedRestorationPlan $Settings 1 @{Directory=$stage;Token=$Token} '' '' ([guid]::NewGuid().ToString('N'))
         Assert-LauncherRenewalTemplateApps $Settings (Join-Path $stage 'data.vmdk')
         $proofs=@(Get-LauncherTemplateAndroidIdentityFiles @{VmDirectory=$stage} -ClonePackages $Settings.GamePackages)
-        $lengths=@{};foreach($name in @('data.vmdk','sdcard.vmdk','template.config','template.vbox')){$lengths[$name]=([IO.FileInfo](Join-Path $stage $name)).Length}
-        Write-TemplateStageManifest (Join-Path $stage 'template.json') @{Token=$Token;State='Ready';Lengths=$lengths;Proofs=$proofs;SourceStamps=$stamps}
+        $lengths=@{};foreach($name in @('data.vmdk','template.config','template.vbox')){$lengths[$name]=([IO.FileInfo](Join-Path $stage $name)).Length}
+        Write-TemplateStageManifest (Join-Path $stage 'template.json') @{Token=$Token;State='Ready';Lengths=$lengths;Proofs=$proofs;SourceStamps=$stamps;DeltaEntries=$delta}
         Assert-LauncherRenewalContinue $Settings $StopPath;[IO.Directory]::Move($stage,$target)
-        return @{Directory=$target;Token=$Token;Proofs=$proofs}
+        return @{Directory=$target;Token=$Token;Proofs=$proofs;DeltaEntries=$delta}
     }finally{foreach($handle in $locks){$handle.Dispose()};if([IO.Directory]::Exists($stage)){Remove-LauncherRenewalDirectory $stage $Directory}}
 }
 function Test-LauncherRenewalAppData {
@@ -725,6 +996,8 @@ function Read-LauncherRenewalAppData {
     param([string]$Directory,[int]$Id,[string[]]$Packages)
     $saved=ConvertFrom-Json ([IO.File]::ReadAllText((Join-Path $Directory 'apps.json')))
     if($saved.Version -ne 1 -or $saved.Id -ne $Id -or (@($saved.Packages|Sort-Object) -join ',') -cne (@($Packages|Sort-Object) -join ',')){throw 'The saved renewal app data does not match its emulator or apps.'}
+    $sd=Join-Path $Directory 'current-sdcard.vmdk'
+    if(-not $saved.CurrentSd -or -not [IO.File]::Exists($sd) -or ([IO.FileInfo]$sd).Length -ne [long]$saved.CurrentSd.Length -or (Get-FileHash -LiteralPath $sd).Hash -ine $saved.CurrentSd.Hash){throw 'The saved current SD card is missing or changed. Renewal remains unfinished.'}
     foreach($package in $Packages){
         if(-not $saved.Apps.$package){throw 'A renewal app-data package is missing.'};$roots=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
         foreach($scope in @($saved.Apps.$package.Scopes)){
@@ -746,13 +1019,14 @@ function Read-LauncherRenewalAppData {
     return $saved
 }
 function Invoke-LauncherRenewal {
-    param($Settings,[string]$StopPath)
+    param($Settings,[string]$StopPath,[int[]]$DeltaTargets,[switch]$DeltaOnly)
     $Config=$Settings;$Config.StopFilePath=$StopPath;$directory=Get-LauncherConfigRoot $Settings.ConfigFilePath;$state=Get-LauncherRenewalPath $Settings
     $mutexes=@();$held=@();$locks=[Collections.Generic.List[object]]::new()
     try{
         foreach($name in @((Get-LauncherRunPaths $directory).MutexName,$Settings.ResetMutexName,$Settings.RestoreMutexName)){
             $mutex=[Threading.Mutex]::new($false,$name);$mutexes+=,$mutex;$acquired=$false;try{$acquired=$mutex.WaitOne(0)}catch [Threading.AbandonedMutexException]{$acquired=$true};$held+=,$acquired;if(-not $acquired){throw 'Stop the tool and other emulator operations before renewing emulators.'}
         }
+        if($DeltaOnly){return Invoke-LauncherDeltaBatch $Settings $DeltaTargets $StopPath}
         Assert-LauncherRenewalContinue $Settings $StopPath;$inventory=Get-BootInventory $Settings
         if(-not $inventory.ContainsKey(0)){throw 'LDPlayer 0 must exist as the renewal template.'}
         $journal=Read-LauncherRenewal $Settings
@@ -770,7 +1044,7 @@ function Invoke-LauncherRenewal {
         $template=$null
         if(@($journal.Rows|Where-Object{$_.Phase -notin @('Verified','Completed')}).Count){
             $template=Initialize-LauncherRenewalTemplate $Settings $work $StopPath $journal.Token
-            foreach($name in @('data.vmdk','sdcard.vmdk','template.config','template.vbox','template.json')){$locks.Add([IO.File]::Open((Join-Path $template.Directory $name),'Open','Read','Read'))}
+            foreach($name in @('data.vmdk','template.config','template.vbox','template.json')){$locks.Add([IO.File]::Open((Join-Path $template.Directory $name),'Open','Read','Read'))}
         }
         foreach($row in @($journal.Rows)){Invoke-LauncherRenewalOne $Settings $journal $row $template $work $state $StopPath}
         foreach($handle in $locks){$handle.Dispose()};$locks.Clear()
@@ -1146,15 +1420,40 @@ function Get-LauncherRecoveredNativeProof {
     if($changed){Write-FlowStatus "Journal replay updated $changed session file(s); account and login session verified unchanged." -Key InstanceRestorationJournal -Emulator}
     return $working
 }
+function Save-LauncherPreservedSd {
+    param($Settings,[int]$Id,$Journal,[string]$JournalPath,[string]$Fallback='')
+    $root=Join-Path (Get-LauncherRecoveryPaths $Settings).State ('sd-'+$Id+'-'+$Journal.Token);$path=Join-Path $root 'current-sdcard.vmdk'
+    Assert-LauncherManagedPath $root (Get-LauncherRecoveryPaths $Settings).State
+    if($Journal.PreservedSd){
+        $proof=$Journal.PreservedSd
+        if([string]$proof.Path -cne $path -or -not [IO.File]::Exists($path) -or ([IO.FileInfo]$path).Length -ne [long]$proof.Length -or (Get-FileHash -LiteralPath $path).Hash -ine $proof.Hash){throw 'The preserved current SD card is missing or changed. Restoration remains pending.'}
+        return $proof
+    }
+    $source=Join-Path $Settings.LdPlayerInstallPath "vms/leidian$Id/sdcard.vmdk";$origin='Current emulator'
+    if(-not [IO.File]::Exists($source)){
+        $vmRoot=Join-Path $Settings.LdPlayerInstallPath "vms/leidian$Id"
+        if($Journal.StagePath){Assert-LauncherManagedPath $Journal.StagePath $vmRoot;$candidate=Join-Path $Journal.StagePath 'sdcard.vmdk';if([IO.File]::Exists($candidate)){$source=$candidate;$origin='Previous working copy'}}
+        if(-not [IO.File]::Exists($source) -and $Fallback){Assert-LauncherManagedPath $Fallback $vmRoot;$source=$Fallback;$origin='Saved instance backup'}
+    }
+    if(-not [IO.File]::Exists($source)){return $null}
+    [IO.Directory]::CreateDirectory($root)|Out-Null;Protect-DiskBackupDirectory $root;$lock=[IO.File]::Open($source,'Open','Read','Read')
+    try{
+        $hash=(Get-FileHash -LiteralPath $source).Hash;$temp=$path+'.tmp';[IO.File]::Copy($source,$temp,$true);Flush-ReplacementFile $temp
+        if(([IO.FileInfo]$temp).Length -ne $lock.Length -or (Get-FileHash -LiteralPath $temp).Hash -ine $hash){throw 'The current SD-card copy did not verify.'}
+        if([IO.File]::Exists($path)){[IO.File]::Replace($temp,$path,[NullString]::Value)}else{[IO.File]::Move($temp,$path)}
+        $proof=@{Path=$path;Length=$lock.Length;Hash=$hash;Origin=$origin};$Journal|Add-Member NoteProperty PreservedSd $proof -Force;Write-TemplateStageManifest $JournalPath $Journal;return $proof
+    }finally{$lock.Dispose()}
+}
 function Repair-LauncherRestoredJournal {
     param($Settings,[string]$Data,[string]$Work,[string]$StopPath)
     Assert-LauncherManagedPath $Data $Work
-    if([IO.Path]::GetFileName($Work) -cnotmatch '^\.session-recovery-[a-f0-9]{32}$' -or [IO.Path]::GetFullPath($Data) -ine [IO.Path]::GetFullPath((Join-Path $Work 'data.vmdk'))){throw 'Journal recovery is restricted to the owned restoration staging copy.'}
+    $diskName=[IO.Path]::GetFileName($Data)
+    if($diskName -cnotin @('data.vmdk','sdcard.vmdk') -or [IO.Path]::GetFileName($Work) -cnotmatch '^\.session-recovery-[a-f0-9]{32}$' -or [IO.Path]::GetFullPath($Data) -ine [IO.Path]::GetFullPath((Join-Path $Work $diskName))){throw 'Journal recovery is restricted to the owned restoration staging copy.'}
     Initialize-OfflineDiskNative;$disk=[LauncherOfflineDisk]::new($Data)
     try{$state=$disk.FilesystemRecoveryState()}finally{$disk.Dispose()}
     if(-not (Test-LauncherFilesystemRecoveryNeeded $state)){return $false}
     if(($state[0] -band 2) -ne 0){throw (New-LauncherJournalRecoveryError 'The saved filesystem reports errors beyond journal recovery. Restoration is paused; the backup was kept. Cleanly open and close the original instance, then create a new backup.')}
-    $tools=Initialize-LauncherOfflineImportTools $Settings $StopPath;$raw=Join-Path $Work 'journal-recovery.ext4';$log=Join-Path $Work 'journal-recovery.log'
+    $tools=Initialize-LauncherOfflineImportTools $Settings $StopPath;$raw=Join-Path $Work 'journal-recovery.ext4';$log=Join-Path $Work $(if($diskName -ceq 'sdcard.vmdk'){'sd-journal-recovery.log'}else{'journal-recovery.log'})
     Write-FlowStatus 'Recovering the filesystem journal on the working copy...' -Key InstanceRestorationJournal -Emulator
     try{
         $disk=[LauncherOfflineDisk]::new($Data);try{$disk.CreateEditablePartition($raw,$StopPath)}finally{$disk.Dispose()}
@@ -1194,23 +1493,10 @@ function Clear-LauncherRestorationPiaRequest {
     $held=Enter-LauncherPiaAssignmentLock $Settings
     try{$current=Read-LauncherPiaReconnect $Settings $Id;if($current -and $current.Token -ceq $pending.Token){[IO.File]::Delete((Get-LauncherPiaReconnectPath $Settings $Id))}}finally{if($held){$held.ReleaseMutex();$held.Dispose()}}
 }
-function Restore-LauncherNativeStageFromArchive {
-    param($Settings,$Backup,[string]$Stage)
-    $id=[int]$Backup.Manifest.OwnerId
-    if($id -le 0){throw 'Invalid archive-copy restoration ID.'}
-    $root=Join-Path $Settings.LdPlayerInstallPath "vms/leidian$id";Assert-LauncherManagedPath $Stage $root
-    if([IO.Path]::GetFileName($Stage) -cnotmatch '^\.session-recovery-[a-f0-9]{32}$'){throw 'Invalid archive-copy staging directory.'}
-    $copy=Join-Path $Stage 'archive-retry';[IO.Directory]::CreateDirectory($copy)|Out-Null;Protect-DiskBackupDirectory $copy
-    $result=Invoke-LauncherOfflineTool (Get-LauncherNativeArchiveTool $Settings) @('e','-y',('-o'+$copy),'--',$Backup.ArchivePath,'data.vmdk','leidian.config') $Stage ([string]$Settings.StopFilePath) 900
-    if($result.ExitCode){throw 'The verified archive could not be copied into restoration staging.'}
-    foreach($name in @('data.vmdk','leidian.config')){if(-not [IO.File]::Exists((Join-Path $copy $name))){throw ('The archive copy did not create '+$name+'.')}}
-    Test-LauncherNativeRestoredAccounts $Settings (Join-Path $copy 'data.vmdk') $Backup $copy
-    if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped before installing the verified archive copy.')}
-    foreach($name in @('data.vmdk','leidian.config')){
-        $source=Join-Path $copy $name;$destination=Join-Path $Stage $name;Flush-ReplacementFile $source
-        if([IO.File]::Exists($destination)){[IO.File]::Replace($source,$destination,[NullString]::Value)}else{[IO.File]::Move($source,$destination)}
-    }
-    [IO.Directory]::Delete($copy,$false)
+function Clear-LauncherPreservedSd {
+    param($Settings,[int]$Id,$Journal)
+    $root=Join-Path (Get-LauncherRecoveryPaths $Settings).State ('sd-'+$Id+'-'+$Journal.Token);Assert-LauncherManagedPath $root (Get-LauncherRecoveryPaths $Settings).State
+    if([IO.Directory]::Exists($root)){foreach($item in Get-ChildItem -LiteralPath $root -Recurse -Force){Assert-LauncherManagedPath $item.FullName $root};[IO.Directory]::Delete($root,$true)}
 }
 function New-LauncherJournalRecoveryError {
     param([string]$Message)
@@ -1247,25 +1533,92 @@ function Complete-LauncherNativeBackupFilesystem {
         return @{Layout=$checked;Apps=$updated;Recovered=$true}
     }finally{if($created -and [IO.Directory]::Exists($stage)){Remove-LauncherSessionRecoveryStage $stage $Work}}
 }
+function Save-LauncherDeltaCache {
+    param([string]$SdPath,[string]$Directory,[string]$StopPath)
+    Initialize-OfflineDiskNative;$disk=[LauncherOfflineDisk]::new($SdPath);$entries=[Collections.Generic.List[object]]::new();$index=0
+    try{foreach($entry in @($disk.TemplateDeltaTree())){
+        if($StopPath -and [IO.File]::Exists($StopPath)){throw [OperationCanceledException]::new('Stopped while caching the template Delta folder.')}
+        if($entry.Kind -in @('Socket','Fifo')){continue}
+        if($entry.Path){Assert-LauncherSessionRelativePath ([string]$entry.Path)}
+        $name='';$hash=''
+        if($entry.Kind -ceq 'File'){$name='delta-'+($index++).ToString('D6')+'.bin';$hash=$disk.SaveSessionTreeFile(('0/Delta/'+$entry.Path),(Join-Path $Directory $name),$StopPath)}
+        if($entry.Kind -ceq 'Link'){Assert-LauncherSessionRelativePath ([string]$entry.Link)}
+        $entries.Add(@{Path=[string]$entry.Path;Kind=[string]$entry.Kind;Name=$name;Length=[long]$entry.Length;Hash=$hash;Mode=$entry.Mode;Uid=$entry.Uid;Gid=$entry.Gid;Link=[string]$entry.Link})
+    }}finally{$disk.Dispose()}
+    foreach($path in Get-LauncherDeltaLicensePaths){$license=@($entries|Where-Object Path -CEQ $path);if($license.Count -ne 1 -or $license[0].Kind -cne 'File' -or $license[0].Length -le 0){throw ('LDPlayer 0 is missing a license file: /sdcard/Delta/'+$path+'. Open and configure the template, close it, then retry.')}}
+    return $entries.ToArray()
+}
+function Set-LauncherCachedSdDelta {
+    param($Settings,[string]$Sd,$Cache,[string]$Work,[string]$StopPath,[switch]$ReplaceAll)
+    if([IO.Path]::GetFileName($Work) -cnotmatch '^\.session-recovery-[a-f0-9]{32}$' -or [IO.Path]::GetFullPath($Sd) -ine [IO.Path]::GetFullPath((Join-Path $Work 'sdcard.vmdk'))){throw 'Delta editing is restricted to the owned SD-card staging copy.'}
+    $delta=Get-LauncherCachedDelta $Cache $Work $StopPath;Initialize-OfflineDiskNative
+    if(-not $ReplaceAll){
+        $disk=[LauncherOfflineDisk]::new($Sd)
+        try{$missing=Get-LauncherSdDeltaMissing $disk $delta}finally{$disk.Dispose()}
+        if(-not $missing.Entries.Count){return @{Files=0;WholeFolder=$false}}
+    }
+    $null=Repair-LauncherRestoredJournal $Settings $Sd $Work $StopPath
+    $disk=[LauncherOfflineDisk]::new($Sd);$locks=[Collections.Generic.List[object]]::new();$ops=[Collections.Generic.List[string]]::new();$proofs=[Collections.Generic.List[LauncherImportEntry]]::new();$files=0
+    try{
+        if($ReplaceAll){
+            $missing=@{WholeFolder=$true;Entries=$delta.Entries}
+            $tree=$disk.DeltaReplacementTree()
+            $cleanup=New-LauncherDeltaRemovalPlan $tree $delta
+            if($cleanup.Prune){
+                $disk.Dispose();$disk=$null
+                Clear-LauncherStagedDeltaTree $Settings $Sd $Work $StopPath $tree
+            }else{
+                foreach($item in $delta.Entries){$ops.Add("S`t/0/Delta"+$(if($item.Path){'/'+$item.Path}else{''}))}
+                $ops.AddRange($cleanup.Remove)
+            }
+        }else{$missing=Get-LauncherSdDeltaMissing $disk $delta}
+        foreach($entry in @($missing.Entries|Sort-Object @{Expression={if($_.Path){($_.Path -split '/').Count}else{0}}},@{Expression={if($_.Kind -ceq 'Directory'){0}else{1}}},Path)){
+            $path='0/Delta'+$(if($entry.Path){'/'+$entry.Path}else{''});$input=Join-Path $delta.Directory ([string]$entry.Name)
+            if(-not $ReplaceAll -or $cleanup.Prune){
+                $ops.Add("S`t/"+$path)
+                if(-not $ReplaceAll -and $disk.ImportPathExists($path)){if($entry.Kind -ceq 'File' -and $entry.Length -gt 0){$ops.Add("R`t/"+$path)}else{throw 'An existing Delta entry changed before SD-card repair.'}}
+            }
+            $kind=switch($entry.Kind){'Directory'{'D'};'Link'{'L'};default{'F'}}
+            $row=@($kind,('/'+$path),$entry.Mode,$entry.Uid,$entry.Gid,[DateTimeOffset]::UtcNow.ToUnixTimeSeconds())
+            if($kind -ceq 'F'){$locks.Add([IO.File]::Open($input,'Open','Read','Read'));$row+=@($input,$entry.Hash,$entry.Length);$files++}
+            elseif($kind -ceq 'L'){$row+=@($entry.Link)}
+            $ops.Add(($row -join "`t"));$proof=[LauncherImportEntry]::new();$proof.Path=$path;$proof.Type=if($kind -ceq 'D'){'5'}elseif($kind -ceq 'L'){'2'}else{'0'};$proof.Mode=$entry.Mode;$proof.Uid=$entry.Uid;$proof.Gid=$entry.Gid;$proof.Size=$entry.Length;$proof.Hash=$entry.Hash;$proof.Link=$entry.Link;$proofs.Add($proof)
+        }
+        if($disk){$disk.Dispose();$disk=$null}
+        if($ops.Count){
+            $tools=Initialize-LauncherTargetedEditor $Settings $StopPath;$plan=Join-Path $Work 'sd-delta.tsv';[IO.File]::WriteAllText($plan,($ops -join "`n")+"`n",[Text.UTF8Encoding]::new($false))
+            $result=Invoke-LauncherOfflineTool $tools.Editor @($tools.Directory,$Sd,$plan,$StopPath) $Work $StopPath
+            if($result.ExitCode){throw ('Targeted SD-card Delta repair failed: '+$result.Error.Trim())}
+            $receipt=ConvertFrom-Json $result.Output;if([int]$receipt.VerifiedInputFiles -ne $files){throw 'The SD-card editor did not verify every inserted file.'}
+            $disk=[LauncherOfflineDisk]::new($Sd);$disk.VerifyImported($proofs.ToArray(),'shared-delta',0,0,$StopPath)
+            if($ReplaceAll -and $disk.TemplateDeltaTree().Length -ne $proofs.Count){throw 'Unexpected entries remain in Delta.'}
+            if((Get-LauncherSdDeltaMissing $disk $delta).Entries.Count){throw 'The repaired SD card is still missing Delta license files.'}
+        }
+        if($files -and -not $ReplaceAll){Write-FlowStatus $(if($missing.WholeFolder){'SD card kept; missing Delta folder restored and verified.'}else{'SD card kept; missing Delta license files restored and verified.'}) -Key InstanceRestoration -Emulator}
+        return @{Files=$files;WholeFolder=[bool]$missing.WholeFolder}
+    }finally{if($disk){$disk.Dispose()};foreach($lock in $locks){$lock.Dispose()}}
+}
 function Get-LauncherIdentityCache {
     param($Settings,[string]$Token=$Settings.LauncherIdentityCacheToken,[switch]$Verify)
     $root=Get-LauncherIdentityCacheRoot $Settings
     if(-not $Token -and $Settings.LauncherIdentityCacheToken){$Token=[string]$Settings.LauncherIdentityCacheToken}
-    if(-not $Token){$current=Join-Path $root 'current.json';if(-not [IO.File]::Exists($current)){throw 'LDPlayer 0 identifiers and SD card have not been cached. Start the launcher again.'};$Token=[string](ConvertFrom-Json ([IO.File]::ReadAllText($current))).Token}
+    if(-not $Token){$current=Join-Path $root 'current.json';if(-not [IO.File]::Exists($current)){throw 'LDPlayer 0 identifiers and Delta folder have not been cached. Start the launcher again.'};$Token=[string](ConvertFrom-Json ([IO.File]::ReadAllText($current))).Token}
     if($Token -cnotmatch '^[a-f0-9]{32}$'){throw 'Invalid template cache identity.'};$directory=Join-Path $root ('g-'+$Token);Assert-LauncherManagedPath $directory $root
     $manifestPath=Join-Path $directory 'cache.json';if(-not [IO.File]::Exists($manifestPath)){throw 'The pinned LDPlayer 0 cache is missing. Restoration remains pending.'};$manifest=ConvertFrom-Json ([IO.File]::ReadAllText($manifestPath))
-    if($manifest.Version -ne 1 -or $manifest.Kind -cne 'TemplateIdentityCache' -or $manifest.Token -cne $Token -or $manifest.State -cne 'Ready'){throw 'The LDPlayer 0 cache is incomplete.'}
+    if($manifest.Version -notin @(1,2) -or $manifest.Kind -cne 'TemplateIdentityCache' -or $manifest.Token -cne $Token -or $manifest.State -cne 'Ready'){throw 'The LDPlayer 0 cache is incomplete.'}
     $seen=@{};foreach($file in @($manifest.Files)){
-        if($file.Name -cnotmatch '^(?:template\.config|template\.vbox|sdcard\.vmdk|identity-\d+\.bin)$' -or $file.Sha256 -notmatch '^[A-Fa-f0-9]{64}$'){throw 'Invalid template cache file.'}
+        if($file.Name -cnotmatch '^(?:template\.config|template\.vbox|sdcard\.vmdk|identity-\d+\.bin|delta-[0-9]+\.bin)$' -or $file.Sha256 -notmatch '^[A-Fa-f0-9]{64}$'){throw 'Invalid template cache file.'}
         if($seen.ContainsKey([string]$file.Name)){throw 'Duplicate cached template file.'};$seen[[string]$file.Name]=$file
         $path=Join-Path $directory $file.Name;if(-not [IO.File]::Exists($path) -or ([IO.FileInfo]$path).Length -ne [long]$file.Length -or ($Verify -and (Get-FileHash -LiteralPath $path).Hash -ine $file.Sha256)){throw 'A cached template file is missing or changed. Restoration remains pending.'}
     }
-    foreach($name in @('template.config','template.vbox','sdcard.vmdk')){if(-not $seen.ContainsKey($name)){throw 'A required template cache file is missing.'}}
+    foreach($name in @('template.config','template.vbox')+$(if($manifest.Version -eq 1){@('sdcard.vmdk')}else{@()})){if(-not $seen.ContainsKey($name)){throw 'A required template cache file is missing.'}}
+    if($manifest.Version -eq 2 -and ($seen.ContainsKey('sdcard.vmdk') -or -not @($manifest.DeltaEntries).Count)){throw 'The template cache must contain the Delta folder instead of a whole SD card.'}
     foreach($file in @($manifest.IdentityFiles)){
         if($file.Name -cnotmatch '^identity-\d+\.bin$' -or $file.Path -cnotmatch '^(?:system/users/0/settings_(?:secure|ssaid)\.xml|data/[A-Za-z][A-Za-z0-9_.]*/files/cloneSettings\.json)$' -or -not $seen.ContainsKey([string]$file.Name) -or $file.Hash -ine $seen[[string]$file.Name].Sha256 -or [long]$file.Length -ne [long]$seen[[string]$file.Name].Length){throw 'The cached Android identity mapping is invalid.'}
     }
-    return @{Directory=$directory;Manifest=$manifest;Token=$Token;SdPath=(Join-Path $directory 'sdcard.vmdk')}
+    return @{Directory=$directory;Manifest=$manifest;Token=$Token;SdPath=$(if($manifest.Version -eq 1){Join-Path $directory 'sdcard.vmdk'}else{''})}
 }
+function Get-LauncherDeltaLicensePaths {return @('Internals/Cache/license','Internals/Cache/.license')}
 function Get-LauncherPinnedNativeBackup {
     param($Settings,[int]$Id,$Journal)
     if($Journal.BackupManifest){
@@ -1305,6 +1658,48 @@ function Invoke-LauncherLegacyAppDataExport {
     }catch{if($manifest){$manifest.State='Incomplete';$manifest.Error=$_.Exception.Message;Write-TemplateStageManifest (Join-Path $stage 'export.json') $manifest};throw}
     finally{if($held){$mutex.ReleaseMutex()};$mutex.Dispose()}
 }
+function Get-LauncherCachedDelta {
+    param($Cache,[string]$Work,[string]$StopPath)
+    $entries=if($Cache.Manifest.DeltaEntries){@($Cache.Manifest.DeltaEntries)}elseif($Cache.DeltaEntries){@($Cache.DeltaEntries)}else{@()}
+    $directory=$Cache.Directory
+    if(-not $entries.Count){
+        if(-not $Cache.SdPath -or -not [IO.File]::Exists($Cache.SdPath)){throw 'The pinned template has no cached Delta folder. Start again to cache LDPlayer 0.'}
+        $directory=Join-Path $Work 'legacy-delta-cache';[IO.Directory]::CreateDirectory($directory)|Out-Null;Protect-DiskBackupDirectory $directory
+        $entries=@(Save-LauncherDeltaCache $Cache.SdPath $directory $StopPath)
+    }
+    $seen=@{}
+    foreach($entry in $entries){
+        $relative=[string]$entry.Path;if($relative){Assert-LauncherSessionRelativePath $relative}
+        if($seen.ContainsKey($relative) -or $entry.Kind -notin @('File','Directory','Link') -or $entry.Mode -lt 0 -or $entry.Mode -gt 4095){throw 'The cached Delta folder has invalid metadata.'};$seen[$relative]=$entry
+        if($entry.Kind -ceq 'File'){
+            if($entry.Name -cnotmatch '^delta-[0-9]+\.bin$' -or $entry.Hash -cnotmatch '^[A-Fa-f0-9]{64}$'){throw 'The cached Delta file proof is invalid.'}
+            $path=Join-Path $directory $entry.Name;Assert-LauncherManagedPath $path $directory
+            if(-not [IO.File]::Exists($path) -or ([IO.FileInfo]$path).Length -ne [long]$entry.Length -or (Get-FileHash -LiteralPath $path).Hash -ine $entry.Hash){throw 'A cached Delta file is missing or changed. The SD card was not edited.'}
+        }
+        if($entry.Kind -ceq 'Link'){Assert-LauncherSessionRelativePath ([string]$entry.Link)}
+    }
+    if(-not $seen.ContainsKey('') -or $seen[''].Kind -cne 'Directory'){throw 'The cached Delta root is missing.'}
+    foreach($path in Get-LauncherDeltaLicensePaths){if(-not $seen.ContainsKey($path) -or $seen[$path].Kind -cne 'File' -or $seen[$path].Length -le 0){throw 'The cached Delta license is missing.'}}
+    return @{Directory=$directory;Entries=$entries;ByPath=$seen}
+}
+function Restore-LauncherNativeStageFromArchive {
+    param($Settings,$Backup,[string]$Stage)
+    $id=[int]$Backup.Manifest.OwnerId
+    if($id -le 0){throw 'Invalid archive-copy restoration ID.'}
+    $root=Join-Path $Settings.LdPlayerInstallPath "vms/leidian$id";Assert-LauncherManagedPath $Stage $root
+    if([IO.Path]::GetFileName($Stage) -cnotmatch '^\.session-recovery-[a-f0-9]{32}$'){throw 'Invalid archive-copy staging directory.'}
+    $copy=Join-Path $Stage 'archive-retry';[IO.Directory]::CreateDirectory($copy)|Out-Null;Protect-DiskBackupDirectory $copy
+    $result=Invoke-LauncherOfflineTool (Get-LauncherNativeArchiveTool $Settings) @('e','-y',('-o'+$copy),'--',$Backup.ArchivePath,'data.vmdk','leidian.config') $Stage ([string]$Settings.StopFilePath) 900
+    if($result.ExitCode){throw 'The verified archive could not be copied into restoration staging.'}
+    foreach($name in @('data.vmdk','leidian.config')){if(-not [IO.File]::Exists((Join-Path $copy $name))){throw ('The archive copy did not create '+$name+'.')}}
+    Test-LauncherNativeRestoredAccounts $Settings (Join-Path $copy 'data.vmdk') $Backup $copy
+    if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped before installing the verified archive copy.')}
+    foreach($name in @('data.vmdk','leidian.config')){
+        $source=Join-Path $copy $name;$destination=Join-Path $Stage $name;Flush-ReplacementFile $source
+        if([IO.File]::Exists($destination)){[IO.File]::Replace($source,$destination,[NullString]::Value)}else{[IO.File]::Move($source,$destination)}
+    }
+    [IO.Directory]::Delete($copy,$false)
+}
 function Test-LauncherFilesystemRecoveryNeeded {
     param([long[]]$State)
     if($State.Count -ne 4){throw 'Filesystem recovery metadata is incomplete.'}
@@ -1313,23 +1708,24 @@ function Test-LauncherFilesystemRecoveryNeeded {
 function Initialize-LauncherIdentityCache {
     param($Settings)
     $inventory=Get-BootInventory $Settings;$zero=$inventory[0]
-    if(-not $zero -or $zero.ProcessId -gt 0 -or $zero.AndroidStarted -or $zero.UiProcessId -gt 0 -or $zero.VmProcessId -gt 0 -or @(Get-InstanceRestorationHostProcesses $Settings 0 @() $inventory).Count){throw 'Close LDPlayer 0 and its background processes before caching its identifiers and SD card.'}
+    if(-not $zero -or $zero.ProcessId -gt 0 -or $zero.AndroidStarted -or $zero.UiProcessId -gt 0 -or $zero.VmProcessId -gt 0 -or @(Get-InstanceRestorationHostProcesses $Settings 0 @() $inventory).Count){throw 'Close LDPlayer 0 and its background processes before caching its identifiers and Delta folder.'}
     $template=Get-LauncherTemplateFiles $Settings;$root=Get-LauncherIdentityCacheRoot $Settings;[IO.Directory]::CreateDirectory($root)|Out-Null;Protect-DiskBackupDirectory $root;$token=[guid]::NewGuid().ToString('N');$directory=Join-Path $root ('g-'+$token);[IO.Directory]::CreateDirectory($directory)|Out-Null;Protect-DiskBackupDirectory $directory
     $locks=[Collections.Generic.List[object]]::new();$disk=$null
     try{
         foreach($path in @($template.ConfigFile,$template.VmFile,(Join-Path $template.VmDirectory 'data.vmdk'),(Join-Path $template.VmDirectory 'sdcard.vmdk'))){$locks.Add([IO.File]::Open($path,'Open','Read','Read'))}
         $configuration=ConvertFrom-Json ([IO.File]::ReadAllText($template.ConfigFile));$null=Get-LauncherRecoveryIdentity $Settings 1 $configuration -KeepTemplateMac
-        [IO.File]::Copy($template.ConfigFile,(Join-Path $directory 'template.config'));[IO.File]::Copy($template.VmFile,(Join-Path $directory 'template.vbox'));[IO.File]::Copy((Join-Path $template.VmDirectory 'sdcard.vmdk'),(Join-Path $directory 'sdcard.vmdk'));Flush-ReplacementFile (Join-Path $directory 'sdcard.vmdk')
+        [IO.File]::Copy($template.ConfigFile,(Join-Path $directory 'template.config'));[IO.File]::Copy($template.VmFile,(Join-Path $directory 'template.vbox'))
+        $delta=@(Save-LauncherDeltaCache (Join-Path $template.VmDirectory 'sdcard.vmdk') $directory ([string]$Settings.StopFilePath))
         Initialize-OfflineDiskNative;$disk=[LauncherOfflineDisk]::new((Join-Path $template.VmDirectory 'data.vmdk'));$identities=[Collections.Generic.List[object]]::new();$owners=@{};$index=0
         foreach($package in $Settings.GamePackages){try{$owner=$disk.ImportOwners($package);$owners[$package]=@{Uid=$owner[0];Gid=$owner[1]}}catch{}}
         foreach($path in (@('system/users/0/settings_secure.xml','system/users/0/settings_ssaid.xml')+@($Settings.GamePackages|ForEach-Object{'data/'+$_+'/files/cloneSettings.json'}))){$bytes=$disk.TryRead($path);if($null -eq $bytes){continue};$name='identity-'+($index++)+'.bin';[IO.File]::WriteAllBytes((Join-Path $directory $name),$bytes);$identities.Add(@{Path=$path;Name=$name;Length=$bytes.LongLength;Hash=[LauncherSessionFiles]::Hash($bytes)})}
         $disk.Dispose();$disk=$null;$files=@(Get-ChildItem -LiteralPath $directory -File|ForEach-Object{@{Name=$_.Name;Length=$_.Length;Sha256=(Get-FileHash -LiteralPath $_.FullName).Hash}})
-        Write-TemplateStageManifest (Join-Path $directory 'cache.json') @{Version=1;Kind='TemplateIdentityCache';State='Ready';Token=$token;CreatedUtc=[datetime]::UtcNow.ToString('o');Files=$files;IdentityFiles=$identities.ToArray();Owners=$owners;SourceDataUuid=(Get-TemplateDiskDescriptor (Join-Path $template.VmDirectory 'data.vmdk')).Uuid;SourceSdUuid=(Get-TemplateDiskDescriptor (Join-Path $template.VmDirectory 'sdcard.vmdk')).Uuid}
+        Write-TemplateStageManifest (Join-Path $directory 'cache.json') @{Version=2;Kind='TemplateIdentityCache';State='Ready';Token=$token;CreatedUtc=[datetime]::UtcNow.ToString('o');Files=$files;IdentityFiles=$identities.ToArray();DeltaEntries=$delta;Owners=$owners;SourceDataUuid=(Get-TemplateDiskDescriptor (Join-Path $template.VmDirectory 'data.vmdk')).Uuid;SourceSdUuid=(Get-TemplateDiskDescriptor (Join-Path $template.VmDirectory 'sdcard.vmdk')).Uuid}
         $null=Get-LauncherIdentityCache $Settings $token -Verify;Write-TemplateStageManifest (Join-Path $root 'current.json') @{Version=1;Token=$token};$Settings.LauncherIdentityCacheToken=$token
         $keep=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal);$null=$keep.Add($token)
         $state=(Get-LauncherRecoveryPaths $Settings).State;if([IO.Directory]::Exists($state)){foreach($pending in Get-ChildItem -LiteralPath $state -File -Filter 'instance-restoration-*.json'){try{$record=ConvertFrom-Json ([IO.File]::ReadAllText($pending.FullName));if($record.Phase -cne 'Completed' -and $record.CacheToken -cmatch '^[a-f0-9]{32}$'){$null=$keep.Add([string]$record.CacheToken)}}catch{throw 'A recovery record is unreadable. Template cache cleanup was stopped.'}}}
         foreach($old in Get-ChildItem -LiteralPath $root -Directory){if($old.Name -cmatch '^g-([a-f0-9]{32})$' -and -not $keep.Contains($Matches[1])){Assert-LauncherManagedPath $old.FullName $root;[IO.Directory]::Delete($old.FullName,$true)}}
-        Write-Host 'LDPlayer 0 identifiers and SD card cached for this run.'
+        Write-Host 'LDPlayer 0 identifiers and Delta folder cached. No whole SD-card cache is created.'
     }finally{if($disk){$disk.Dispose()};foreach($lock in $locks){$lock.Dispose()}}
 }
 function Assert-LauncherBackupInstanceClosed {
@@ -1344,6 +1740,19 @@ function Assert-LauncherBackupInstanceClosed {
 function Lock-LauncherBackupSource {
     param([string]$Path)
     return [IO.File]::Open($Path,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
+}
+function Get-LauncherSdDeltaMissing {
+    param($Disk,$Delta)
+    if(-not $Disk.ImportPathExists('0/Delta')){return @{WholeFolder=$true;Entries=@($Delta.Entries)}}
+    $null=$Disk.SessionRootOwners('0/Delta');$entries=[Collections.Generic.List[object]]::new();$wanted=@{}
+    foreach($relative in Get-LauncherDeltaLicensePaths){
+        $path='0/Delta/'+$relative;$bytes=$Disk.TryRead($path)
+        if($null -ne $bytes){$null=$Disk.TargetedFileMetadata($path);if($bytes.Length -gt 0){continue}}
+        $wanted[$relative]=$true;$parent=[IO.Path]::GetDirectoryName($relative).Replace('\','/')
+        while($parent){if(-not $Disk.ImportPathExists('0/Delta/'+$parent)){$wanted[$parent]=$true};$parent=[IO.Path]::GetDirectoryName($parent).Replace('\','/')}
+    }
+    foreach($entry in $Delta.Entries){if($wanted.ContainsKey([string]$entry.Path)){$entries.Add($entry)}}
+    return @{WholeFolder=$false;Entries=$entries.ToArray()}
 }
 function Get-LauncherSessionAssetPattern {
     return '^(?:cache/rbx-storage(?:/|$)|files/(?:ota_rbxm_decompressed_cache(?:/|$)|UniversalApp_cache(?:_checksum)?$)|files/appData/(?:OTAPatchBackups(?:/|$)|rbx-storage\.(?:db(?:-(?:wal|shm|journal))?|id)$))'
@@ -1885,6 +2294,8 @@ function ConvertTo-LauncherPiaPublicIp {
 }
 
 function Start-LauncherUiAccountForm {
+    if($Ui.ManualRestoreTask){throw 'Wait for manual restoration to finish, or cancel it in the Instance restoration tab.'}
+
     if($Ui.RenewTask){throw 'Wait for emulator renewal to finish or cancel it first.'}
 
     if($Ui.AccountFormTask){Stop-LauncherUiAccountForm;return}
@@ -1902,7 +2313,7 @@ function Start-LauncherUiAccountForm {
     try{
         $null=$worker.AddScript('param($Definitions,$Settings) $ErrorActionPreference="Stop";. ([scriptblock]::Create($Definitions));Invoke-LauncherFillAccountForms $Settings').AddArgument(($definitions -join "`n")).AddArgument($settings)
         $handle=$worker.BeginInvoke();$Ui.AccountFormTask=@{Worker=$worker;Handle=$handle;StopPath=$stop;InfoRead=0}
-        foreach($name in @('Renew','Start','Stop','Save','Reload','Reset','ResetCount','SkipRepair','ExportData','ImportData','Arrange','InstancesPerRow','ServerGroup','PiaGroup','PiaRefresh','PiaCaptureCurrent','LaunchMode','ForceClose','StopClose','CloseEmulators')){
+        foreach($name in @('Renew','ReplaceDelta','Start','Stop','Save','Reload','Reset','ResetCount','SkipRepair','ExportData','ImportData','Arrange','InstancesPerRow','ServerGroup','PiaGroup','PiaRefresh','PiaCaptureCurrent','LaunchMode','ForceClose','StopClose','CloseEmulators')){
             Set-LauncherUiProperty $Ui[$name] Enabled $false
         }
         Set-LauncherUiProperty $Ui.Status Text 'Filling Create Account forms...'
@@ -2472,7 +2883,7 @@ function Save-LauncherLaunchChoices {
     try{Set-LauncherConfigValues $Ui.ConfigPath $values}catch{Add-LauncherUiLog ('Launch choices could not be saved: '+$_.Exception.Message+"`r`n")}
 }
 function Get-LauncherPiaReader {return @{Base64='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';Sha256='7647B21C1F64382E72AA446DED38737FFC894BF6A39AA6398C91ACD5FABC551E'}}
-function Get-LauncherPiaCaptureHost {return @{Base64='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';Sha256='897416B9814904BE24C243257DF1A6F36B09EA3CF59E691DB08B7410E823CE32';Extension='exe'}}
+function Get-LauncherPiaCaptureHost {return @{Base64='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';Sha256='07EAC0C852820F054DCECF7883FC120F3C41100B34CA64B86119622D20906C70';Extension='exe'}}
 function Test-LauncherPiaLocation {
     param($Screen,[string]$Location)
     if($Location -and -not (Test-LauncherPiaText $Screen $Location)){
@@ -2508,7 +2919,7 @@ function Arrange-LauncherCompactToolbar {
     $plan=@(
         @{Row=0;Name='Start';Width=72},@{Row=0;Name='Stop';Width=64},@{Row=0;Name='ServerGroup';Width=135},@{Row=0;Name='PiaGroupBox';Width=258},@{Row=0;Name='LaunchMode';Width=136},@{Row=0;Name='PiaCaptureCurrent';Width=220},
         @{Row=1;Name='Save';Width=110},@{Row=1;Name='Reload';Width=75},@{Row=1;Name='ArrangeBox';Width=196},@{Row=1;Name='AccountForm';Width=195},@{Row=1;Name='ExportData';Width=120},@{Row=1;Name='ImportData';Width=120},
-        @{Row=2;Name='Reset';Width=134},@{Row=2;Name='Renew';Width=165},@{Row=2;Name='StopClose';Width=178},@{Row=2;Name='CloseEmulators';Width=126},@{Row=2;Name='ForceClose';Width=158}
+        @{Row=2;Name='Reset';Width=134},@{Row=2;Name='Renew';Width=165},@{Row=2;Name='ReplaceDelta';Width=124},@{Row=2;Name='StopClose';Width=178},@{Row=2;Name='CloseEmulators';Width=126},@{Row=2;Name='ForceClose';Width=158}
     )
     foreach($item in $plan){
         $control=$Ui[$item.Name];if(-not $control){continue}
@@ -4487,6 +4898,8 @@ function Get-UniversalAdbInterval {
     return $seconds
 }
 function Start-LauncherUiAppDataExport {
+    if($Ui.ManualRestoreTask){throw 'Wait for manual restoration to finish, or cancel it in the Instance restoration tab.'}
+
     if($Ui.RenewTask){throw 'Wait for emulator renewal to finish or cancel it first.'}
 
     if($Ui.AccountFormTask){throw 'Wait for account form filling to finish or cancel it first.'}
@@ -4880,6 +5293,8 @@ function Assert-LauncherImportEmulatorsClosed {
     Assert-LauncherAppDataInstancesClosed $Settings 'importing app data'
 }
 function Start-LauncherUiAppDataImport {
+    if($Ui.ManualRestoreTask){throw 'Wait for manual restoration to finish, or cancel it in the Instance restoration tab.'}
+
     if($Ui.RenewTask){throw 'Wait for emulator renewal to finish or cancel it first.'}
 
     if($Ui.AccountFormTask){throw 'Wait for account form filling to finish or cancel it first.'}
@@ -5221,7 +5636,8 @@ function Invoke-InstanceRestoration {
         Enter-EmulatorRestoreSlot;if($PoolWorkerControl){$PoolWorkerControl.ActiveRestoration=$true};$script:ReplacementFileTransaction=$true;if(-not (Read-PendingInstanceRestoration)){Write-LauncherInstanceRestorationRequest $Config $id ([string]$script:PendingRecoveryReason)};$journal=Read-PendingInstanceRestoration;if(-not $journal){Reset-InstanceRestorationRuntime;return}
         $cache=Get-LauncherIdentityCache $Config ([string]$journal.CacheToken) -Verify
         $journal|Add-Member NoteProperty CacheToken $cache.Token -Force;$journal.Phase='Closing';Write-TemplateStageManifest $path $journal;Set-EmulatorLiveObservation -EmulatorState InstanceRestoring -ResetApps
-        Close-InstanceForRestoration -OldId $id -Settings $Config -Journal $journal -JournalPath $path;Assert-InstanceRestorationClosed $Config $id $journal
+        if($Config.ManualOfflineRestoration){Assert-LauncherManualTargetClosed $Config @($id)}else{Close-InstanceForRestoration -OldId $id -Settings $Config -Journal $journal -JournalPath $path};Assert-InstanceRestorationClosed $Config $id $journal
+        $preservedSd=Save-LauncherPreservedSd $Config $id $journal $path
         if($journal.StagePath){Remove-LauncherSessionRecoveryStage $journal.StagePath $root}
         $backup=Get-LauncherPinnedNativeBackup $Config $id $journal;if(-not $backup){throw 'This instance has no complete saved backup.'};$native=Test-LauncherNativeBackup $backup
         if(-not $native){throw 'Create a native instance backup before using instance restoration.'}
@@ -5242,6 +5658,7 @@ function Invoke-InstanceRestoration {
             Write-FlowStatus 'Restoring saved instance through LDPlayer...' -Key InstanceRestoration -Emulator
             $null=Invoke-LauncherNativeArchiveCommand $Config restore $id $backup.ArchivePath $nativeWork ([string]$Config.StopFilePath);Assert-InstanceRestorationClosed $Config $id $journal;[IO.Directory]::CreateDirectory($stage)|Out-Null;Protect-DiskBackupDirectory $stage
             foreach($name in @('data.vmdk','sdcard.vmdk','leidian.vbox','leidian.config')){$source=if($name -ceq 'leidian.config'){$targetConfig}else{Join-Path $root $name};if(-not [IO.File]::Exists($source)){throw ('Native restore did not create '+$name+'.')};[IO.File]::Move($source,(Join-Path $stage $name))}
+            if(-not $preservedSd){$preservedSd=Save-LauncherPreservedSd $Config $id $journal $path (Join-Path $stage 'sdcard.vmdk');Write-FlowStatus 'Current SD card was missing. Preserving the saved instance backup SD card.' -Key InstanceRestoration -Emulator}
         }
         $data=Join-Path $stage 'data.vmdk';$journal.Step='CheckingSavedSessions';Write-TemplateStageManifest $path $journal
         try{Test-LauncherNativeRestoredAccounts $Config $data $backup $stage}
@@ -5268,10 +5685,12 @@ function Invoke-InstanceRestoration {
             catch [OperationCanceledException]{throw}
             catch{throw (New-LauncherJournalRecoveryError ('Post-journal session verification failed: '+$_.Exception.GetBaseException().Message+' Original backup kept.'))}
         }
-        $journal.Step='ApplyingCachedIdentity';Write-TemplateStageManifest $path $journal;Write-FlowStatus 'Applying cached LDPlayer 0 identifiers and SD card...' -Key InstanceRestoration -Emulator
+        $journal.Step='ApplyingCachedIdentity';Write-TemplateStageManifest $path $journal;Write-FlowStatus 'Applying cached LDPlayer 0 identifiers; preserving the current SD card...' -Key InstanceRestoration -Emulator
         $plan=New-LauncherCachedRestorationPlan $Config $id $cache (Join-Path $stage 'leidian.vbox') (Join-Path $stage 'leidian.config') $attempt
         $plan.IdentityFiles=@(Set-LauncherCachedIdentity $Config $data $cache $stage ([string]$Config.StopFilePath))
-        $sd=Join-Path $stage 'sdcard.vmdk';[IO.File]::Copy($cache.SdPath,$sd,$true);Flush-ReplacementFile $sd;$sdProof=@($cache.Manifest.Files|Where-Object Name -ceq 'sdcard.vmdk')[0];if(([IO.FileInfo]$sd).Length -ne $sdProof.Length -or (Get-FileHash -LiteralPath $sd).Hash -ine $sdProof.Sha256){throw 'The copied cached SD card did not verify.'}
+        $sd=Join-Path $stage 'sdcard.vmdk';if(-not $preservedSd){throw 'No preserved current SD card is available.'};[IO.File]::Copy($preservedSd.Path,$sd,$true);Flush-ReplacementFile $sd
+        if(([IO.FileInfo]$sd).Length -ne [long]$preservedSd.Length -or (Get-FileHash -LiteralPath $sd).Hash -ine $preservedSd.Hash){throw 'The preserved current SD card did not verify.'}
+        $null=Set-LauncherCachedSdDelta $Config $sd $cache $stage ([string]$Config.StopFilePath)
         Set-TemplateDiskHostUuid $data $plan.DataUuid;Set-TemplateDiskHostUuid $sd $plan.SdUuid;Write-ReplacementTextFile (Join-Path $stage 'leidian.vbox') $plan.VmText $root;Write-ReplacementTextFile (Join-Path $stage 'leidian.config') $plan.ConfigText $root
         try{Test-LauncherNativeRestoredAccounts $Config $data $validationBackup $stage}
         catch [System.Management.Automation.PipelineStoppedException]{throw}
@@ -5288,7 +5707,8 @@ function Invoke-InstanceRestoration {
         }
         Test-LauncherRecoveryIdentity $Config $id $plan $root $targetConfig;Assert-InstanceRestorationClosed $Config $id $journal
         Remove-LauncherSessionRecoveryStage $stage $root;$stage='';Clear-LauncherRestorationPiaRequest $Config $id;$journal.Phase='Completed';$journal.Step='Completed';$journal|Add-Member NoteProperty CompletedUtc ([datetime]::UtcNow.ToString('o')) -Force;Write-TemplateStageManifest $path $journal;Reset-InstanceRestorationRuntime
-        Write-FlowStatus 'Instance restoration verified. Continuing normal startup.' -Key InstanceRestoration -Emulator
+        try{Clear-LauncherPreservedSd $Config $id $journal}catch{Write-FlowStatus 'Restoration completed; the temporary SD-card copy could not be removed yet.' -Key InstanceRestoration -Emulator}
+        Write-FlowStatus $(if($Config.ManualOfflineRestoration){'Instance restoration verified. Emulator remains offline.'}else{'Instance restoration verified. Continuing normal startup.'}) -Key InstanceRestoration -Emulator
     }catch{
         $failure=$_
         if($journal){try{$journal.Phase='Queued';$journal|Add-Member NoteProperty LastError $failure.Exception.Message -Force;Write-TemplateStageManifest $path $journal}catch{}}
@@ -7118,6 +7538,26 @@ public sealed class LauncherStrictAssetPolicy {
   return false;
  }
 
+}
+
+public sealed partial class LauncherOfflineDisk {
+ public LauncherSessionTreeEntry[] DeltaReplacementTree(){
+  uint parent=Child(2,"0");
+  if((U16(Inode(parent),0)&0xf000)!=0x4000)throw new IOException("Invalid shared storage root.");
+  uint number;
+  try{number=Child(parent,"Delta");}catch(FileNotFoundException){return new LauncherSessionTreeEntry[0];}
+  if((U16(Inode(number),0)&0xf000)!=0x4000)throw new IOException("Refusing to replace a redirected or non-directory Delta path.");
+  return TemplateDeltaTree();
+ }
+ public LauncherSessionTreeEntry[] TemplateDeltaTree(){
+  const string root="0/Delta";uint number=ExportResolve(root,0);byte[] node=Inode(number);
+  if((U16(node,0)&0xf000)!=0x4000)throw new IOException("Template shared Delta path is not a directory.");
+  var output=new List<LauncherSessionTreeEntry>();
+  output.Add(new LauncherSessionTreeEntry{Path="",Kind="Directory",Mode=U16(node,0)&0xfff,Uid=U16(node,2)+(long)U16(node,120)*65536,Gid=U16(node,24)+(long)U16(node,122)*65536});
+  SessionTreeWalk(number,"",0,output,new HashSet<uint>(),root,null);
+  if(output.Count>18000)throw new IOException("The template Delta folder exceeds the targeted editor limit.");
+  return output.ToArray();
+ }
 }
 
 '@
@@ -10773,6 +11213,8 @@ function Invoke-LauncherCloseRunningInstances {
 
 function Start-LauncherUiStopAndClose {
     param([switch]$WithoutApps)
+    if($Ui.ManualRestoreTask){throw 'Wait for manual restoration to finish, or cancel it in the Instance restoration tab.'}
+
     if($Ui.RenewTask){throw 'Wait for emulator renewal to finish or cancel it first.'}
 
 
@@ -10790,6 +11232,8 @@ function Start-LauncherUiStopAndClose {
 }
 
 function Confirm-LauncherUiForceClose {
+    if($Ui.ManualRestoreTask){throw 'Wait for manual restoration to finish, or cancel it in the Instance restoration tab.'}
+
     if($Ui.RenewTask){throw 'Wait for emulator renewal to finish or cancel it first.'}
 
     if($Ui.ExportTask -or $Ui.ImportTask){throw 'Wait for app-data export/import to finish or cancel it first.'}
@@ -10877,6 +11321,8 @@ function Get-LauncherWindowLayoutSettings {
 }
 
 function Start-LauncherUiWindowArrangement {
+    if($Ui.ManualRestoreTask){throw 'Wait for manual restoration to finish, or cancel it in the Instance restoration tab.'}
+
     if($Ui.RenewTask){throw 'Wait for emulator renewal to finish or cancel it first.'}
 
     if($Ui.ExportTask -or $Ui.ImportTask){throw 'Wait for app-data export/import to finish or cancel it first.'}
@@ -10941,6 +11387,8 @@ function Clear-LauncherRunState {
 }
 
 function Read-LauncherUiSettings {
+    if($Ui.ManualRestoreTask){throw 'Wait for manual restoration to finish, or cancel it in the Instance restoration tab.'}
+
     $values=Read-LauncherUiConfig $Ui.ConfigPath
     if($Ui.UsePlaceId){$Ui.UsePlaceId.Checked=([string]$values.AllEmulatorsUsePlaceId -eq '1')};if($Ui.PlaceId){$Ui.PlaceId.Text=[string]$values.AllEmulatorsPlaceId}
     if($Ui.InstancesPerRow){$columns=10;if(-not [int]::TryParse([string]$values.InstancesPerRow,[ref]$columns) -or $columns -lt 1 -or $columns -gt 50){throw 'Instances per row must be a whole number from 1 to 50.'};$Ui.LoadingWindowColumns=$true;try{$Ui.InstancesPerRow.Value=$columns}finally{$Ui.LoadingWindowColumns=$false}}
@@ -11099,6 +11547,8 @@ function Update-LauncherUiInputSizes {
 }
 
 function Save-LauncherUiSettings {
+    if($Ui.ManualRestoreTask){throw 'Wait for manual restoration to finish, or cancel it in the Instance restoration tab.'}
+
     if($Ui.RenewTask){throw 'Wait for emulator renewal to finish or cancel it first.'}
 
     if(Test-LauncherRunning $Ui.Directory){throw 'Stop the tool before changing settings.'}
@@ -11527,6 +11977,8 @@ function Invoke-LauncherGeneralReset {
 }
 
 function Confirm-LauncherUiReset {
+    if($Ui.ManualRestoreTask){throw 'Wait for manual restoration to finish, or cancel it in the Instance restoration tab.'}
+
     if($Ui.RenewTask){throw 'Wait for emulator renewal to finish or cancel it first.'}
 
     if($Ui.AccountFormTask){throw 'Wait for account form filling to finish or cancel it first.'}
@@ -11612,6 +12064,8 @@ function New-LauncherWorkerStartInfo {
 
 function Start-LauncherUiRun {
     param([ValidateSet('Run','Reset')][string]$Operation='Run')
+    if($Ui.ManualRestoreTask){throw 'Wait for manual restoration to finish, or cancel it in the Instance restoration tab.'}
+
     if($Ui.RenewTask){throw 'Wait for emulator renewal to finish or cancel it first.'}
 
     if($Ui.AccountFormTask){throw 'Wait for account form filling to finish or cancel it first.'}
@@ -11659,6 +12113,7 @@ function Start-LauncherUiRun {
 
 function Stop-LauncherUiRun {
     param([switch]$AutomationOnly)
+    if($Ui.ManualRestoreTask){Stop-LauncherUiManualRestoration;return}
     if(-not $AutomationOnly -and $Ui.CloseInstances -and ($Ui.ForceClosePending -or $Ui.ForceCloseTask)){
         if($Ui.ForceCloseTask){
             if(-not $Ui.CloseCancelRequested){[IO.File]::WriteAllText($Ui.CloseCancelPath,'stop');$Ui.CloseCancelRequested=$true;Add-LauncherUiLog "Cancelling Stop and close. Waiting for the current safe step; remaining instances will stay open...`r`n"}
@@ -11717,6 +12172,8 @@ function Update-LauncherUiWorkerStatus {
 }
 
 function Update-LauncherUi {
+    Complete-LauncherUiManualRestoration
+    if($Ui.ManualRestoreTask){Update-LauncherManualRestorationControls;return}
     Complete-LauncherUiRenewal
     if($Ui.RenewTask){return}
     Complete-LauncherUiAccountForm
@@ -11806,6 +12263,7 @@ function Update-LauncherUi {
     Set-LauncherUiProperty $Ui.PiaCaptureCurrent Enabled ([bool](-not $busy -and -not $forceBusy -and -not $Ui.AccountFormTask -and -not $Ui.ExportTask -and -not $Ui.ImportTask))
 
     Set-LauncherUiProperty $Ui.Renew Enabled ([bool](-not $busy -and -not $forceBusy -and -not $Ui.AccountFormTask -and -not $Ui.ExportTask -and -not $Ui.ImportTask -and -not $Ui.ArrangeTask))
+    Set-LauncherUiProperty $Ui.ReplaceDelta Enabled $Ui.Renew.Enabled
 }
 
 function Initialize-LauncherDarkControls {
@@ -12030,6 +12488,7 @@ function Show-LauncherUi {
     $form.Add_Shown({Update-LauncherUiInputSizes;Update-LauncherUiToolbarHeight});$form.Add_Resize({Update-LauncherUiInputSizes;Update-LauncherUiToolbarHeight})
     $form.Add_FormClosing({
         param($sender,$event)
+        if($Ui.ManualRestoreTask){$event.Cancel=$true;Stop-LauncherUiManualRestoration;return}
         if($Ui.RenewTask){$event.Cancel=$true;[IO.File]::WriteAllText($Ui.RenewTask.StopPath,'stop');return}
         if($Ui.ImportTask){$event.Cancel=$true;[IO.File]::WriteAllText($Ui.ImportTask.StopPath,'stop');return}
         if($Ui.ExportTask){$event.Cancel=$true;[IO.File]::WriteAllText($Ui.ExportTask.StopPath,'stop');Add-LauncherUiLog 'Cancelling app-data export. Close the launcher after it finishes.';return}
@@ -12040,6 +12499,7 @@ function Show-LauncherUi {
             if(-not $Ui.CloseWhenStopped -and [Windows.Forms.MessageBox]::Show($(if($Ui.Operation -eq 'Reset'){'Stop the reset after the current disk operation finishes, then close? An incomplete reset must be run again before Start tool.'}else{'Stop the tool before closing? Your emulators and apps will stay open.'}),'Close launcher',[Windows.Forms.MessageBoxButtons]::YesNo,[Windows.Forms.MessageBoxIcon]::Question) -eq [Windows.Forms.DialogResult]::Yes){$Ui.CloseWhenStopped=$true;Stop-LauncherUiRun}
         }
     })
+    Initialize-LauncherManualRestorationTab
     $timer=New-Object Windows.Forms.Timer;$Ui.Timer=$timer;$timer.Interval=1000
     $timer.Add_Tick({try{Update-LauncherUi}catch{Add-LauncherUiLog ('UI refresh: '+$_.Exception.Message+"`r`n")}})
     try {
@@ -12047,6 +12507,7 @@ function Show-LauncherUi {
         Read-LauncherUiSettings;Read-LauncherUiAccounts;Update-LauncherUi;$timer.Start()
         $null=$form.ShowDialog()
     }finally{
+        if($Ui.ManualRestoreRefreshTask){$Ui.ManualRestoreRefreshTask.Worker.Stop();$Ui.ManualRestoreRefreshTask.Worker.Dispose();$Ui.ManualRestoreRefreshTask=$null}
         Close-LauncherUiAccountForm
         if($Ui.ResetCount){$Ui.ResetCount.Dispose()};if($Ui.BatchInventoryTask){$Ui.BatchInventoryTask.Worker.Stop();$Ui.BatchInventoryTask.Worker.Dispose();$Ui.BatchInventoryTask=$null};$timer.Stop();$timer.Dispose();if($Ui.CloseEmulatorsTip){$Ui.CloseEmulatorsTip.Dispose()};if($Ui.ArrangeTip){$Ui.ArrangeTip.Dispose()};if($Ui.EndpointTip){$Ui.EndpointTip.Dispose()};$form.Dispose()
         if($Ui.ArrangeTask){$Ui.ArrangeTask.Worker.Stop();$Ui.ArrangeTask.Worker.Dispose()}
