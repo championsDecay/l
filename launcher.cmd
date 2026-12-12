@@ -699,7 +699,29 @@ function Invoke-LauncherLicenseBatch {
     if(@(Get-AllLauncherPendingInstanceRestorations $Settings).Count){throw 'Finish pending instance restorations first.'}
     if(-not $Ids.Count -or ($Ids -join ',') -cne ((Get-LauncherLicenseTargets $Settings) -join ',')){throw 'The emulator list changed. Review the targets again.'}
     Assert-AllBackupEmulatorsClosed $Settings
-    $cache=Initialize-LauncherIdentityCache $Settings -PassThru
+    # Each confirmed batch gets one independent Delta snapshot from the template SD.
+    $vms=Join-Path $Settings.LdPlayerInstallPath 'vms'
+    $source=Join-Path $vms 'leidian0/sdcard.vmdk'
+    Assert-LauncherManagedPath $source $vms
+    $cacheRoot=Join-Path $Settings.RestoreStateDirectory 'license-update'
+    Assert-LauncherManagedPath $cacheRoot $Settings.RestoreStateDirectory
+    $stage=Join-Path $cacheRoot ('.session-recovery-'+[guid]::NewGuid().ToString('N'))
+    try{
+        if([IO.File]::Exists($StopPath)){throw 'Cancelled.'}
+        [IO.Directory]::CreateDirectory($stage)|Out-Null
+        Protect-DiskBackupDirectory $stage
+        Write-Host 'Refreshing Delta from the LDPlayer 0 SD card...'
+        $sourceLock=Lock-LauncherBackupSource $source
+        try{$entries=@(Save-LauncherDeltaCache $source $stage $StopPath)}finally{$sourceLock.Dispose()}
+        # Only the two licenses and parent metadata are needed by the targeted editor.
+        $paths=@('','Internals','Internals/Cache')+@(Get-LauncherDeltaLicensePaths)
+        $cache=@{Directory=$stage;DeltaEntries=@($entries|Where-Object{$paths -ccontains $_.Path})}
+        $null=Get-LauncherCachedDelta $cache $stage $StopPath
+        return Invoke-LauncherLicenseTargets $Settings $Ids $StopPath $cache
+    }finally{Remove-LauncherSessionRecoveryStage $stage $cacheRoot}
+}
+function Invoke-LauncherLicenseTargets {
+    param($Settings,[int[]]$Ids,[string]$StopPath,$Cache)
     foreach($id in $Ids){
         $InstanceIndex=$id
         $root=Join-Path $Settings.LdPlayerInstallPath "vms/leidian$id"
@@ -767,7 +789,7 @@ function Start-LauncherUiRenewal {
         Assert-AllBackupEmulatorsClosed $settings
         $targets=@(Get-LauncherLicenseTargets $settings)
         if(-not $targets.Count){throw 'No non-excluded emulator is available.'}
-        $message="Update the Delta license on LDPlayer $($targets -join ', ')?`r`n`r`nThis copies license and .license from the LDPlayer 0 cache to /sdcard/Delta/Internals/Cache, creating missing folders and overwriting existing license files. Other files stay unchanged. Keep all emulators closed. Cancelling keeps completed updates."
+        $message="Update the Delta license on LDPlayer $($targets -join ', ')?`r`n`r`nThis refreshes Delta from LDPlayer 0, then copies only license and .license to /sdcard/Delta/Internals/Cache, creating missing folders and overwriting existing license files. Other files stay unchanged. Keep all emulators closed. Cancelling keeps completed updates."
         if([Windows.Forms.MessageBox]::Show($Ui.Form,$message,'Update license','YesNo','Warning','Button2') -ne [Windows.Forms.DialogResult]::Yes){return}
     }else{
     Assert-LauncherRenewalClosed $settings
@@ -791,7 +813,7 @@ function Start-LauncherUiRenewal {
         if($Ui.Tabs){$Ui.Tabs.SelectedTab=$Ui.LogTab}
         if($UpdateLicense){
             Set-LauncherUiProperty $Ui.Status Text 'Updating licenses - keep all instances closed'
-            Add-LauncherUiLog "Updating license files from the LDPlayer 0 cache...`r`n"
+            Add-LauncherUiLog "Starting license update from LDPlayer 0...`r`n"
             return
         }
         Set-LauncherUiProperty $Ui.Status Text 'Renewing emulators - keep all instances closed'
