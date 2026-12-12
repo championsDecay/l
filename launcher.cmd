@@ -2821,7 +2821,7 @@ function New-LauncherResetDialog {
     $summary=[Windows.Forms.Label]::new();$summary.AutoSize=$true;$summary.Dock='Fill';$layout.Controls.Add($summary,0,2)
     $input.Add_ValueChanged({param($sender,$event)$sender.Tag.Text=('Create '+[int]$sender.Value+' new emulators; '+(1+[int]$sender.Value)+' total including LDPlayer 0.')})
     $input.Tag=$summary;$summary.Text=('Create '+[int]$input.Value+' new emulators; '+(1+[int]$input.Value)+' total including LDPlayer 0.')
-    $warning=[Windows.Forms.Label]::new();$warning.Dock='Fill';$warning.Text="Only LDPlayer 0 may exist. It will be kept and closed before copying; no existing emulator is deleted.`r`n`r`nReset clears saved backups, app data, account metadata, excluded IDs, the PIA group cache and all recovery/loading queues.`r`n`r`nNew copies use native new-instance and direct template-file copying."
+    $warning=[Windows.Forms.Label]::new();$warning.Dock='Fill';$warning.Text="Only LDPlayer 0 may exist. Reset keeps it and closes it before copying.`r`n`r`nBefore disk validation, reset clears launcher caches except offline-tools and resets excluded IDs to 0, even if copying fails.`r`n`r`nAfter validation, reset clears saved backups, app data, account metadata and recovery/loading queues."
     $warning.MaximumSize=[Drawing.Size]::new(540,0);$layout.Controls.Add($warning,0,3)
     $buttons=[Windows.Forms.FlowLayoutPanel]::new();$buttons.Dock='Fill';$buttons.FlowDirection='RightToLeft'
     $cancel=[Windows.Forms.Button]::new();$cancel.Text='Cancel';$cancel.Size=[Drawing.Size]::new(95,32);$cancel.DialogResult=[Windows.Forms.DialogResult]::Cancel;$buttons.Controls.Add($cancel)
@@ -11971,6 +11971,34 @@ function Assert-LauncherResetOnlyTemplate {
     return $inventory
 }
 
+function Clear-LauncherResetCaches {
+    param($Settings)
+    $directory=Get-LauncherConfigRoot $Settings.ConfigFilePath
+    $restore=Join-Path $directory 'restore'
+    Assert-LauncherManagedPath $restore $directory
+    # Only disposable launcher caches belong here. Keep backups and journals until validation succeeds.
+    Remove-LauncherQueueItem (Get-LauncherPiaCachePath $Settings) $directory
+    if([IO.Directory]::Exists($restore)){
+        $roots=@($restore)
+        foreach($folder in Get-ChildItem -LiteralPath $restore -Force -Directory){
+            if($folder.Name -match '^[a-f0-9]{24}$'){
+                Assert-LauncherManagedPath $folder.FullName $restore
+                $roots+=$folder.FullName
+            }elseif($folder.Name -match '^renewal-[a-f0-9]{32}$'){
+                Remove-LauncherQueueItem (Join-Path $folder.FullName 'template') $restore
+            }
+        }
+        foreach($root in $roots){
+            foreach($item in Get-ChildItem -LiteralPath $root -Force){
+                if($item.Name -in @('template0-cache','license-update') -or $item.Name -match '^offline-read-[a-f0-9]{32}$|^template-accounts-[0-9]+[.]json$'){
+                    Remove-LauncherQueueItem $item.FullName $restore
+                }
+            }
+        }
+    }
+    $Settings.LauncherIdentityCacheToken=''
+    Write-Host 'Cleared launcher caches. Kept offline-tools.'
+}
 function Invoke-LauncherGeneralReset {
     $mutex=New-Object Threading.Mutex $false,$Config.ResetMutexName;$held=$false
     $replacementMutex=New-Object Threading.Mutex $false,($Config.RestoreMutexName+'-NewInstance');$replacementHeld=$false;$sourceLocks=$null
@@ -11993,6 +12021,11 @@ function Invoke-LauncherGeneralReset {
         $template=Get-LauncherResetTemplateFiles
         $sourceLocks=New-Object 'System.Collections.Generic.List[object]'
         foreach($path in $template.Files){$sourceLocks.Add([IO.File]::Open($path,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read))}
+        Assert-LauncherResetContinue
+        Clear-LauncherResetCaches $Config
+        Set-LauncherConfigValues $Config.ConfigFilePath @{ExcludedLdPlayerIds='0'} -Automatic
+        $Config.ExcludedLdPlayerIds=@(0)
+        Write-Host 'Reset excluded emulator IDs to 0. Only LDPlayer 0 is excluded.'
         Test-LauncherResetBackup
         Assert-LauncherResetContinue
         Write-TemplateStageManifest $Config.ResetPendingPath @{Version=2;Mode='CopiesFromExisting0';Count=$Config.ResetInstanceCount;StartedUtc=[datetime]::UtcNow.ToString('o')}
@@ -12010,7 +12043,7 @@ function Invoke-LauncherGeneralReset {
         }
         Assert-LauncherResetContinue;$inventory=Assert-LauncherResetClosed
         if((($inventory.Keys|Sort-Object) -join ',') -cne ((0..$Config.ResetInstanceCount) -join ',')){throw 'The final instance IDs do not match the requested copies.'}
-        Set-LauncherConfigValues $Config.ConfigFilePath @{ExcludedLdPlayerIds='0';RecoveryTemplateId='0';ResetInstanceCount=[string]$Config.ResetInstanceCount} -Automatic
+        Set-LauncherConfigValues $Config.ConfigFilePath @{RecoveryTemplateId='0';ResetInstanceCount=[string]$Config.ResetInstanceCount} -Automatic
         [IO.File]::Delete($Config.ResetPendingPath)
         Write-Host "RESET COMPLETE: created $($Config.ResetInstanceCount) new copies, IDs: $range. Template 0 was kept; saved app data and queues were cleared. All instances are closed."
     }finally{
