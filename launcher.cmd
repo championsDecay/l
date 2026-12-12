@@ -117,7 +117,7 @@ function Invoke-LauncherManualRestoration {
         if(-not $journal -or $journal.Phase -ceq 'Completed' -or ((@($journal.Rows|ForEach-Object{[int]$_.Id}|Sort-Object) -join ',') -cne ($Ids -join ','))){$journal=ConvertFrom-Json (@{Version=1;Kind='ManualInstanceRestoration';Token=[guid]::NewGuid().ToString('N');Phase='Working';Rows=@($Ids|ForEach-Object{@{Id=$_;Phase='Pending';Error=''}})}|ConvertTo-Json -Depth 8)}
         [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($state))|Out-Null;Protect-DiskBackupDirectory ([IO.Path]::GetDirectoryName($state))
         $journal.Phase='Working';Write-TemplateStageManifest $state $journal
-        Write-Host 'Caching LDPlayer 0 identifiers and Delta folder for offline restoration...'
+    Write-Host 'Checking the LDPlayer 0 cache for offline restoration...'
         Initialize-LauncherIdentityCache $Config
         foreach($row in @($journal.Rows)){
             $id=[int]$row.Id;if($row.Phase -ceq 'Completed'){continue}
@@ -659,7 +659,7 @@ function Invoke-LauncherRenewalOne {
         Write-Host "LDPlayer $id : copying a fresh LDPlayer 0 template..."
         Assert-LauncherRenewalContinue $Settings $StopPath;Copy-LauncherRenewalDisk (Join-Path $Template.Directory 'data.vmdk') (Join-Path $stage 'data.vmdk')
         Copy-LauncherRenewalDisk (Join-Path $source 'current-sdcard.vmdk') (Join-Path $stage 'sdcard.vmdk')
-        $null=Set-LauncherCachedSdDelta $Settings (Join-Path $stage 'sdcard.vmdk') $Template $stage $StopPath
+        $null=Set-LauncherCachedSdDelta $Settings (Join-Path $stage 'sdcard.vmdk') $Template.IdentityCache $stage $StopPath
         $plan=New-LauncherCachedRestorationPlan $Settings $id $Template '' '' $attempt
         $plan.IdentityFiles=$Template.Proofs
         $proof=Invoke-LauncherRenewalAppData $Settings (Join-Path $stage 'data.vmdk') $saved $source $Template $stage $StopPath
@@ -698,8 +698,8 @@ function Invoke-LauncherDeltaBatch {
     Assert-LauncherRenewalFinished $Settings
     if(@(Get-AllLauncherPendingInstanceRestorations $Settings).Count){throw 'Finish pending instance restorations first.'}
     if(-not $Ids.Count -or ($Ids -join ',') -cne ((Get-LauncherDeltaTargets $Settings) -join ',')){throw 'The emulator list changed. Review the targets again.'}
-    $cache=Get-LauncherIdentityCache $Settings -Verify
-    if($cache.Manifest.Version -ne 2){throw 'Start the tool to cache the full Delta folder first.'}
+    Assert-AllBackupEmulatorsClosed $Settings
+    $cache=Initialize-LauncherIdentityCache $Settings -PassThru
     foreach($id in $Ids){
         $InstanceIndex=$id
         $root=Join-Path $Settings.LdPlayerInstallPath "vms/leidian$id"
@@ -906,17 +906,17 @@ function Clear-LauncherRenewalState {
     if($journal){Remove-LauncherRenewalDirectory (Join-Path ([IO.Path]::GetDirectoryName($state)) ('renewal-'+$journal.Token)) ([IO.Path]::GetDirectoryName($state));[IO.File]::Delete($state)}
 }
 function Initialize-LauncherRenewalTemplate {
-    param($Settings,[string]$Directory,[string]$StopPath,[string]$Token)
+    param($Settings,[string]$Directory,[string]$StopPath,[string]$Token,$IdentityCache)
     $target=Join-Path $Directory 'template';$manifest=Join-Path $target 'template.json';$source=Get-LauncherTemplateFiles $Settings;$stamps=Get-LauncherRenewalTemplateStamps $source
     if([IO.File]::Exists($manifest)){
         $saved=ConvertFrom-Json ([IO.File]::ReadAllText($manifest));if($saved.Token -cne $Token -or $saved.State -cne 'Ready'){throw 'The pinned renewal template is invalid.'}
-        $reusable=([bool]$saved.SourceStamps -and [bool]$saved.DeltaEntries)
+        $reusable=([bool]$saved.SourceStamps -and  $saved.CacheToken -ceq $IdentityCache.Token)
         foreach($name in @('data.vmdk','template.config','template.vbox')){
             if(-not [IO.File]::Exists((Join-Path $target $name)) -or ([IO.FileInfo](Join-Path $target $name)).Length -ne $saved.Lengths.$name){$reusable=$false}
             foreach($key in @('Length','Ticks','Proof')){if([string]$saved.SourceStamps.$name.$key -cne [string]$stamps[$name][$key]){$reusable=$false}}
         }
         foreach($name in @('sdcard.vmdk')){foreach($key in @('Length','Ticks','Proof')){if([string]$saved.SourceStamps.$name.$key -cne [string]$stamps[$name][$key]){$reusable=$false}}}
-        if($reusable){return @{Directory=$target;Token=$Token;Proofs=@($saved.Proofs);DeltaEntries=@($saved.DeltaEntries)}}
+        if($reusable){return @{Directory=$target;Token=$Token;Proofs=@($saved.Proofs);IdentityCache=$IdentityCache}}
     }
     Remove-LauncherRenewalDirectory $target $Directory
     $stage=Join-Path $Directory ('.session-recovery-'+[guid]::NewGuid().ToString('N'));[IO.Directory]::CreateDirectory($stage)|Out-Null
@@ -926,16 +926,16 @@ function Initialize-LauncherRenewalTemplate {
         Assert-LauncherRenewalContinue $Settings $StopPath
         $stamps=Get-LauncherRenewalTemplateStamps $source
         Copy-LauncherRenewalDisk (Join-Path $source.VmDirectory 'data.vmdk') (Join-Path $stage 'data.vmdk')
-        $delta=@(Save-LauncherDeltaCache (Join-Path $source.VmDirectory 'sdcard.vmdk') $stage $StopPath)
-        [IO.File]::Copy($source.ConfigFile,(Join-Path $stage 'template.config'));[IO.File]::Copy($source.VmFile,(Join-Path $stage 'template.vbox'))
+        # Delta is read from the verified shared cache. Keep a private copy of the configuration beside the renewal disk.
+        foreach($name in @('template.config','template.vbox')){[IO.File]::Copy((Join-Path $IdentityCache.Directory $name),(Join-Path $stage $name))}
         $null=Repair-LauncherRestoredJournal $Settings (Join-Path $stage 'data.vmdk') $stage $StopPath
         $null=New-LauncherCachedRestorationPlan $Settings 1 @{Directory=$stage;Token=$Token} '' '' ([guid]::NewGuid().ToString('N'))
         Assert-LauncherRenewalTemplateApps $Settings (Join-Path $stage 'data.vmdk')
         $proofs=@(Get-LauncherTemplateAndroidIdentityFiles @{VmDirectory=$stage} -ClonePackages $Settings.GamePackages)
         $lengths=@{};foreach($name in @('data.vmdk','template.config','template.vbox')){$lengths[$name]=([IO.FileInfo](Join-Path $stage $name)).Length}
-        Write-TemplateStageManifest (Join-Path $stage 'template.json') @{Token=$Token;State='Ready';Lengths=$lengths;Proofs=$proofs;SourceStamps=$stamps;DeltaEntries=$delta}
+        Write-TemplateStageManifest (Join-Path $stage 'template.json') @{Token=$Token;State='Ready';Lengths=$lengths;Proofs=$proofs;SourceStamps=$stamps;CacheToken=$IdentityCache.Token}
         Assert-LauncherRenewalContinue $Settings $StopPath;[IO.Directory]::Move($stage,$target)
-        return @{Directory=$target;Token=$Token;Proofs=$proofs;DeltaEntries=$delta}
+        return @{Directory=$target;Token=$Token;Proofs=$proofs;IdentityCache=$IdentityCache}
     }finally{foreach($handle in $locks){$handle.Dispose()};if([IO.Directory]::Exists($stage)){Remove-LauncherRenewalDirectory $stage $Directory}}
 }
 function Test-LauncherRenewalAppData {
@@ -1029,10 +1029,11 @@ function Invoke-LauncherRenewal {
         if($DeltaOnly){return Invoke-LauncherDeltaBatch $Settings $DeltaTargets $StopPath}
         Assert-LauncherRenewalContinue $Settings $StopPath;$inventory=Get-BootInventory $Settings
         if(-not $inventory.ContainsKey(0)){throw 'LDPlayer 0 must exist as the renewal template.'}
-        $journal=Read-LauncherRenewal $Settings
+        $identityCache=$null;$journal=Read-LauncherRenewal $Settings
         if(-not $journal -or $journal.Phase -ceq 'Completed'){
             $ids=@($inventory.Keys|Where-Object{[int]$_ -gt 0 -and $Settings.ExcludedLdPlayerIds -notcontains [int]$_}|ForEach-Object{[int]$_}|Sort-Object -Unique)
             if(-not $ids.Count){throw 'No non-excluded emulator is available to renew.'}
+            $identityCache=Initialize-LauncherIdentityCache $Settings -PassThru
             $journal=ConvertFrom-Json (ConvertTo-Json -Depth 8 @{Version=1;Kind='EmulatorRenewal';Token=[guid]::NewGuid().ToString('N');InstallPath=[IO.Path]::GetFullPath($Settings.LdPlayerInstallPath);Phase='Working';Rows=@($ids|ForEach-Object{@{Id=$_;Phase='Pending'}})})
             [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($state))|Out-Null;Write-TemplateStageManifest $state $journal
         }
@@ -1043,7 +1044,8 @@ function Invoke-LauncherRenewal {
         if(-not @($journal.Rows|Where-Object Phase -CNE 'Completed').Count){Remove-LauncherRenewalDirectory $work ([IO.Path]::GetDirectoryName($state));$journal.Phase='Completed';Write-TemplateStageManifest $state $journal;return @{Count=@($journal.Rows).Count}}
         $template=$null
         if(@($journal.Rows|Where-Object{$_.Phase -notin @('Verified','Completed')}).Count){
-            $template=Initialize-LauncherRenewalTemplate $Settings $work $StopPath $journal.Token
+            if(-not $identityCache){$identityCache=Initialize-LauncherIdentityCache $Settings -PassThru}
+            $template=Initialize-LauncherRenewalTemplate $Settings $work $StopPath $journal.Token $identityCache
             foreach($name in @('data.vmdk','template.config','template.vbox','template.json')){$locks.Add([IO.File]::Open((Join-Path $template.Directory $name),'Open','Read','Read'))}
         }
         foreach($row in @($journal.Rows)){Invoke-LauncherRenewalOne $Settings $journal $row $template $work $state $StopPath}
@@ -1705,7 +1707,51 @@ function Test-LauncherFilesystemRecoveryNeeded {
     if($State.Count -ne 4){throw 'Filesystem recovery metadata is incomplete.'}
     return (($State[0] -band 1) -eq 0 -or ($State[0] -band 2) -ne 0 -or ($State[1] -band 4) -ne 0 -or $State[2] -ne 0 -or ($State[3] -band 65536) -ne 0)
 }
+function Get-LauncherCompleteIdentityCache {
+    param($Settings,[string]$Token)
+    $root=Get-LauncherIdentityCacheRoot $Settings
+    $current=$null
+    if(-not $Token){
+        $pointer=Join-Path $root 'current.json'
+        Assert-LauncherManagedPath $pointer $root
+        if(-not [IO.File]::Exists($pointer)){throw 'No current template cache.'}
+        $current=ConvertFrom-Json ([IO.File]::ReadAllText($pointer))
+        $Token=[string]$current.Token
+        if($current.Version -ne 1 -or $Token -cnotmatch '^[a-f0-9]{32}$'){throw 'Invalid template cache pointer.'}
+    }
+    $cache=Get-LauncherIdentityCache $Settings $Token -Verify
+    $manifest=$cache.Manifest
+    if($manifest.Version -ne 2 -or -not $manifest.SourceDataUuid -or -not $manifest.SourceSdUuid -or $null -eq $manifest.Owners -or $null -eq $manifest.IdentityFiles){throw 'Incomplete template cache metadata.'}
+    if($current.ManifestHash -and (Get-FileHash -LiteralPath (Join-Path $cache.Directory 'cache.json')).Hash -ine $current.ManifestHash){throw 'Template cache manifest changed.'}
+    if($null -ne $manifest.GamePackages){
+        foreach($package in $Settings.GamePackages){if($manifest.GamePackages -notcontains $package){throw 'The template cache is missing a configured game package.'}}
+    }
+    $files=@{}
+    foreach($file in $manifest.Files){$files[$file.Name]=$file}
+    foreach($entry in @($manifest.IdentityFiles)+@($manifest.DeltaEntries)){
+        if($entry.Kind -and $entry.Kind -cne 'File'){continue}
+        $file=$files[[string]$entry.Name]
+        if(-not $file -or $file.Sha256 -ine $entry.Hash -or $file.Length -ne $entry.Length){throw 'Template cache file mapping is incomplete.'}
+        $files.Remove([string]$entry.Name)
+    }
+    if($files.Count -ne 2 -or -not $files['template.config'] -or -not $files['template.vbox']){throw 'Template cache contains unmapped files.'}
+    $null=Get-LauncherCachedDelta $cache '' ([string]$Settings.StopFilePath)
+    return $cache
+}
 function Initialize-LauncherIdentityCache {
+    param($Settings,[switch]$PassThru)
+    try{
+        $cache=Get-LauncherCompleteIdentityCache $Settings
+        Write-Host 'Reusing the verified LDPlayer 0 cache.'
+    }catch{
+        Write-Host ('Building the full LDPlayer 0 cache. '+$_.Exception.GetBaseException().Message)
+        New-LauncherIdentityCache $Settings
+        $cache=Get-LauncherIdentityCache $Settings $Settings.LauncherIdentityCacheToken
+    }
+    $Settings.LauncherIdentityCacheToken=$cache.Token
+    if($PassThru){return $cache}
+}
+function New-LauncherIdentityCache {
     param($Settings)
     $inventory=Get-BootInventory $Settings;$zero=$inventory[0]
     if(-not $zero -or $zero.ProcessId -gt 0 -or $zero.AndroidStarted -or $zero.UiProcessId -gt 0 -or $zero.VmProcessId -gt 0 -or @(Get-InstanceRestorationHostProcesses $Settings 0 @() $inventory).Count){throw 'Close LDPlayer 0 and its background processes before caching its identifiers and Delta folder.'}
@@ -1720,8 +1766,11 @@ function Initialize-LauncherIdentityCache {
         foreach($package in $Settings.GamePackages){try{$owner=$disk.ImportOwners($package);$owners[$package]=@{Uid=$owner[0];Gid=$owner[1]}}catch{}}
         foreach($path in (@('system/users/0/settings_secure.xml','system/users/0/settings_ssaid.xml')+@($Settings.GamePackages|ForEach-Object{'data/'+$_+'/files/cloneSettings.json'}))){$bytes=$disk.TryRead($path);if($null -eq $bytes){continue};$name='identity-'+($index++)+'.bin';[IO.File]::WriteAllBytes((Join-Path $directory $name),$bytes);$identities.Add(@{Path=$path;Name=$name;Length=$bytes.LongLength;Hash=[LauncherSessionFiles]::Hash($bytes)})}
         $disk.Dispose();$disk=$null;$files=@(Get-ChildItem -LiteralPath $directory -File|ForEach-Object{@{Name=$_.Name;Length=$_.Length;Sha256=(Get-FileHash -LiteralPath $_.FullName).Hash}})
-        Write-TemplateStageManifest (Join-Path $directory 'cache.json') @{Version=2;Kind='TemplateIdentityCache';State='Ready';Token=$token;CreatedUtc=[datetime]::UtcNow.ToString('o');Files=$files;IdentityFiles=$identities.ToArray();DeltaEntries=$delta;Owners=$owners;SourceDataUuid=(Get-TemplateDiskDescriptor (Join-Path $template.VmDirectory 'data.vmdk')).Uuid;SourceSdUuid=(Get-TemplateDiskDescriptor (Join-Path $template.VmDirectory 'sdcard.vmdk')).Uuid}
-        $null=Get-LauncherIdentityCache $Settings $token -Verify;Write-TemplateStageManifest (Join-Path $root 'current.json') @{Version=1;Token=$token};$Settings.LauncherIdentityCacheToken=$token
+        Write-TemplateStageManifest (Join-Path $directory 'cache.json') @{Version=2;GamePackages=@($Settings.GamePackages);Kind='TemplateIdentityCache';State='Ready';Token=$token;CreatedUtc=[datetime]::UtcNow.ToString('o');Files=$files;IdentityFiles=$identities.ToArray();DeltaEntries=$delta;Owners=$owners;SourceDataUuid=(Get-TemplateDiskDescriptor (Join-Path $template.VmDirectory 'data.vmdk')).Uuid;SourceSdUuid=(Get-TemplateDiskDescriptor (Join-Path $template.VmDirectory 'sdcard.vmdk')).Uuid}
+        $null=Get-LauncherCompleteIdentityCache $Settings $token
+        $manifestHash=(Get-FileHash -LiteralPath (Join-Path $directory 'cache.json')).Hash
+        Write-TemplateStageManifest (Join-Path $root 'current.json') @{Version=1;Token=$token;ManifestHash=$manifestHash}
+        $Settings.LauncherIdentityCacheToken=$token
         $keep=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal);$null=$keep.Add($token)
         $state=(Get-LauncherRecoveryPaths $Settings).State;if([IO.Directory]::Exists($state)){foreach($pending in Get-ChildItem -LiteralPath $state -File -Filter 'instance-restoration-*.json'){try{$record=ConvertFrom-Json ([IO.File]::ReadAllText($pending.FullName));if($record.Phase -cne 'Completed' -and $record.CacheToken -cmatch '^[a-f0-9]{32}$'){$null=$keep.Add([string]$record.CacheToken)}}catch{throw 'A recovery record is unreadable. Template cache cleanup was stopped.'}}}
         foreach($old in Get-ChildItem -LiteralPath $root -Directory){if($old.Name -cmatch '^g-([a-f0-9]{32})$' -and -not $keep.Contains($Matches[1])){Assert-LauncherManagedPath $old.FullName $root;[IO.Directory]::Delete($old.FullName,$true)}}
