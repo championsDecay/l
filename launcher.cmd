@@ -151,7 +151,7 @@ function Start-LauncherUiManualRestoration {
     try{
         $null=$worker.AddScript('param($Definitions,$Settings,$Ids,$StopPath);$ErrorActionPreference="Stop";. ([scriptblock]::Create($Definitions));Invoke-LauncherManualRestoration $Settings $Ids $StopPath').AddArgument($definitions).AddArgument($settings).AddArgument($ids).AddArgument($stop)
         $Ui.ManualRestoreTask=@{Worker=$worker;Handle=$worker.BeginInvoke();StopPath=$stop;InfoRead=0;StatePath=(Get-LauncherManualRestorePath $settings)}
-        foreach($key in @('Start','Stop','Save','Reload','Reset','Renew','UpdateLicense','SkipRepair','ExportData','ImportData','AccountForm','Arrange','InstancesPerRow','ServerGroup','PiaGroup','PiaRefresh','PiaCaptureCurrent','LaunchMode','ForceClose','StopClose','CloseEmulators','JoinMode','PlaceId')){Set-LauncherUiProperty $Ui[$key] Enabled $false}
+        foreach($key in @('Start','Stop','Save','Reload','Reset','Renew','UpdateLicense','UpdateAutoexec','SkipRepair','ExportData','ImportData','AccountForm','Arrange','InstancesPerRow','ServerGroup','PiaGroup','PiaRefresh','PiaCaptureCurrent','LaunchMode','ForceClose','StopClose','CloseEmulators','JoinMode','PlaceId')){Set-LauncherUiProperty $Ui[$key] Enabled $false}
         foreach($key in @('Settings','ServerLinks','GroupServerLink','EndpointProxy')){Set-LauncherUiProperty $Ui[$key] ReadOnly $true}
         Set-LauncherUiProperty $Ui.Status Text 'Restoring selected instances offline, one at a time'
         Add-LauncherUiLog ('Manual instance restoration requested: '+($ids -join ', ')+".`r`n")
@@ -665,7 +665,7 @@ function Invoke-LauncherRenewalOne {
         Write-Host "LDPlayer $id : copying a fresh LDPlayer 0 template..."
         Assert-LauncherRenewalContinue $Settings $StopPath;Copy-LauncherRenewalDisk (Join-Path $Template.Directory 'data.vmdk') (Join-Path $stage 'data.vmdk')
         Copy-LauncherRenewalDisk (Join-Path $source 'current-sdcard.vmdk') (Join-Path $stage 'sdcard.vmdk')
-        $null=Set-LauncherCachedSdDelta $Settings (Join-Path $stage 'sdcard.vmdk') $Template.IdentityCache $stage $StopPath
+        $null=Set-LauncherLiveSdDelta $Settings (Join-Path $stage 'sdcard.vmdk') $stage $StopPath
         $plan=New-LauncherCachedRestorationPlan $Settings $id $Template '' '' $attempt
         $plan.IdentityFiles=$Template.Proofs
         $proof=Invoke-LauncherRenewalAppData $Settings (Join-Path $stage 'data.vmdk') $saved $source $Template $stage $StopPath
@@ -693,133 +693,186 @@ function Remove-LauncherRenewalDirectory {
     if([IO.Path]::GetFullPath($Path) -ieq [IO.Path]::GetFullPath($Root)){throw 'Refusing to remove the renewal root.'}
     if([IO.Directory]::Exists($Path)){foreach($item in Get-ChildItem -LiteralPath $Path -Recurse -Force){Assert-LauncherManagedPath $item.FullName $Root};[IO.Directory]::Delete($Path,$true)}
 }
-function Get-LauncherLicenseTargets {
+function Get-LauncherDeltaTargets {
     param($Settings)
     $inventory=Get-BootInventory $Settings
     $inventory.Keys | ForEach-Object {[int]$_} | Where-Object {$_ -gt 0 -and $Settings.ExcludedLdPlayerIds -notcontains $_} | Sort-Object -Unique
 }
-function Invoke-LauncherLicenseBatch {
-    param($Settings,[int[]]$Ids,[string]$StopPath)
+function Get-LauncherAutoexecArchiveProof {
+    param($Settings,$Archive,$Work,$StopPath)
+    $result=Invoke-LauncherOfflineTool (Get-LauncherNativeArchiveTool $Settings) @('l','-slt','--',$Archive) $Work $StopPath 120
+    if($result.ExitCode){throw 'Cannot inspect backup contents.'}
+    $proof=[Collections.Generic.List[string]]::new()
+    $seen=@{}
+    foreach($block in (($result.Output -split '(?m)^----------+\r?$',2)[-1] -split '\r?\n\r?\n')){
+        if($block -notmatch '(?m)^Path = ([^\r\n]+)\r?$'){continue}
+        $name=$Matches[1]
+        if($seen.ContainsKey($name) -or $name -match '[\\/:]' -or $name -in @('.','..') -or $block -match '(?m)^(Symbolic Link|Hard Link) = .+'){throw 'Unsupported or duplicate backup entry.'}
+        $seen[$name]=$true
+        if($name -ceq 'sdcard.vmdk'){continue}
+        if($block -notmatch '(?m)^Size = (\d+)\r?$'){throw 'Missing archive entry length.'}
+        $size=$Matches[1]
+        if($block -notmatch '(?m)^CRC = ([a-fA-F0-9]{8})\r?$'){throw 'Missing archive entry checksum.'}
+        $proof.Add("$name|$size|"+$Matches[1])
+    }
+    foreach($name in 'data.vmdk','leidian.config','sdcard.vmdk'){if(-not $seen[$name]){throw "Backup is missing $name."}}
+    return (($proof|Sort-Object) -join "`n")
+}
+function New-LauncherAutoexecArchive {
+    param($Settings,$Backup,$Work,$Source,$StopPath)
+    $tool=Get-LauncherNativeArchiveTool $Settings
+    $archive=Join-Path $Work 'instance.ldbk'
+    $card=Join-Path $Work 'sdcard.vmdk'
+    $proof=Get-LauncherAutoexecArchiveProof $Settings $Backup.ArchivePath $Work $StopPath
+    $result=Invoke-LauncherOfflineTool $tool @('e','-y',('-o'+$Work),'--',$Backup.ArchivePath,'sdcard.vmdk') $Work $StopPath 900
+    if($result.ExitCode -or -not [IO.File]::Exists($card)){throw 'Failed to extract the archived SD card.'}
+    Assert-LauncherManagedPath $card $Work
+    $edit=Set-LauncherLiveSdDelta $Settings $card $Work $StopPath Autoexec $Source
+    if([IO.File]::Exists($StopPath)){throw 'Cancelled.'}
+    [IO.File]::Copy($Backup.ArchivePath,$archive)
+    # Force replacement even if the new disk has the same timestamp and size.
+    $result=Invoke-LauncherOfflineTool $tool @('u','-t7z','-mx=0','-up1q1r2x2y2z2w2','-y','--',$archive,'sdcard.vmdk') $Work $StopPath 900
+    if($result.ExitCode){throw ('Cannot update the staged backup. '+$result.Error.Trim())}
+    $null=Assert-LauncherNativeArchive $Settings $archive $Work $StopPath
+    if((Get-LauncherAutoexecArchiveProof $Settings $archive $Work $StopPath) -cne $proof){throw 'Other archive entries changed. Backup update cancelled.'}
+    $check=Join-Path $Work 'verify'
+    $result=Invoke-LauncherOfflineTool $tool @('e','-y',('-o'+$check),'--',$archive,'sdcard.vmdk') $Work $StopPath 900
+    if($result.ExitCode){throw 'The updated archive cannot be read back.'}
+    $verify=[LauncherOfflineDisk]::new((Join-Path $check 'sdcard.vmdk'))
+    try{
+        if($verify.DeltaTree('Autoexecute').Length -ne $edit.Proofs.Count){throw 'Archived Autoexecute contains unexpected entries.'}
+        $verify.VerifyImported([LauncherImportEntry[]]$edit.Proofs,'shared-delta',0,0,$StopPath)
+    }finally{$verify.Dispose()}
+    Flush-ReplacementFile $archive
+    $Backup.Manifest.ArchiveBytes=([IO.FileInfo]$archive).Length
+    Write-TemplateStageManifest (Join-Path $Work 'manifest.json') $Backup.Manifest
+}
+function Invoke-LauncherDeltaBatch {
+    param($Settings,[int[]]$Ids,[string]$StopPath,[string]$Mode)
     Assert-LauncherResetNotPending (Get-LauncherConfigRoot $Settings.ConfigFilePath)
     Assert-LauncherRenewalFinished $Settings
     if(@(Get-AllLauncherPendingInstanceRestorations $Settings).Count){throw 'Finish pending instance restorations first.'}
-    if(-not $Ids.Count -or ($Ids -join ',') -cne ((Get-LauncherLicenseTargets $Settings) -join ',')){throw 'The emulator list changed. Review the targets again.'}
+    if(-not $Ids.Count -or ($Ids -join ',') -cne ((Get-LauncherDeltaTargets $Settings) -join ',')){throw 'The emulator list changed. Review the targets again.'}
     Assert-AllBackupEmulatorsClosed $Settings
-    # Each confirmed batch gets one independent Delta snapshot from the template SD.
-    $vms=Join-Path $Settings.LdPlayerInstallPath 'vms'
-    $source=Join-Path $vms 'leidian0/sdcard.vmdk'
-    Assert-LauncherManagedPath $source $vms
-    $cacheRoot=Join-Path $Settings.RestoreStateDirectory 'license-update'
-    Assert-LauncherManagedPath $cacheRoot $Settings.RestoreStateDirectory
-    $stage=Join-Path $cacheRoot ('.session-recovery-'+[guid]::NewGuid().ToString('N'))
+    $source=Open-LauncherLiveDelta $Settings
+    $updated=0
     try{
-        if([IO.File]::Exists($StopPath)){throw 'Cancelled.'}
-        [IO.Directory]::CreateDirectory($stage)|Out-Null
-        Protect-DiskBackupDirectory $stage
-        Write-Host 'Refreshing Delta from the LDPlayer 0 SD card...'
-        $sourceLock=Lock-LauncherBackupSource $source
-        try{$entries=@(Save-LauncherDeltaCache $source $stage $StopPath)}finally{$sourceLock.Dispose()}
-        # Only the two licenses and parent metadata are needed by the targeted editor.
-        $paths=@('','Internals','Internals/Cache')+@(Get-LauncherDeltaLicensePaths)
-        $cache=@{Directory=$stage;DeltaEntries=@($entries|Where-Object{$paths -ccontains $_.Path})}
-        $null=Get-LauncherCachedDelta $cache $stage $StopPath
-        return Invoke-LauncherLicenseTargets $Settings $Ids $StopPath $cache
-    }finally{Remove-LauncherSessionRecoveryStage $stage $cacheRoot}
-}
-function Invoke-LauncherLicenseTargets {
-    param($Settings,[int[]]$Ids,[string]$StopPath,$Cache)
-    foreach($id in $Ids){
-        $InstanceIndex=$id
-        $root=Join-Path $Settings.LdPlayerInstallPath "vms/leidian$id"
-        $sd=Join-Path $root 'sdcard.vmdk'
-        Assert-LauncherManagedPath $sd (Join-Path $Settings.LdPlayerInstallPath 'vms')
-        $work=Join-Path $root ('.session-recovery-'+[guid]::NewGuid().ToString('N'))
-        $copy=Join-Path $work 'sdcard.vmdk'
-        Write-Host "LDPlayer $id - updating Delta license files from cache..."
-        $lock=$null
-        try{
-            if([IO.File]::Exists($StopPath)){throw 'Cancelled.'}
-            Assert-AllBackupEmulatorsClosed $Settings
-            $lock=Lock-LauncherBackupSource $sd
-            [IO.Directory]::CreateDirectory($work)|Out-Null
-            Protect-DiskBackupDirectory $work
-            Copy-LauncherRenewalDisk $sd $copy
-            $result=Set-LauncherCachedSdDelta $Settings $copy $cache $work $StopPath -LicenseOnly
-            if($result.Files -ne 2){throw 'Both Delta license files must be verified before installation.'}
-            Flush-ReplacementFile $copy
-            Assert-AllBackupEmulatorsClosed $Settings
-            if([IO.File]::Exists($StopPath)){throw 'Cancelled.'}
-            $lock.Dispose();$lock=$null
-            [IO.File]::Replace($copy,$sd,[NullString]::Value)
-            Write-Host "LDPlayer $id - updated and verified both Delta license files."
-        }finally{
-            if($lock){$lock.Dispose()}
-            Remove-LauncherSessionRecoveryStage $work $root
+        if($Mode -eq 'Autoexec'){$null=$source.DeltaTree('Autoexecute')}
+        foreach($id in $Ids){
+            $InstanceIndex=$id
+            $root=Join-Path $Settings.LdPlayerInstallPath "vms/leidian$id"
+            $sd=Join-Path $root 'sdcard.vmdk'
+            Assert-LauncherManagedPath $sd (Join-Path $Settings.LdPlayerInstallPath 'vms')
+            $work=Join-Path $root ('.session-recovery-'+[guid]::NewGuid().ToString('N'))
+            $copy=Join-Path $work 'sdcard.vmdk'
+            $backup=$null;$stage='';$keep=$false;$lock=$null;$archiveLock=$null;$manifestLock=$null
+            try{
+                if([IO.File]::Exists($StopPath)){throw 'Cancelled.'}
+                Assert-AllBackupEmulatorsClosed $Settings
+                Write-Host "LDPlayer $id - preparing $Mode from offline LDPlayer 0."
+                $lock=Lock-LauncherBackupSource $sd
+                [IO.Directory]::CreateDirectory($work)|Out-Null
+                Protect-DiskBackupDirectory $work
+                Copy-LauncherRenewalDisk $sd $copy
+                $result=Set-LauncherLiveSdDelta $Settings $copy $work $StopPath $Mode $source
+                if($Mode -eq 'License' -and $result.Files -ne 2){throw 'Both licenses must be verified.'}
+                Flush-ReplacementFile $copy
+                if($Mode -eq 'Autoexec'){
+                    $backup=Get-DiskBackupEntry $Settings $id -Verify
+                    if($backup){
+                        $manifest=Join-Path $backup.Directory 'manifest.json'
+                        Assert-LauncherManagedPath $manifest $backup.Directory
+                        $manifestLock=Lock-LauncherBackupSource $manifest
+                        $archiveLock=Lock-LauncherBackupSource $backup.ArchivePath
+                        $stage=Join-Path $backup.Directory ('.session-recovery-'+[guid]::NewGuid().ToString('N'))
+                        [IO.Directory]::CreateDirectory($stage)|Out-Null
+                        Protect-DiskBackupDirectory $stage
+                        Write-Host "LDPlayer $id - editing and verifying the backup SD card."
+                        New-LauncherAutoexecArchive $Settings $backup $stage $source $StopPath
+                    }else{Write-Host "LDPlayer $id - no managed native backup found. Updating the emulator only."}
+                }
+                Assert-AllBackupEmulatorsClosed $Settings
+                if([IO.File]::Exists($StopPath)){throw 'Cancelled.'}
+                $lock.Dispose();$lock=$null
+                if($backup){
+                    $archiveLock.Dispose();$archiveLock=$null;$manifestLock.Dispose();$manifestLock=$null
+                    $oldArchive=Join-Path $stage 'original.ldbk';$oldManifest=Join-Path $stage 'original.json'
+                    # No cancellation between the three replacements. Roll back the backup if the live swap fails.
+                    try{
+                        [IO.File]::Replace((Join-Path $stage 'instance.ldbk'),$backup.ArchivePath,$oldArchive)
+                        [IO.File]::Replace((Join-Path $stage 'manifest.json'),$manifest,$oldManifest)
+                        $null=Get-DiskBackupEntry $Settings $id -Verify
+                        [IO.File]::Replace($copy,$sd,[NullString]::Value)
+                    }catch{
+                        $failure=$_
+                        try{
+                            if([IO.File]::Exists($oldManifest)){[IO.File]::Replace($oldManifest,$manifest,[NullString]::Value)}
+                            if([IO.File]::Exists($oldArchive)){[IO.File]::Replace($oldArchive,$backup.ArchivePath,[NullString]::Value)}
+                        }catch{$keep=$true;throw "Rollback incomplete. Recovery files retained at $stage."}
+                        throw $failure
+                    }
+                    $updated++
+                }else{[IO.File]::Replace($copy,$sd,[NullString]::Value)}
+                Write-Host "LDPlayer $id - $Mode verified and installed."
+            }finally{
+                foreach($handle in $lock,$archiveLock,$manifestLock){if($handle){$handle.Dispose()}}
+                if($stage -and -not $keep){Remove-LauncherSessionRecoveryStage $stage $backup.Directory}
+                Remove-LauncherSessionRecoveryStage $work $root
+            }
         }
-    }
-    return @{Count=$Ids.Count}
-}
-function Get-LauncherLicenseUpdatePlan {
-    param($Disk,$Delta)
-    # Never include unrelated entries, even if the entire Delta folder is missing.
-    $entries=[Collections.Generic.List[object]]::new()
-    foreach($relative in @('','Internals','Internals/Cache')){
-        $path='0/Delta'+$(if($relative){'/'+$relative}else{''})
-        if($Disk.CheckedDeltaPathExists($path,$true)){continue}
-        $entry=$Delta.ByPath[$relative]
-        if($entry.Kind -cne 'Directory' -or $entry.Path -cne $relative){throw 'Missing cached Delta license directory metadata.'}
-        $entries.Add($entry)
-    }
-    foreach($relative in Get-LauncherDeltaLicensePaths){
-        $entry=$Delta.ByPath[$relative]
-        if($entry.Path -cne $relative -or $entry.Kind -cne 'File' -or $entry.Length -le 0){throw 'Missing cached Delta license file.'}
-        $null=$Disk.CheckedDeltaPathExists(('0/Delta/'+$relative),$false)
-        $entries.Add($entry)
-    }
-    return @{WholeFolder=$false;Entries=$entries.ToArray()}
+        return @{Count=$Ids.Count;Backups=$updated}
+    }finally{$source.Dispose()}
 }
 function Start-LauncherUiRenewal {
-    param([switch]$UpdateLicense)
+    param([switch]$UpdateLicense,[switch]$UpdateAutoexec)
+    $edit=if($UpdateAutoexec){'Autoexec'}elseif($UpdateLicense){'License'}else{''}
+    $title=if($UpdateAutoexec){'Update Autoexec folder'}else{'Update license'}
+    $button=if($UpdateAutoexec){$Ui.UpdateAutoexec}else{$Ui.UpdateLicense}
     if($Ui.ManualRestoreTask){throw 'Wait for manual restoration to finish, or cancel it in the Instance restoration tab.'}
 
-    if($Ui.RenewTask -and $Ui.RenewTask.LicenseUpdate){
+    if($Ui.RenewTask -and $Ui.RenewTask.Edit){
         [IO.File]::WriteAllText($Ui.RenewTask.StopPath,'stop')
-        Set-LauncherUiProperty $Ui.UpdateLicense Text 'Stopping...'
+        Set-LauncherUiProperty $Ui.RenewTask.EditButton Text 'Stopping...'
         return
     }
     if($Ui.RenewTask){[IO.File]::WriteAllText($Ui.RenewTask.StopPath,'stop');Set-LauncherUiProperty $Ui.Renew Text 'Stopping renewal...';return}
     if((Test-LauncherRunning $Ui.Directory) -or ($Ui.Process -and -not $Ui.Process.HasExited) -or $Ui.ManualRestoreRefreshTask -or $Ui.ExportTask -or $Ui.ImportTask -or $Ui.AccountFormTask -or $Ui.ArrangeTask -or $Ui.ForceCloseTask -or $Ui.ForceClosePending){throw 'Stop the tool and wait for other operations before editing emulators.'}
     $settings=Read-FlowConfig $Ui.ConfigPath;$reset=Get-LauncherResetSettings $Ui.ConfigPath;foreach($key in $reset.Keys){$settings[$key]=$reset[$key]}
     $targets=$null
-    if($UpdateLicense){
+    if($edit){
         Assert-AllBackupEmulatorsClosed $settings
-        $targets=@(Get-LauncherLicenseTargets $settings)
+        $targets=@(Get-LauncherDeltaTargets $settings)
         if(-not $targets.Count){throw 'No non-excluded emulator is available.'}
-        $message="Update the Delta license on LDPlayer $($targets -join ', ')?`r`n`r`nThis refreshes Delta from LDPlayer 0, then copies only license and .license to /sdcard/Delta/Internals/Cache, creating missing folders and overwriting existing license files. Other files stay unchanged. Keep all emulators closed. Cancelling keeps completed updates."
-        if([Windows.Forms.MessageBox]::Show($Ui.Form,$message,'Update license','YesNo','Warning','Button2') -ne [Windows.Forms.DialogResult]::Yes){return}
+        if($UpdateAutoexec){
+            $message="Replace /sdcard/Delta/Autoexecute on LDPlayer $($targets -join ', ') and in their current .ldbk backups with the folder from offline LDPlayer 0?`r`n`r`nThis removes local Autoexecute files, including ones absent from the template. Missing backups are skipped. Only use scripts you trust. Keep all emulators closed. Cancelling keeps completed updates."
+        }else{
+            $message="Copy license and .license from offline LDPlayer 0 to /sdcard/Delta/Internals/Cache on LDPlayer $($targets -join ', ')? Other files are kept. Keep all emulators closed. Cancelling keeps completed updates."
+        }
+        if([Windows.Forms.MessageBox]::Show($Ui.Form,$message,$title,'YesNo','Warning','Button2') -ne [Windows.Forms.DialogResult]::Yes){return}
     }else{
     Assert-LauncherRenewalClosed $settings
     $inventory=Get-BootInventory $settings;$journal=Read-LauncherRenewal $settings
     $count=if($journal -and $journal.Phase -cne 'Completed'){@($journal.Rows|Where-Object Phase -CNE 'Completed').Count}else{@($inventory.Keys|Where-Object{[int]$_ -gt 0 -and $settings.ExcludedLdPlayerIds -notcontains [int]$_}).Count}
     if(-not $count){throw 'No non-excluded emulator is available to renew.'}
-    $message="Renew $count emulator(s) using LDPlayer 0?`r`n`r`nKeeps emulator IDs, current SD cards, and current Delta A/B and PIA VPN private app data. Uses template 0's system data, Android identifiers and MAC address, with unique VM/disk UUIDs. Missing Delta folders or license files are restored from the template cache. LDPlayer 0 and excluded emulators are skipped.`r`n`r`nEach verified renewal deletes that emulator's old backup and temporary transfer data. Unfinished transfers are retained for resuming from a fresh template copy. All emulators must remain closed; this does not launch them."
+    $message="Renew $count emulator(s) using LDPlayer 0?`r`n`r`nKeeps emulator IDs, current SD cards, and current Delta A/B and PIA VPN private app data. Uses template 0's system data, Android identifiers and MAC address, with unique VM/disk UUIDs. Missing Delta folders or license files are restored from offline LDPlayer 0. LDPlayer 0 and excluded emulators are skipped.`r`n`r`nEach verified renewal deletes that emulator's old backup and temporary transfer data. Unfinished transfers are retained for resuming from a fresh template copy. All emulators must remain closed; this does not launch them."
     if([Windows.Forms.MessageBox]::Show($Ui.Form,$message,'Renew all emulators',[Windows.Forms.MessageBoxButtons]::YesNo,[Windows.Forms.MessageBoxIcon]::Warning) -ne [Windows.Forms.DialogResult]::Yes){return}
     }
     $text=[IO.File]::ReadAllText($Ui.LauncherPath);$marker=':LAUNCHER_'+'POWERSHELL';$t=$null;$e=$null;$ast=[Management.Automation.Language.Parser]::ParseInput($text.Substring($text.LastIndexOf($marker)+$marker.Length),[ref]$t,[ref]$e);if($e.Count){throw 'Could not prepare emulator renewal.'}
     $definitions=$ast.FindAll({param($n)$n -is [Management.Automation.Language.FunctionDefinitionAst]},$true).Extent.Text -join "`n";$worker=[Management.Automation.PowerShell]::Create()
     $stop=Join-Path ([IO.Path]::GetTempPath()) ('launcher-renewal-'+[guid]::NewGuid().ToString('N')+'.stop')
     try{
-        $null=$worker.AddScript('param($Definitions,$Settings,$StopPath,$Targets,$LicenseOnly);$ErrorActionPreference="Stop";. ([scriptblock]::Create($Definitions));Invoke-LauncherRenewal $Settings $StopPath -LicenseTargets $Targets -LicenseOnly:$LicenseOnly').AddArgument($definitions).AddArgument($settings).AddArgument($stop).AddArgument($targets).AddArgument([bool]$UpdateLicense)
-        $Ui.RenewTask=@{Worker=$worker;Handle=$worker.BeginInvoke();StopPath=$stop;InfoRead=0;LicenseUpdate=[bool]$UpdateLicense}
-        Set-LauncherUiProperty $Ui.Renew Enabled (-not $UpdateLicense)
+        $null=$worker.AddScript('param($Definitions,$Settings,$StopPath,$Targets,$Edit);$ErrorActionPreference="Stop";. ([scriptblock]::Create($Definitions));Invoke-LauncherRenewal $Settings $StopPath -DeltaTargets $Targets -DeltaEdit $Edit').AddArgument($definitions).AddArgument($settings).AddArgument($stop).AddArgument($targets).AddArgument($edit)
+        $Ui.RenewTask=@{Worker=$worker;Handle=$worker.BeginInvoke();StopPath=$stop;InfoRead=0;Edit=$edit;EditButton=$button;EditTitle=$title}
+        Set-LauncherUiProperty $Ui.Renew Enabled (-not $edit)
         Set-LauncherUiProperty $Ui.UpdateLicense Enabled ([bool]$UpdateLicense)
-        if($UpdateLicense){Set-LauncherUiProperty $Ui.UpdateLicense Text 'Cancel update'}else{Set-LauncherUiProperty $Ui.Renew Text 'Cancel renewal'}
+        Set-LauncherUiProperty $Ui.UpdateAutoexec Enabled ([bool]$UpdateAutoexec)
+        if($edit){Set-LauncherUiProperty $button Text 'Cancel update'}else{Set-LauncherUiProperty $Ui.Renew Text 'Cancel renewal'}
         foreach($name in @('Start','Stop','Save','Reload','Reset','SkipRepair','ExportData','ImportData','AccountForm','Arrange','InstancesPerRow','ServerGroup','PiaGroup','PiaRefresh','PiaCaptureCurrent','LaunchMode','ForceClose','StopClose','CloseEmulators')){Set-LauncherUiProperty $Ui[$name] Enabled $false}
         foreach($name in @('Settings','ServerLinks','GroupServerLink','EndpointProxy')){Set-LauncherUiProperty $Ui[$name] ReadOnly $true}
         if($Ui.Tabs){$Ui.Tabs.SelectedTab=$Ui.LogTab}
-        if($UpdateLicense){
-            Set-LauncherUiProperty $Ui.Status Text 'Updating licenses - keep all instances closed'
-            Add-LauncherUiLog "Starting license update from LDPlayer 0...`r`n"
+        if($edit){
+            Set-LauncherUiProperty $Ui.Status Text ("$title - keep all instances closed")
+            Add-LauncherUiLog "$title from offline LDPlayer 0...`r`n"
             return
         }
         Set-LauncherUiProperty $Ui.Status Text 'Renewing emulators - keep all instances closed'
@@ -846,23 +899,23 @@ function Complete-LauncherUiRenewal {
     if(-not $task.Handle.IsCompleted -or $task.Completing){return};$task.Completing=$true
     try{
         $output=@($task.Worker.EndInvoke($task.Handle));if($task.Worker.HadErrors){throw $task.Worker.Streams.Error[0].Exception}
-        if($task.LicenseUpdate){
-            $message="Updated and verified both license files on $($output[-1].Count) emulator(s)."
-            Add-LauncherUiLog ($message+"`r`n");Show-LauncherAppDataNotice $message 'Update license'
+        if($task.Edit){
+            $message=if($task.Edit -eq 'Autoexec'){"Verified Autoexecute on $($output[-1].Count) emulator(s) and $($output[-1].Backups) backup(s)."}else{"Updated and verified both license files on $($output[-1].Count) emulator(s)."}
+            Add-LauncherUiLog ($message+"`r`n");Show-LauncherAppDataNotice $message $task.EditTitle
             return
         }
         $message='Renewed '+$output[-1].Count+' emulator(s). IDs kept; backups and temporary transfer data deleted.';Add-LauncherUiLog ($message+"`r`n");Show-LauncherAppDataNotice $message 'Renewal complete'
         $Ui.AccountsFingerprint=$null
     }catch{
-        if($task.LicenseUpdate){
-            $message='License update stopped. '+$_.Exception.GetBaseException().Message
+        if($task.Edit){
+            $message=$task.EditTitle+' stopped. '+$_.Exception.GetBaseException().Message
             Add-LauncherUiLog ($message+"`r`n")
-            if(-not [IO.File]::Exists($task.StopPath)){Show-LauncherAppDataNotice $message 'Update license' -Failure}
+            if(-not [IO.File]::Exists($task.StopPath)){Show-LauncherAppDataNotice $message $task.EditTitle -Failure}
             return
         }
         $message='Renewal did not finish: '+$_.Exception.GetBaseException().Message+' Use Renew all emulators to resume.';Add-LauncherUiLog ($message+"`r`n")
         if(-not [IO.File]::Exists($task.StopPath)){Show-LauncherAppDataNotice $message 'Emulator renewal' -Failure}
-    }finally{$task.Worker.Dispose();if([IO.File]::Exists($task.StopPath)){[IO.File]::Delete($task.StopPath)};$Ui.RenewTask=$null;Set-LauncherUiProperty $Ui.UpdateLicense Text 'Update license';Set-LauncherUiProperty $Ui.Renew Text 'Renew all emulators'}
+    }finally{$task.Worker.Dispose();if([IO.File]::Exists($task.StopPath)){[IO.File]::Delete($task.StopPath)};$Ui.RenewTask=$null;Set-LauncherUiProperty $Ui.UpdateAutoexec Text 'Update Autoexec folder';Set-LauncherUiProperty $Ui.UpdateLicense Text 'Update license';Set-LauncherUiProperty $Ui.Renew Text 'Renew all emulators'}
 }
 function Assert-LauncherRenewalClosed {
     param($Settings)
@@ -875,6 +928,9 @@ function Initialize-LauncherRenewalControl {
     $Ui.UpdateLicense=New-Object LauncherDarkButton
     $Ui.UpdateLicense.Text='Update license'
     $Ui.UpdateLicense.Add_Click({try{Start-LauncherUiRenewal -UpdateLicense}catch{Show-LauncherAppDataNotice $_.Exception.GetBaseException().Message 'Update license' -Failure}})
+    $Ui.UpdateAutoexec=New-Object LauncherDarkButton
+    $Ui.UpdateAutoexec.Text='Update Autoexec folder'
+    $Ui.UpdateAutoexec.Add_Click({try{Start-LauncherUiRenewal -UpdateAutoexec}catch{Show-LauncherAppDataNotice $_.Exception.GetBaseException().Message 'Update Autoexec folder' -Failure}})
 }
 function Save-LauncherRenewalAppData {
     param($Settings,[int]$Id,[string]$Directory,[string]$StopPath)
@@ -935,7 +991,6 @@ function Initialize-LauncherRenewalTemplate {
         Assert-LauncherRenewalContinue $Settings $StopPath
         $stamps=Get-LauncherRenewalTemplateStamps $source
         Copy-LauncherRenewalDisk (Join-Path $source.VmDirectory 'data.vmdk') (Join-Path $stage 'data.vmdk')
-        # Delta is read from the verified shared cache. Keep a private copy of the configuration beside the renewal disk.
         foreach($name in @('template.config','template.vbox')){[IO.File]::Copy((Join-Path $IdentityCache.Directory $name),(Join-Path $stage $name))}
         $null=Repair-LauncherRestoredJournal $Settings (Join-Path $stage 'data.vmdk') $stage $StopPath
         $null=New-LauncherCachedRestorationPlan $Settings 1 @{Directory=$stage;Token=$Token} '' '' ([guid]::NewGuid().ToString('N'))
@@ -1028,14 +1083,17 @@ function Read-LauncherRenewalAppData {
     return $saved
 }
 function Invoke-LauncherRenewal {
-    param($Settings,[string]$StopPath,[int[]]$LicenseTargets,[switch]$LicenseOnly)
+    param($Settings,[string]$StopPath,[int[]]$DeltaTargets,[string]$DeltaEdit)
     $Config=$Settings;$Config.StopFilePath=$StopPath;$directory=Get-LauncherConfigRoot $Settings.ConfigFilePath;$state=Get-LauncherRenewalPath $Settings
     $mutexes=@();$held=@();$locks=[Collections.Generic.List[object]]::new()
     try{
         foreach($name in @((Get-LauncherRunPaths $directory).MutexName,$Settings.ResetMutexName,$Settings.RestoreMutexName)){
             $mutex=[Threading.Mutex]::new($false,$name);$mutexes+=,$mutex;$acquired=$false;try{$acquired=$mutex.WaitOne(0)}catch [Threading.AbandonedMutexException]{$acquired=$true};$held+=,$acquired;if(-not $acquired){throw 'Stop the tool and other emulator operations before renewing emulators.'}
         }
-        if($LicenseOnly){return Invoke-LauncherLicenseBatch $Settings $LicenseTargets $StopPath}
+        if($DeltaEdit){
+            if($DeltaEdit -notin @('License','Autoexec')){throw 'Unknown Delta operation.'}
+            return Invoke-LauncherDeltaBatch $Settings $DeltaTargets $StopPath $DeltaEdit
+        }
         Assert-LauncherRenewalContinue $Settings $StopPath;$inventory=Get-BootInventory $Settings
         if(-not $inventory.ContainsKey(0)){throw 'LDPlayer 0 must exist as the renewal template.'}
         $identityCache=$null;$journal=Read-LauncherRenewal $Settings
@@ -1544,46 +1602,115 @@ function Complete-LauncherNativeBackupFilesystem {
         return @{Layout=$checked;Apps=$updated;Recovered=$true}
     }finally{if($created -and [IO.Directory]::Exists($stage)){Remove-LauncherSessionRecoveryStage $stage $Work}}
 }
-function Save-LauncherDeltaCache {
-    param([string]$SdPath,[string]$Directory,[string]$StopPath)
-    Initialize-OfflineDiskNative;$disk=[LauncherOfflineDisk]::new($SdPath);$entries=[Collections.Generic.List[object]]::new();$index=0
-    try{foreach($entry in @($disk.TemplateDeltaTree())){
-        if($StopPath -and [IO.File]::Exists($StopPath)){throw [OperationCanceledException]::new('Stopped while caching the template Delta folder.')}
-        if($entry.Kind -in @('Socket','Fifo')){continue}
-        if($entry.Path){Assert-LauncherSessionRelativePath ([string]$entry.Path)}
-        $name='';$hash=''
-        if($entry.Kind -ceq 'File'){$name='delta-'+($index++).ToString('D6')+'.bin';$hash=$disk.SaveSessionTreeFile(('0/Delta/'+$entry.Path),(Join-Path $Directory $name),$StopPath)}
-        if($entry.Kind -ceq 'Link'){Assert-LauncherSessionRelativePath ([string]$entry.Link)}
-        $entries.Add(@{Path=[string]$entry.Path;Kind=[string]$entry.Kind;Name=$name;Length=[long]$entry.Length;Hash=$hash;Mode=$entry.Mode;Uid=$entry.Uid;Gid=$entry.Gid;Link=[string]$entry.Link})
-    }}finally{$disk.Dispose()}
-    foreach($path in Get-LauncherDeltaLicensePaths){$license=@($entries|Where-Object Path -CEQ $path);if($license.Count -ne 1 -or $license[0].Kind -cne 'File' -or $license[0].Length -le 0){throw ('LDPlayer 0 is missing a license file: /sdcard/Delta/'+$path+'. Open and configure the template, close it, then retry.')}}
-    return $entries.ToArray()
+function Open-LauncherLiveDelta {
+    param($Settings)
+    $vms=Join-Path $Settings.LdPlayerInstallPath 'vms'
+    $path=Join-Path $vms 'leidian0/sdcard.vmdk'
+    Assert-LauncherManagedPath $path $vms
+    $zero=(Get-BootInventory $Settings)[0]
+    if(-not $zero -or $zero.ProcessId -gt 0 -or $zero.AndroidStarted){throw 'Close LDPlayer 0 before reading Delta.'}
+    Initialize-OfflineDiskNative
+    # The read handle denies writers until the operation ends.
+    return [LauncherOfflineDisk]::new($path)
 }
-function Set-LauncherCachedSdDelta {
-    param($Settings,[string]$Sd,$Cache,[string]$Work,[string]$StopPath,[switch]$LicenseOnly)
+function Get-LauncherLiveDeltaPlan {
+    param($Source,$Disk,[string]$Mode)
+    $root='0/Delta'
+    $exists=$Disk.CheckedDeltaPathExists($root,$true)
+    $entries=[Collections.Generic.List[object]]::new()
+    $remove=[Collections.Generic.List[string]]::new()
+    if($Mode -eq 'Repair' -and -not $exists){
+        foreach($entry in $Source.DeltaTree('')){
+            if($entry.Kind -in @('Socket','Fifo')){continue}
+            if($entry.Kind -ceq 'Link'){Assert-LauncherSessionRelativePath $entry.Link}
+            $entries.Add($entry)
+        }
+        foreach($relative in Get-LauncherDeltaLicensePaths){
+            if(@($entries|Where-Object {$_.Path -ceq $relative -and $_.Kind -ceq 'File' -and $_.Length -gt 0}).Count -ne 1){throw "LDPlayer 0 is missing $relative."}
+        }
+    }elseif($Mode -eq 'Autoexec'){
+        if(-not $exists){$entries.Add($Source.DeltaDirectory(''))}
+        foreach($entry in $Source.DeltaTree('Autoexecute')){
+            if($entry.Kind -notin @('Directory','File')){throw 'Autoexecute contains a link or special file. Update stopped.'}
+            $entries.Add($entry)
+        }
+        if($Disk.CheckedDeltaPathExists('0/Delta/Autoexecute',$true)){
+            foreach($old in $Disk.DeltaTree('Autoexecute')){
+                Assert-LauncherSessionRelativePath $old.Path
+                if($old.Kind -notin @('Directory','File')){throw 'Destination Autoexecute contains a link or special file.'}
+                $remove.Add("R`t/0/Delta/"+$old.Path)
+            }
+            # Tree traversal is parent first. Remove children before their directories.
+            $remove.Reverse()
+        }
+    }else{
+        foreach($relative in '','Internals','Internals/Cache'){
+            $path=if($relative){"$root/$relative"}else{$root}
+            if(-not $Disk.CheckedDeltaPathExists($path,$true)){$entries.Add($Source.DeltaDirectory($relative))}
+        }
+        foreach($relative in Get-LauncherDeltaLicensePaths){
+            $path="$root/$relative"
+            if($Disk.CheckedDeltaPathExists($path,$false)){
+                if($Mode -eq 'Repair' -and $Disk.TargetedFileMetadata($path).Length -gt 0){continue}
+                $remove.Add("R`t/"+$path)
+            }
+            if(-not $Source.CheckedDeltaPathExists($path,$false)){throw "LDPlayer 0 is missing $relative."}
+            $entry=$Source.TargetedFileMetadata($path)
+            if($entry.Length -le 0){throw "Empty license on LDPlayer 0 at $relative."}
+            $entry.Path=$relative
+            $entries.Add($entry)
+        }
+    }
+    if($entries.Count -gt 18000){throw 'Too many entries for a single targeted edit.'}
+    return @{Entries=$entries.ToArray();Remove=$remove;WholeFolder=(!$exists -and $Mode -eq 'Repair')}
+}
+function Test-LauncherDeltaNeedsRepair {
+    param($Disk)
+    foreach($relative in Get-LauncherDeltaLicensePaths){
+        $path='0/Delta/'+$relative
+        if(-not $Disk.CheckedDeltaPathExists($path,$false) -or $Disk.TargetedFileMetadata($path).Length -le 0){return $true}
+    }
+    return $false
+}
+function Set-LauncherLiveSdDelta {
+    param($Settings,[string]$Sd,[string]$Work,[string]$StopPath,[ValidateSet('Repair','License','Autoexec')][string]$Mode='Repair',$Source)
     if([IO.Path]::GetFileName($Work) -cnotmatch '^\.session-recovery-[a-f0-9]{32}$' -or [IO.Path]::GetFullPath($Sd) -ine [IO.Path]::GetFullPath((Join-Path $Work 'sdcard.vmdk'))){throw 'Delta editing is restricted to the owned SD-card staging copy.'}
-    $delta=Get-LauncherCachedDelta $Cache $Work $StopPath;Initialize-OfflineDiskNative
-    if(-not $LicenseOnly){
+    Initialize-OfflineDiskNative
+    if($Mode -eq 'Repair'){
         $disk=[LauncherOfflineDisk]::new($Sd)
-        try{$missing=Get-LauncherSdDeltaMissing $disk $delta}finally{$disk.Dispose()}
-        if(-not $missing.Entries.Count){return @{Files=0;WholeFolder=$false}}
+        try{if(-not (Test-LauncherDeltaNeedsRepair $disk)){return @{Files=0;WholeFolder=$false}}}finally{$disk.Dispose()}
     }
     $null=Repair-LauncherRestoredJournal $Settings $Sd $Work $StopPath
-    $disk=[LauncherOfflineDisk]::new($Sd);$locks=[Collections.Generic.List[object]]::new();$ops=[Collections.Generic.List[string]]::new();$proofs=[Collections.Generic.List[LauncherImportEntry]]::new();$files=0
+    $payloads=[Collections.Generic.List[string]]::new();$disk=$null;$owned=$null;$locks=[Collections.Generic.List[object]]::new();$ops=[Collections.Generic.List[string]]::new()
+    $proofs=[Collections.Generic.List[LauncherImportEntry]]::new();$files=0
     try{
-        $missing=if($LicenseOnly){Get-LauncherLicenseUpdatePlan $disk $delta}else{Get-LauncherSdDeltaMissing $disk $delta}
-        foreach($entry in @($missing.Entries|Sort-Object @{Expression={if($_.Path){($_.Path -split '/').Count}else{0}}},@{Expression={if($_.Kind -ceq 'Directory'){0}else{1}}},Path)){
-            $path='0/Delta'+$(if($entry.Path){'/'+$entry.Path}else{''});$input=Join-Path $delta.Directory ([string]$entry.Name)
-            $ops.Add("S`t/"+$path)
-            if($disk.ImportPathExists($path)){
-                if($entry.Kind -cne 'File' -or $entry.Length -le 0){throw 'An existing Delta entry changed before SD-card repair.'}
-                $ops.Add("R`t/"+$path)
+        if(-not $Source){$owned=Open-LauncherLiveDelta $Settings;$Source=$owned}
+        $disk=[LauncherOfflineDisk]::new($Sd)
+        $missing=Get-LauncherLiveDeltaPlan $Source $disk $Mode
+        foreach($entry in $missing.Entries){
+            if($entry.Path){
+                Assert-LauncherSessionRelativePath $entry.Path
+                if([Text.Encoding]::UTF8.GetByteCount('/0/Delta/'+$entry.Path) -ge 1024){throw 'Delta path is too long for the targeted editor.'}
             }
-            $kind=switch($entry.Kind){'Directory'{'D'};'Link'{'L'};default{'F'}}
+            $ops.Add("S`t/0/Delta"+$(if($entry.Path){'/'+$entry.Path}else{''}))
+        }
+        $ops.AddRange($missing.Remove)
+        foreach($entry in $missing.Entries){
+            if([IO.File]::Exists($StopPath)){throw 'Delta edit cancelled.'}
+            $path='0/Delta'+$(if($entry.Path){'/'+$entry.Path}else{''})
+            $hash=''
+            $kind=switch($entry.Kind){'Directory'{'D'};'Link'{'L'};'File'{'F'};default{throw 'Unsupported Delta entry.'}}
             $row=@($kind,('/'+$path),$entry.Mode,$entry.Uid,$entry.Gid,[DateTimeOffset]::UtcNow.ToUnixTimeSeconds())
-            if($kind -ceq 'F'){$locks.Add([IO.File]::Open($input,'Open','Read','Read'));$row+=@($input,$entry.Hash,$entry.Length);$files++}
+            if($kind -ceq 'F'){
+                # The native editor requires ordinary input paths. Stage only files being written.
+                $payload=Join-Path $Work ('input-'+[guid]::NewGuid().ToString('N')+'.bin')
+                $payloads.Add($payload)
+                $hash=$Source.SaveSessionTreeFile($path,$payload,$StopPath)
+                $locks.Add([IO.File]::Open($payload,'Open','Read','Read'))
+                $row+=@($payload,$hash,$entry.Length);$files++
+            }
             elseif($kind -ceq 'L'){$row+=@($entry.Link)}
-            $ops.Add(($row -join "`t"));$proof=[LauncherImportEntry]::new();$proof.Path=$path;$proof.Type=if($kind -ceq 'D'){'5'}elseif($kind -ceq 'L'){'2'}else{'0'};$proof.Mode=$entry.Mode;$proof.Uid=$entry.Uid;$proof.Gid=$entry.Gid;$proof.Size=$entry.Length;$proof.Hash=$entry.Hash;$proof.Link=$entry.Link;$proofs.Add($proof)
+            $ops.Add(($row -join "`t"));$proof=[LauncherImportEntry]::new();$proof.Path=$path;$proof.Type=if($kind -ceq 'D'){'5'}elseif($kind -ceq 'L'){'2'}else{'0'};$proof.Mode=$entry.Mode;$proof.Uid=$entry.Uid;$proof.Gid=$entry.Gid;$proof.Size=$entry.Length;$proof.Hash=$hash;$proof.Link=$entry.Link;$proofs.Add($proof)
         }
         if($disk){$disk.Dispose();$disk=$null}
         if($ops.Count){
@@ -1592,31 +1719,41 @@ function Set-LauncherCachedSdDelta {
             if($result.ExitCode){throw ('Targeted SD-card Delta repair failed: '+$result.Error.Trim())}
             $receipt=ConvertFrom-Json $result.Output;if([int]$receipt.VerifiedInputFiles -ne $files){throw 'The SD-card editor did not verify every inserted file.'}
             $disk=[LauncherOfflineDisk]::new($Sd);$disk.VerifyImported($proofs.ToArray(),'shared-delta',0,0,$StopPath)
-            if((Get-LauncherSdDeltaMissing $disk $delta).Entries.Count){throw 'The repaired SD card is still missing Delta license files.'}
+            if($Mode -eq 'Autoexec'){
+                $autoProof=@($proofs|Where-Object Path -cne '0/Delta')
+                if($disk.DeltaTree('Autoexecute').Length -ne $autoProof.Count){throw 'Unexpected files remain inside Autoexecute.'}
+                return @{Files=$files;Proofs=$autoProof;WholeFolder=$false}
+            }elseif(Test-LauncherDeltaNeedsRepair $disk){throw 'The repaired SD card is still missing license files.'}
         }
-        if($files -and -not $LicenseOnly){Write-FlowStatus $(if($missing.WholeFolder){'SD card kept; missing Delta folder restored and verified.'}else{'SD card kept; missing Delta license files restored and verified.'}) -Key InstanceRestoration -Emulator}
+        if($files -and $Mode -eq 'Repair'){Write-FlowStatus $(if($missing.WholeFolder){'SD card kept; missing Delta folder restored and verified.'}else{'SD card kept; missing Delta license files restored and verified.'}) -Key InstanceRestoration -Emulator}
         return @{Files=$files;WholeFolder=[bool]$missing.WholeFolder}
-    }finally{if($disk){$disk.Dispose()};foreach($lock in $locks){$lock.Dispose()}}
+    }finally{
+        if($disk){$disk.Dispose()}
+        if($owned){$owned.Dispose()}
+        foreach($handle in $locks){$handle.Dispose()}
+        foreach($payload in $payloads){if([IO.File]::Exists($payload)){[IO.File]::Delete($payload)}}
+    }
 }
 function Get-LauncherIdentityCache {
     param($Settings,[string]$Token=$Settings.LauncherIdentityCacheToken,[switch]$Verify)
     $root=Get-LauncherIdentityCacheRoot $Settings
     if(-not $Token -and $Settings.LauncherIdentityCacheToken){$Token=[string]$Settings.LauncherIdentityCacheToken}
-    if(-not $Token){$current=Join-Path $root 'current.json';if(-not [IO.File]::Exists($current)){throw 'LDPlayer 0 identifiers and Delta folder have not been cached. Start the launcher again.'};$Token=[string](ConvertFrom-Json ([IO.File]::ReadAllText($current))).Token}
+    if(-not $Token){$current=Join-Path $root 'current.json';if(-not [IO.File]::Exists($current)){throw 'LDPlayer 0 identifiers have not been cached. Start the launcher again.'};$Token=[string](ConvertFrom-Json ([IO.File]::ReadAllText($current))).Token}
     if($Token -cnotmatch '^[a-f0-9]{32}$'){throw 'Invalid template cache identity.'};$directory=Join-Path $root ('g-'+$Token);Assert-LauncherManagedPath $directory $root
     $manifestPath=Join-Path $directory 'cache.json';if(-not [IO.File]::Exists($manifestPath)){throw 'The pinned LDPlayer 0 cache is missing. Restoration remains pending.'};$manifest=ConvertFrom-Json ([IO.File]::ReadAllText($manifestPath))
-    if($manifest.Version -notin @(1,2) -or $manifest.Kind -cne 'TemplateIdentityCache' -or $manifest.Token -cne $Token -or $manifest.State -cne 'Ready'){throw 'The LDPlayer 0 cache is incomplete.'}
+    if($manifest.Version -notin @(1,2,3) -or $manifest.Kind -cne 'TemplateIdentityCache' -or $manifest.Token -cne $Token -or $manifest.State -cne 'Ready'){throw 'The LDPlayer 0 cache is incomplete.'}
     $seen=@{};foreach($file in @($manifest.Files)){
-        if($file.Name -cnotmatch '^(?:template\.config|template\.vbox|sdcard\.vmdk|identity-\d+\.bin|delta-[0-9]+\.bin)$' -or $file.Sha256 -notmatch '^[A-Fa-f0-9]{64}$'){throw 'Invalid template cache file.'}
+        # Older recovery journals can still pin identity files. Never read their Delta payloads.
+        if($manifest.Version -lt 3 -and $file.Name -cmatch '^(?:sdcard\.vmdk|delta-[0-9]+\.bin)$'){continue}
+        if($file.Name -cnotmatch '^(?:template\.config|template\.vbox|identity-\d+\.bin)$' -or $file.Sha256 -notmatch '^[A-Fa-f0-9]{64}$'){throw 'Invalid template cache file.'}
         if($seen.ContainsKey([string]$file.Name)){throw 'Duplicate cached template file.'};$seen[[string]$file.Name]=$file
         $path=Join-Path $directory $file.Name;if(-not [IO.File]::Exists($path) -or ([IO.FileInfo]$path).Length -ne [long]$file.Length -or ($Verify -and (Get-FileHash -LiteralPath $path).Hash -ine $file.Sha256)){throw 'A cached template file is missing or changed. Restoration remains pending.'}
     }
-    foreach($name in @('template.config','template.vbox')+$(if($manifest.Version -eq 1){@('sdcard.vmdk')}else{@()})){if(-not $seen.ContainsKey($name)){throw 'A required template cache file is missing.'}}
-    if($manifest.Version -eq 2 -and ($seen.ContainsKey('sdcard.vmdk') -or -not @($manifest.DeltaEntries).Count)){throw 'The template cache must contain the Delta folder instead of a whole SD card.'}
+    foreach($name in 'template.config','template.vbox'){if(-not $seen.ContainsKey($name)){throw 'A required template cache file is missing.'}}
     foreach($file in @($manifest.IdentityFiles)){
         if($file.Name -cnotmatch '^identity-\d+\.bin$' -or $file.Path -cnotmatch '^(?:system/users/0/settings_(?:secure|ssaid)\.xml|data/[A-Za-z][A-Za-z0-9_.]*/files/cloneSettings\.json)$' -or -not $seen.ContainsKey([string]$file.Name) -or $file.Hash -ine $seen[[string]$file.Name].Sha256 -or [long]$file.Length -ne [long]$seen[[string]$file.Name].Length){throw 'The cached Android identity mapping is invalid.'}
     }
-    return @{Directory=$directory;Manifest=$manifest;Token=$Token;SdPath=$(if($manifest.Version -eq 1){Join-Path $directory 'sdcard.vmdk'}else{''})}
+    return @{Directory=$directory;Manifest=$manifest;Token=$Token}
 }
 function Get-LauncherDeltaLicensePaths {return @('Internals/Cache/license','Internals/Cache/.license')}
 function Get-LauncherPinnedNativeBackup {
@@ -1658,30 +1795,6 @@ function Invoke-LauncherLegacyAppDataExport {
     }catch{if($manifest){$manifest.State='Incomplete';$manifest.Error=$_.Exception.Message;Write-TemplateStageManifest (Join-Path $stage 'export.json') $manifest};throw}
     finally{if($held){$mutex.ReleaseMutex()};$mutex.Dispose()}
 }
-function Get-LauncherCachedDelta {
-    param($Cache,[string]$Work,[string]$StopPath)
-    $entries=if($Cache.Manifest.DeltaEntries){@($Cache.Manifest.DeltaEntries)}elseif($Cache.DeltaEntries){@($Cache.DeltaEntries)}else{@()}
-    $directory=$Cache.Directory
-    if(-not $entries.Count){
-        if(-not $Cache.SdPath -or -not [IO.File]::Exists($Cache.SdPath)){throw 'The pinned template has no cached Delta folder. Start again to cache LDPlayer 0.'}
-        $directory=Join-Path $Work 'legacy-delta-cache';[IO.Directory]::CreateDirectory($directory)|Out-Null;Protect-DiskBackupDirectory $directory
-        $entries=@(Save-LauncherDeltaCache $Cache.SdPath $directory $StopPath)
-    }
-    $seen=@{}
-    foreach($entry in $entries){
-        $relative=[string]$entry.Path;if($relative){Assert-LauncherSessionRelativePath $relative}
-        if($seen.ContainsKey($relative) -or $entry.Kind -notin @('File','Directory','Link') -or $entry.Mode -lt 0 -or $entry.Mode -gt 4095){throw 'The cached Delta folder has invalid metadata.'};$seen[$relative]=$entry
-        if($entry.Kind -ceq 'File'){
-            if($entry.Name -cnotmatch '^delta-[0-9]+\.bin$' -or $entry.Hash -cnotmatch '^[A-Fa-f0-9]{64}$'){throw 'The cached Delta file proof is invalid.'}
-            $path=Join-Path $directory $entry.Name;Assert-LauncherManagedPath $path $directory
-            if(-not [IO.File]::Exists($path) -or ([IO.FileInfo]$path).Length -ne [long]$entry.Length -or (Get-FileHash -LiteralPath $path).Hash -ine $entry.Hash){throw 'A cached Delta file is missing or changed. The SD card was not edited.'}
-        }
-        if($entry.Kind -ceq 'Link'){Assert-LauncherSessionRelativePath ([string]$entry.Link)}
-    }
-    if(-not $seen.ContainsKey('') -or $seen[''].Kind -cne 'Directory'){throw 'The cached Delta root is missing.'}
-    foreach($path in Get-LauncherDeltaLicensePaths){if(-not $seen.ContainsKey($path) -or $seen[$path].Kind -cne 'File' -or $seen[$path].Length -le 0){throw 'The cached Delta license is missing.'}}
-    return @{Directory=$directory;Entries=$entries;ByPath=$seen}
-}
 function Restore-LauncherNativeStageFromArchive {
     param($Settings,$Backup,[string]$Stage)
     $id=[int]$Backup.Manifest.OwnerId
@@ -1719,21 +1832,19 @@ function Get-LauncherCompleteIdentityCache {
     }
     $cache=Get-LauncherIdentityCache $Settings $Token -Verify
     $manifest=$cache.Manifest
-    if($manifest.Version -ne 2 -or -not $manifest.SourceDataUuid -or -not $manifest.SourceSdUuid -or $null -eq $manifest.Owners -or $null -eq $manifest.IdentityFiles){throw 'Incomplete template cache metadata.'}
+    if($manifest.Version -ne 3 -or -not $manifest.SourceDataUuid -or -not $manifest.SourceSdUuid -or $null -eq $manifest.Owners -or $null -eq $manifest.IdentityFiles){throw 'Incomplete template cache metadata.'}
     if($current.ManifestHash -and (Get-FileHash -LiteralPath (Join-Path $cache.Directory 'cache.json')).Hash -ine $current.ManifestHash){throw 'Template cache manifest changed.'}
     if($null -ne $manifest.GamePackages){
         foreach($package in $Settings.GamePackages){if($manifest.GamePackages -notcontains $package){throw 'The template cache is missing a configured game package.'}}
     }
     $files=@{}
     foreach($file in $manifest.Files){$files[$file.Name]=$file}
-    foreach($entry in @($manifest.IdentityFiles)+@($manifest.DeltaEntries)){
-        if($entry.Kind -and $entry.Kind -cne 'File'){continue}
+    foreach($entry in @($manifest.IdentityFiles)){
         $file=$files[[string]$entry.Name]
         if(-not $file -or $file.Sha256 -ine $entry.Hash -or $file.Length -ne $entry.Length){throw 'Template cache file mapping is incomplete.'}
         $files.Remove([string]$entry.Name)
     }
     if($files.Count -ne 2 -or -not $files['template.config'] -or -not $files['template.vbox']){throw 'Template cache contains unmapped files.'}
-    $null=Get-LauncherCachedDelta $cache '' ([string]$Settings.StopFilePath)
     return $cache
 }
 function Initialize-LauncherIdentityCache {
@@ -1742,7 +1853,7 @@ function Initialize-LauncherIdentityCache {
         $cache=Get-LauncherCompleteIdentityCache $Settings
         Write-Host 'Reusing the verified LDPlayer 0 cache.'
     }catch{
-        Write-Host ('Building the full LDPlayer 0 cache. '+$_.Exception.GetBaseException().Message)
+        Write-Host ('Building the LDPlayer 0 identity cache. '+$_.Exception.GetBaseException().Message)
         New-LauncherIdentityCache $Settings
         $cache=Get-LauncherIdentityCache $Settings $Settings.LauncherIdentityCacheToken
     }
@@ -1752,19 +1863,18 @@ function Initialize-LauncherIdentityCache {
 function New-LauncherIdentityCache {
     param($Settings)
     $inventory=Get-BootInventory $Settings;$zero=$inventory[0]
-    if(-not $zero -or $zero.ProcessId -gt 0 -or $zero.AndroidStarted -or $zero.UiProcessId -gt 0 -or $zero.VmProcessId -gt 0 -or @(Get-InstanceRestorationHostProcesses $Settings 0 @() $inventory).Count){throw 'Close LDPlayer 0 and its background processes before caching its identifiers and Delta folder.'}
+    if(-not $zero -or $zero.ProcessId -gt 0 -or $zero.AndroidStarted -or $zero.UiProcessId -gt 0 -or $zero.VmProcessId -gt 0 -or @(Get-InstanceRestorationHostProcesses $Settings 0 @() $inventory).Count){throw 'Close LDPlayer 0 and its background processes before caching its identifiers.'}
     $template=Get-LauncherTemplateFiles $Settings;$root=Get-LauncherIdentityCacheRoot $Settings;[IO.Directory]::CreateDirectory($root)|Out-Null;Protect-DiskBackupDirectory $root;$token=[guid]::NewGuid().ToString('N');$directory=Join-Path $root ('g-'+$token);[IO.Directory]::CreateDirectory($directory)|Out-Null;Protect-DiskBackupDirectory $directory
     $locks=[Collections.Generic.List[object]]::new();$disk=$null
     try{
         foreach($path in @($template.ConfigFile,$template.VmFile,(Join-Path $template.VmDirectory 'data.vmdk'),(Join-Path $template.VmDirectory 'sdcard.vmdk'))){$locks.Add([IO.File]::Open($path,'Open','Read','Read'))}
         $configuration=ConvertFrom-Json ([IO.File]::ReadAllText($template.ConfigFile));$null=Get-LauncherRecoveryIdentity $Settings 1 $configuration -KeepTemplateMac
         [IO.File]::Copy($template.ConfigFile,(Join-Path $directory 'template.config'));[IO.File]::Copy($template.VmFile,(Join-Path $directory 'template.vbox'))
-        $delta=@(Save-LauncherDeltaCache (Join-Path $template.VmDirectory 'sdcard.vmdk') $directory ([string]$Settings.StopFilePath))
         Initialize-OfflineDiskNative;$disk=[LauncherOfflineDisk]::new((Join-Path $template.VmDirectory 'data.vmdk'));$identities=[Collections.Generic.List[object]]::new();$owners=@{};$index=0
         foreach($package in $Settings.GamePackages){try{$owner=$disk.ImportOwners($package);$owners[$package]=@{Uid=$owner[0];Gid=$owner[1]}}catch{}}
         foreach($path in (@('system/users/0/settings_secure.xml','system/users/0/settings_ssaid.xml')+@($Settings.GamePackages|ForEach-Object{'data/'+$_+'/files/cloneSettings.json'}))){$bytes=$disk.TryRead($path);if($null -eq $bytes){continue};$name='identity-'+($index++)+'.bin';[IO.File]::WriteAllBytes((Join-Path $directory $name),$bytes);$identities.Add(@{Path=$path;Name=$name;Length=$bytes.LongLength;Hash=[LauncherSessionFiles]::Hash($bytes)})}
         $disk.Dispose();$disk=$null;$files=@(Get-ChildItem -LiteralPath $directory -File|ForEach-Object{@{Name=$_.Name;Length=$_.Length;Sha256=(Get-FileHash -LiteralPath $_.FullName).Hash}})
-        Write-TemplateStageManifest (Join-Path $directory 'cache.json') @{Version=2;GamePackages=@($Settings.GamePackages);Kind='TemplateIdentityCache';State='Ready';Token=$token;CreatedUtc=[datetime]::UtcNow.ToString('o');Files=$files;IdentityFiles=$identities.ToArray();DeltaEntries=$delta;Owners=$owners;SourceDataUuid=(Get-TemplateDiskDescriptor (Join-Path $template.VmDirectory 'data.vmdk')).Uuid;SourceSdUuid=(Get-TemplateDiskDescriptor (Join-Path $template.VmDirectory 'sdcard.vmdk')).Uuid}
+        Write-TemplateStageManifest (Join-Path $directory 'cache.json') @{Version=3;GamePackages=@($Settings.GamePackages);Kind='TemplateIdentityCache';State='Ready';Token=$token;CreatedUtc=[datetime]::UtcNow.ToString('o');Files=$files;IdentityFiles=$identities.ToArray();Owners=$owners;SourceDataUuid=(Get-TemplateDiskDescriptor (Join-Path $template.VmDirectory 'data.vmdk')).Uuid;SourceSdUuid=(Get-TemplateDiskDescriptor (Join-Path $template.VmDirectory 'sdcard.vmdk')).Uuid}
         $null=Get-LauncherCompleteIdentityCache $Settings $token
         $manifestHash=(Get-FileHash -LiteralPath (Join-Path $directory 'cache.json')).Hash
         Write-TemplateStageManifest (Join-Path $root 'current.json') @{Version=1;Token=$token;ManifestHash=$manifestHash}
@@ -1772,7 +1882,7 @@ function New-LauncherIdentityCache {
         $keep=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal);$null=$keep.Add($token)
         $state=(Get-LauncherRecoveryPaths $Settings).State;if([IO.Directory]::Exists($state)){foreach($pending in Get-ChildItem -LiteralPath $state -File -Filter 'instance-restoration-*.json'){try{$record=ConvertFrom-Json ([IO.File]::ReadAllText($pending.FullName));if($record.Phase -cne 'Completed' -and $record.CacheToken -cmatch '^[a-f0-9]{32}$'){$null=$keep.Add([string]$record.CacheToken)}}catch{throw 'A recovery record is unreadable. Template cache cleanup was stopped.'}}}
         foreach($old in Get-ChildItem -LiteralPath $root -Directory){if($old.Name -cmatch '^g-([a-f0-9]{32})$' -and -not $keep.Contains($Matches[1])){Assert-LauncherManagedPath $old.FullName $root;[IO.Directory]::Delete($old.FullName,$true)}}
-        Write-Host 'LDPlayer 0 identifiers and Delta folder cached. No whole SD-card cache is created.'
+        Write-Host 'LDPlayer 0 identifiers cached. Delta is read directly from the offline template when needed.'
     }finally{if($disk){$disk.Dispose()};foreach($lock in $locks){$lock.Dispose()}}
 }
 function Assert-LauncherBackupInstanceClosed {
@@ -1787,19 +1897,6 @@ function Assert-LauncherBackupInstanceClosed {
 function Lock-LauncherBackupSource {
     param([string]$Path)
     return [IO.File]::Open($Path,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
-}
-function Get-LauncherSdDeltaMissing {
-    param($Disk,$Delta)
-    if(-not $Disk.ImportPathExists('0/Delta')){return @{WholeFolder=$true;Entries=@($Delta.Entries)}}
-    $null=$Disk.SessionRootOwners('0/Delta');$entries=[Collections.Generic.List[object]]::new();$wanted=@{}
-    foreach($relative in Get-LauncherDeltaLicensePaths){
-        $path='0/Delta/'+$relative;$bytes=$Disk.TryRead($path)
-        if($null -ne $bytes){$null=$Disk.TargetedFileMetadata($path);if($bytes.Length -gt 0){continue}}
-        $wanted[$relative]=$true;$parent=[IO.Path]::GetDirectoryName($relative).Replace('\','/')
-        while($parent){if(-not $Disk.ImportPathExists('0/Delta/'+$parent)){$wanted[$parent]=$true};$parent=[IO.Path]::GetDirectoryName($parent).Replace('\','/')}
-    }
-    foreach($entry in $Delta.Entries){if($wanted.ContainsKey([string]$entry.Path)){$entries.Add($entry)}}
-    return @{WholeFolder=$false;Entries=$entries.ToArray()}
 }
 function Get-LauncherSessionAssetPattern {
     return '^(?:cache/rbx-storage(?:/|$)|files/(?:ota_rbxm_decompressed_cache(?:/|$)|UniversalApp_cache(?:_checksum)?$)|files/appData/(?:OTAPatchBackups(?:/|$)|rbx-storage\.(?:db(?:-(?:wal|shm|journal))?|id)$))'
@@ -2360,7 +2457,7 @@ function Start-LauncherUiAccountForm {
     try{
         $null=$worker.AddScript('param($Definitions,$Settings) $ErrorActionPreference="Stop";. ([scriptblock]::Create($Definitions));Invoke-LauncherFillAccountForms $Settings').AddArgument(($definitions -join "`n")).AddArgument($settings)
         $handle=$worker.BeginInvoke();$Ui.AccountFormTask=@{Worker=$worker;Handle=$handle;StopPath=$stop;InfoRead=0}
-        foreach($name in @('Renew','UpdateLicense','Start','Stop','Save','Reload','Reset','ResetCount','SkipRepair','ExportData','ImportData','Arrange','InstancesPerRow','ServerGroup','PiaGroup','PiaRefresh','PiaCaptureCurrent','LaunchMode','ForceClose','StopClose','CloseEmulators')){
+        foreach($name in @('Renew','UpdateLicense','UpdateAutoexec','Start','Stop','Save','Reload','Reset','ResetCount','SkipRepair','ExportData','ImportData','Arrange','InstancesPerRow','ServerGroup','PiaGroup','PiaRefresh','PiaCaptureCurrent','LaunchMode','ForceClose','StopClose','CloseEmulators')){
             Set-LauncherUiProperty $Ui[$name] Enabled $false
         }
         Set-LauncherUiProperty $Ui.Status Text 'Filling Create Account forms...'
@@ -2979,7 +3076,7 @@ function Arrange-LauncherCompactToolbar {
     $plan=@(
         @{Row=0;Name='Start';Width=72},@{Row=0;Name='Stop';Width=64},@{Row=0;Name='ServerGroup';Width=135},@{Row=0;Name='PiaGroupBox';Width=258},@{Row=0;Name='LaunchMode';Width=136},@{Row=0;Name='PiaCaptureCurrent';Width=220},
         @{Row=1;Name='Save';Width=110},@{Row=1;Name='Reload';Width=75},@{Row=1;Name='ArrangeBox';Width=196},@{Row=1;Name='AccountForm';Width=195},@{Row=1;Name='ExportData';Width=120},@{Row=1;Name='ImportData';Width=120},
-        @{Row=2;Name='Reset';Width=134},@{Row=2;Name='Renew';Width=165},@{Row=2;Name='UpdateLicense';Width=165},@{Row=2;Name='StopClose';Width=178},@{Row=2;Name='CloseEmulators';Width=126},@{Row=2;Name='ForceClose';Width=158}
+        @{Row=2;Name='Reset';Width=134},@{Row=2;Name='Renew';Width=165},@{Row=2;Name='UpdateLicense';Width=128},@{Row=2;Name='UpdateAutoexec';Width=200},@{Row=2;Name='StopClose';Width=178},@{Row=2;Name='CloseEmulators';Width=126},@{Row=2;Name='ForceClose';Width=158}
     )
     foreach($item in $plan){
         $control=$Ui[$item.Name];if(-not $control){continue}
@@ -5751,7 +5848,7 @@ function Invoke-InstanceRestoration {
         $plan.IdentityFiles=@(Set-LauncherCachedIdentity $Config $data $cache $stage ([string]$Config.StopFilePath))
         $sd=Join-Path $stage 'sdcard.vmdk';if(-not $preservedSd){throw 'No preserved current SD card is available.'};[IO.File]::Copy($preservedSd.Path,$sd,$true);Flush-ReplacementFile $sd
         if(([IO.FileInfo]$sd).Length -ne [long]$preservedSd.Length -or (Get-FileHash -LiteralPath $sd).Hash -ine $preservedSd.Hash){throw 'The preserved current SD card did not verify.'}
-        $null=Set-LauncherCachedSdDelta $Config $sd $cache $stage ([string]$Config.StopFilePath)
+        $null=Set-LauncherLiveSdDelta $Config $sd $stage ([string]$Config.StopFilePath)
         Set-TemplateDiskHostUuid $data $plan.DataUuid;Set-TemplateDiskHostUuid $sd $plan.SdUuid;Write-ReplacementTextFile (Join-Path $stage 'leidian.vbox') $plan.VmText $root;Write-ReplacementTextFile (Join-Path $stage 'leidian.config') $plan.ConfigText $root
         try{Test-LauncherNativeRestoredAccounts $Config $data $validationBackup $stage}
         catch [System.Management.Automation.PipelineStoppedException]{throw}
@@ -7614,13 +7711,20 @@ public sealed partial class LauncherOfflineDisk {
   }
   return true;
  }
- public LauncherSessionTreeEntry[] TemplateDeltaTree(){
-  const string root="0/Delta";uint number=ExportResolve(root,0);byte[] node=Inode(number);
-  if((U16(node,0)&0xf000)!=0x4000)throw new IOException("Template shared Delta path is not a directory.");
+ public LauncherSessionTreeEntry DeltaDirectory(string relative){
+  string path=relative==""?"0/Delta":"0/Delta/"+relative;
+  if(!CheckedDeltaPathExists(path,true))throw new IOException("Missing directory /"+path);
+  byte[] node=Inode(ExportResolve(path,0));
+  return new LauncherSessionTreeEntry{Path=relative,Kind="Directory",Mode=U16(node,0)&0xfff,Uid=U16(node,2)+(long)U16(node,120)*65536,Gid=U16(node,24)+(long)U16(node,122)*65536};
+ }
+ public LauncherSessionTreeEntry[] DeltaTree(string relative){
+  if(relative!=""&&relative!="Autoexecute")throw new IOException("Unexpected Delta subtree.");
   var output=new List<LauncherSessionTreeEntry>();
-  output.Add(new LauncherSessionTreeEntry{Path="",Kind="Directory",Mode=U16(node,0)&0xfff,Uid=U16(node,2)+(long)U16(node,120)*65536,Gid=U16(node,24)+(long)U16(node,122)*65536});
-  SessionTreeWalk(number,"",0,output,new HashSet<uint>(),root,null);
-  if(output.Count>18000)throw new IOException("The template Delta folder exceeds the targeted editor limit.");
+  output.Add(DeltaDirectory(relative));
+  string root=relative==""?"0/Delta":"0/Delta/"+relative;
+  SessionTreeWalk(ExportResolve(root,0),"",0,output,new HashSet<uint>(),root,null);
+  if(output.Count>18000)throw new IOException("Delta subtree exceeds the targeted editor limit.");
+  if(relative!="")for(int i=1;i<output.Count;i++)output[i].Path=relative+"/"+output[i].Path;
   return output.ToArray();
  }
 }
@@ -12431,6 +12535,7 @@ function Update-LauncherUi {
 
     Set-LauncherUiProperty $Ui.Renew Enabled ([bool](-not $busy -and -not $forceBusy -and -not $Ui.AccountFormTask -and -not $Ui.ExportTask -and -not $Ui.ImportTask -and -not $Ui.ArrangeTask))
     Set-LauncherUiProperty $Ui.UpdateLicense Enabled $Ui.Renew.Enabled
+    Set-LauncherUiProperty $Ui.UpdateAutoexec Enabled $Ui.Renew.Enabled
 }
 
 function Initialize-LauncherDarkControls {
