@@ -721,17 +721,18 @@ function Request-LauncherMonitorCleanup {
     $expected=if($boot){[long]$boot.ProcessId}elseif($script:AppDataBootIdentity){[long]$script:AppDataBootIdentity}else{0L}
     Add-LauncherCleanupRequest -Record $record -Settings $Config -Boot $expected -Package $Package -Emulator:$Emulator -AlreadyClosed:$AlreadyClosed -Reason $Reason -Source Monitor
 }
+function Get-LauncherRenewalPackages {return @('local.deltalite.a','local.deltalite.b')}
 function Get-LauncherRenewalAppPlan {
     param($Settings,[string]$Data,$Saved,[string]$Directory,$Template)
     $disk=[LauncherOfflineDisk]::new($Data);$batches=[Collections.Generic.List[object]]::new();$proofs=@{};$now=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
     try{
-        foreach($package in @($Saved.Packages)){
+        foreach($package in (Get-LauncherRenewalPackages)){
             foreach($app in @($Saved.Apps.$package.Scopes)){
             $lines=[Collections.Generic.List[string]]::new()
             $root=[string]$app.Root
             if(-not $disk.ImportPathExists($root)){throw ("LDPlayer 0 / $root : the matching app-data root is missing. Initialize the app in template 0 and resume renewal.")}
             $owner=$disk.SessionRootOwners($root);$tree=@{};foreach($entry in @($disk.SessionRootTree($package,$root))){$tree[[string]$entry.Path]=$entry}
-            $protected='files/cloneSettings.json';$keep=$root -ceq ('data/'+$package) -and $Settings.GamePackages -contains $package
+            $protected='files/cloneSettings.json';$keep=$root -ceq ('data/'+$package)
             $records=@($app.Entries|Where-Object{-not ($keep -and $_.Path -ceq $protected)})
             $desired=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
             $remove=@($tree.Keys|Where-Object{$tree[$_].Kind -ne 'Directory' -and -not ($keep -and $_ -ceq $protected)})
@@ -784,11 +785,11 @@ function Invoke-LauncherRenewalOne {
     Assert-LauncherRenewalContinue $Settings $StopPath
     if($Row.Phase -ceq 'Pending'){
         Remove-LauncherRenewalDirectory $source $Directory
-        Write-Host "LDPlayer $id : saving current Delta A/B and PIA app data..."
+        Write-Host "LDPlayer $id : saving current Delta A/B app data..."
         Save-LauncherRenewalAppData $Settings $id $source $StopPath
         $Row.Phase='Captured';Write-TemplateStageManifest $State $Journal
     }
-    $saved=Read-LauncherRenewalAppData $source $id (@($Settings.GamePackages)+@('com.privateinternetaccess.android'))
+    $saved=Read-LauncherRenewalAppData $source $id
     $attempt=[guid]::NewGuid().ToString('N');$stage=Join-Path $root ('.session-recovery-'+$attempt)
     foreach($old in Get-ChildItem -LiteralPath $root -Directory -Force -Filter '.session-recovery-*'){if($old.Name -match '^\.session-recovery-[a-f0-9]{32}$'){Remove-LauncherSessionRecoveryStage $old.FullName $root}}
     [IO.Directory]::CreateDirectory($stage)|Out-Null;Protect-DiskBackupDirectory $stage
@@ -985,7 +986,7 @@ function Start-LauncherUiRenewal {
     $inventory=Get-BootInventory $settings;$journal=Read-LauncherRenewal $settings
     $count=if($journal -and $journal.Phase -cne 'Completed'){@($journal.Rows|Where-Object Phase -CNE 'Completed').Count}else{@($inventory.Keys|Where-Object{[int]$_ -gt 0 -and $settings.ExcludedLdPlayerIds -notcontains [int]$_}).Count}
     if(-not $count){throw 'No non-excluded emulator is available to renew.'}
-    $message="Renew $count emulator(s) using LDPlayer 0?`r`n`r`nKeeps emulator IDs, current SD cards, and current Delta A/B and PIA VPN private app data. Uses template 0's system data, Android identifiers and MAC address, with unique VM/disk UUIDs. Missing Delta folders or license files are restored from offline LDPlayer 0. LDPlayer 0 and excluded emulators are skipped.`r`n`r`nEach verified renewal deletes that emulator's old backup and temporary transfer data. Unfinished transfers are retained for resuming from a fresh template copy. All emulators must remain closed; this does not launch them."
+    $message="Renew $count emulator(s) using LDPlayer 0?`r`n`r`nKeeps emulator IDs, current SD cards, and current Delta A/B private app data. PIA VPN keeps LDPlayer 0's app data. Uses template 0's system data, Android identifiers and MAC address, with unique VM/disk UUIDs. Missing Delta folders or license files are restored from offline LDPlayer 0. LDPlayer 0 and excluded emulators are skipped.`r`n`r`nEach verified renewal deletes that emulator's old backup and temporary transfer data. Unfinished transfers are retained for resuming from a fresh template copy. All emulators must remain closed; this does not launch them."
     if([Windows.Forms.MessageBox]::Show($Ui.Form,$message,'Renew all emulators',[Windows.Forms.MessageBoxButtons]::YesNo,[Windows.Forms.MessageBoxIcon]::Warning) -ne [Windows.Forms.DialogResult]::Yes){return}
     }
     $text=[IO.File]::ReadAllText($Ui.LauncherPath);$marker=':LAUNCHER_'+'POWERSHELL';$t=$null;$e=$null;$ast=[Management.Automation.Language.Parser]::ParseInput($text.Substring($text.LastIndexOf($marker)+$marker.Length),[ref]$t,[ref]$e);if($e.Count){throw 'Could not prepare emulator renewal.'}
@@ -1007,7 +1008,7 @@ function Start-LauncherUiRenewal {
             return
         }
         Set-LauncherUiProperty $Ui.Status Text 'Renewing emulators - keep all instances closed'
-        Add-LauncherUiLog "Emulator renewal started. Current Delta A/B and PIA data will transfer to fresh template copies.`r`n"
+        Add-LauncherUiLog "Emulator renewal started. Only Delta A/B private app data will transfer. PIA VPN keeps LDPlayer 0's app data.`r`n"
     }catch{$worker.Dispose();throw}
 }
 function Copy-LauncherRenewalDisk {
@@ -1018,7 +1019,7 @@ function Copy-LauncherRenewalDisk {
 function Assert-LauncherRenewalTemplateApps {
     param($Settings,[string]$Data)
     Initialize-OfflineDiskNative;$probe=[LauncherOfflineDisk]::new($Data)
-    try{foreach($package in (@($Settings.GamePackages)+@('com.privateinternetaccess.android'))){try{$null=$probe.ImportOwners($package)}catch{throw ("LDPlayer 0 / $package : app data is missing. Initialize the app in template 0, close it, then resume renewal.")}}}finally{$probe.Dispose()}
+    try{foreach($package in (Get-LauncherRenewalPackages)){try{$null=$probe.ImportOwners($package)}catch{throw ("LDPlayer 0 / $package : app data is missing. Initialize the app in template 0, close it, then resume renewal.")}}}finally{$probe.Dispose()}
 }
 function Get-LauncherRenewalPath {
     param($Settings)
@@ -1065,7 +1066,7 @@ function Initialize-LauncherRenewalControl {
 }
 function Save-LauncherRenewalAppData {
     param($Settings,[int]$Id,[string]$Directory,[string]$StopPath)
-    $source=Get-LauncherRenewalDataPath $Settings $Id;$packages=@($Settings.GamePackages)+@('com.privateinternetaccess.android')
+    $source=Get-LauncherRenewalDataPath $Settings $Id;$packages=@(Get-LauncherRenewalPackages)
     $manifest=Join-Path $Directory 'apps.json';$apps=@{};$lock=$null;$disk=$null;$count=0
     [IO.Directory]::CreateDirectory($Directory)|Out-Null;Protect-DiskBackupDirectory $Directory
     try{
@@ -1126,7 +1127,7 @@ function Initialize-LauncherRenewalTemplate {
         $null=Repair-LauncherRestoredJournal $Settings (Join-Path $stage 'data.vmdk') $stage $StopPath
         $null=New-LauncherCachedRestorationPlan $Settings 1 @{Directory=$stage;Token=$Token} '' '' ([guid]::NewGuid().ToString('N'))
         Assert-LauncherRenewalTemplateApps $Settings (Join-Path $stage 'data.vmdk')
-        $proofs=@(Get-LauncherTemplateAndroidIdentityFiles @{VmDirectory=$stage} -ClonePackages $Settings.GamePackages)
+        $proofs=@(Get-LauncherTemplateAndroidIdentityFiles @{VmDirectory=$stage} -ClonePackages @(Get-LauncherRenewalPackages))
         $lengths=@{};foreach($name in @('data.vmdk','template.config','template.vbox')){$lengths[$name]=([IO.FileInfo](Join-Path $stage $name)).Length}
         Write-TemplateStageManifest (Join-Path $stage 'template.json') @{Token=$Token;State='Ready';Lengths=$lengths;Proofs=$proofs;SourceStamps=$stamps;CacheToken=$IdentityCache.Token}
         Assert-LauncherRenewalContinue $Settings $StopPath;[IO.Directory]::Move($stage,$target)
@@ -1188,8 +1189,12 @@ function Read-LauncherRenewal {
     return $row
 }
 function Read-LauncherRenewalAppData {
-    param([string]$Directory,[int]$Id,[string[]]$Packages)
+    param([string]$Directory,[int]$Id)
     $saved=ConvertFrom-Json ([IO.File]::ReadAllText((Join-Path $Directory 'apps.json')))
+    $Packages=@(Get-LauncherRenewalPackages)
+    # Older pending renewals also captured PIA. Ignore it without changing the saved transfer.
+    $saved.Packages=@($saved.Packages|Where-Object{$_ -cne 'com.privateinternetaccess.android'})
+    $saved.Apps.PSObject.Properties.Remove('com.privateinternetaccess.android')
     if($saved.Version -ne 1 -or $saved.Id -ne $Id -or (@($saved.Packages|Sort-Object) -join ',') -cne (@($Packages|Sort-Object) -join ',')){throw 'The saved renewal app data does not match its emulator or apps.'}
     $sd=Join-Path $Directory 'current-sdcard.vmdk'
     if(-not $saved.CurrentSd -or -not [IO.File]::Exists($sd) -or ([IO.FileInfo]$sd).Length -ne [long]$saved.CurrentSd.Length -or (Get-FileHash -LiteralPath $sd).Hash -ine $saved.CurrentSd.Hash){throw 'The saved current SD card is missing or changed. Renewal remains unfinished.'}
