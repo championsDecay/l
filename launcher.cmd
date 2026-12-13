@@ -24,25 +24,39 @@ exit /b %flowExit%
 :LAUNCHER_POWERSHELLfunction Complete-LauncherUiManualRestoration {
     $refresh=$Ui.ManualRestoreRefreshTask
     if($refresh -and $refresh.Handle.IsCompleted){
-        try{$rows=@($refresh.Worker.EndInvoke($refresh.Handle));if($refresh.Worker.HadErrors){throw $refresh.Worker.Streams.Error[0].Exception};$checked=@($Ui.ManualRestoreList.CheckedItems|ForEach-Object{[int]$_.Id});$Ui.ManualRestoreList.Items.Clear();foreach($row in $rows){$index=$Ui.ManualRestoreList.Items.Add($row);if($checked -contains [int]$row.Id){$Ui.ManualRestoreList.SetItemChecked($index,$true)}};$Ui.ManualRestoreLoaded=$true;Set-LauncherUiProperty $Ui.ManualRestoreStatus Text ("$($rows.Count) emulator(s). Select offline instances with a saved backup.")}
+        $loaded=$false
+        try{$rows=@($refresh.Worker.EndInvoke($refresh.Handle));if($refresh.Worker.HadErrors){throw $refresh.Worker.Streams.Error[0].Exception};$checked=@($Ui.ManualRestoreList.CheckedItems|ForEach-Object{[int]$_.Id});$Ui.ManualRestoreList.Items.Clear();foreach($row in $rows){$index=$Ui.ManualRestoreList.Items.Add($row);if($checked -contains [int]$row.Id){$Ui.ManualRestoreList.SetItemChecked($index,$true)}};$Ui.ManualRestoreLoaded=$true;$pendingCount=@($rows|Where-Object Pending).Count;$loaded=$true;Set-LauncherUiProperty $Ui.ManualRestoreStatus Text ("$($rows.Count) emulator(s). $pendingCount pending. See each row for availability.")}
         catch{Set-LauncherUiProperty $Ui.ManualRestoreStatus Text $_.Exception.GetBaseException().Message}
         finally{$refresh.Worker.Dispose();$Ui.ManualRestoreRefreshTask=$null}
+        if($loaded -and $refresh.FinishAll){
+            try{Start-LauncherUiManualRestoration -FinishAll}catch{Show-LauncherAppDataNotice $_.Exception.GetBaseException().Message 'Pending restorations' -Failure}
+        }
     }
     $task=$Ui.ManualRestoreTask;if(-not $task){Update-LauncherManualRestorationControls;return}
     while($task.InfoRead -lt $task.Worker.Streams.Information.Count){$message=[string]$task.Worker.Streams.Information[$task.InfoRead].MessageData;Add-LauncherUiLog ($message+"`r`n");Set-LauncherUiProperty $Ui.ManualRestoreStatus Text $message;$task.InfoRead++}
     if(-not $task.Handle.IsCompleted -or $task.Completing){return};$task.Completing=$true
-    try{$result=@($task.Worker.EndInvoke($task.Handle));if($task.Worker.HadErrors){throw $task.Worker.Streams.Error[0].Exception};$message='Restored '+$result[-1].Count+' instance(s). All were left offline.';Add-LauncherUiLog ($message+"`r`n");Set-LauncherUiProperty $Ui.ManualRestoreStatus Text $message;Show-LauncherAppDataNotice $message 'Instance restoration complete'}
+    try{
+        $result=@($task.Worker.EndInvoke($task.Handle));if($task.Worker.HadErrors){throw $task.Worker.Streams.Error[0].Exception}
+        $message='Restored '+$result[-1].Count+' instance(s). Restored instances remain offline.'
+        $issues=@($task.Skipped)+@($result[-1].Failed)
+        if($task.FinishAll -and $issues.Count){$message+=' Skipped or unfinished IDs: '+($issues -join ', ')+'. Check Live log and refresh the list.'}
+        Add-LauncherUiLog ($message+"`r`n");Set-LauncherUiProperty $Ui.ManualRestoreStatus Text $message
+        Show-LauncherAppDataNotice $message 'Instance restoration results' -Failure:([bool]($task.FinishAll -and $issues.Count))
+    }
     catch{$message='Manual restoration paused: '+$_.Exception.GetBaseException().Message;Add-LauncherUiLog ($message+"`r`n");Set-LauncherUiProperty $Ui.ManualRestoreStatus Text $message;if(-not [IO.File]::Exists($task.StopPath)){Show-LauncherAppDataNotice $message 'Instance restoration' -Failure}}
-    finally{$task.Worker.Dispose();if([IO.File]::Exists($task.StopPath)){[IO.File]::Delete($task.StopPath)};$Ui.ManualRestoreTask=$null;$Ui.AccountsFingerprint=$null;$Ui.ManualRestoreLoaded=$false;Update-LauncherManualRestorationControls}
+    finally{$task.Worker.Dispose();if([IO.File]::Exists($task.StopPath)){[IO.File]::Delete($task.StopPath)};$Ui.ManualRestoreTask=$null;$Ui.AccountsFingerprint=$null;$Ui.ManualRestoreLoaded=$false;Update-LauncherManualRestorationControls
+        try{Start-LauncherManualRestoreRefresh}catch{Set-LauncherUiProperty $Ui.ManualRestoreStatus Text $_.Exception.Message}
+    }
 }
 function Stop-LauncherUiManualRestoration {
     if($Ui.ManualRestoreTask){[IO.File]::WriteAllText($Ui.ManualRestoreTask.StopPath,'stop');Set-LauncherUiProperty $Ui.ManualRestoreStatus Text 'Stopping safely; unfinished restoration will remain resumable.'}
 }
 function Start-LauncherManualRestoreRefresh {
+    param([switch]$FinishAll)
     if($Ui.ManualRestoreTask -or $Ui.ManualRestoreRefreshTask){return}
     if(Test-LauncherRunning $Ui.Directory){throw 'Stop the tool before refreshing offline restoration choices.'}
     $settings=Read-FlowConfig $Ui.ConfigPath;$definitions=Get-LauncherManualRestorationDefinitions;$worker=[Management.Automation.PowerShell]::Create()
-    try{$null=$worker.AddScript('param($Definitions,$Settings);$ErrorActionPreference="Stop";. ([scriptblock]::Create($Definitions));Get-LauncherManualRestoreCandidates $Settings').AddArgument($definitions).AddArgument($settings);$Ui.ManualRestoreRefreshTask=@{Worker=$worker;Handle=$worker.BeginInvoke()};Set-LauncherUiProperty $Ui.ManualRestoreStatus Text 'Reading offline instances and backups...'}catch{$worker.Dispose();throw}
+    try{$null=$worker.AddScript('param($Definitions,$Settings);$ErrorActionPreference="Stop";. ([scriptblock]::Create($Definitions));Get-LauncherManualRestoreCandidates $Settings').AddArgument($definitions).AddArgument($settings);$Ui.ManualRestoreRefreshTask=@{Worker=$worker;Handle=$worker.BeginInvoke();FinishAll=[bool]$FinishAll};Set-LauncherUiProperty $Ui.ManualRestoreStatus Text 'Reading offline instances and backups...'}catch{$worker.Dispose();throw}
 }
 function Assert-LauncherManualTargetClosed {
     param($Settings,[int[]]$Ids)
@@ -54,17 +68,110 @@ function Assert-LauncherManualTargetClosed {
         if(@(Get-InstanceRestorationHostProcesses $Settings $id @() $inventory).Count){throw "LDPlayer $id still has a background process. Wait for it to exit, then retry."}
     }
 }
+function Get-LauncherPendingOfflineWork {
+    param($Settings)
+    $state=Get-LauncherManualRestorePath $Settings
+    $batch=$null;$jobs=@{};$folder=[IO.Path]::GetDirectoryName($state)
+    if([IO.File]::Exists($state)){
+        $batch=ConvertFrom-Json ([IO.File]::ReadAllText($state))
+        if($batch.Kind -cne 'ManualInstanceRestoration' -or $batch.Version -ne 1 -or $batch.Token -cnotmatch '^[a-f0-9]{32}$'){throw 'Invalid manual restoration record.'}
+        if($batch.Phase -cne 'Completed'){
+            foreach($row in $batch.Rows){
+                $id=[int]$row.Id
+                if($id -le 0 -or $Settings.ExcludedLdPlayerIds -contains $id -or $row.Phase -ceq 'Completed'){continue}
+                $jobs[$id]=@{Key=('manual-'+$batch.Token);Phase='Manual batch';Row=$row}
+            }
+        }
+    }
+    if([IO.Directory]::Exists($folder)){
+        foreach($file in Get-ChildItem -LiteralPath $folder -File -Filter 'instance-restoration-*.json'){
+            if($file.BaseName -cnotmatch '^instance-restoration-([1-9][0-9]{0,8})$'){continue}
+            $id=[int]$Matches[1]
+            if($Settings.ExcludedLdPlayerIds -contains $id){continue}
+            $job=$jobs[$id]
+            try{
+                $entry=Read-PendingInstanceRestoration $Settings $id -IncludeDeferred
+                if($entry){
+                    if(!$job){$job=@{};$jobs[$id]=$job}
+                    $job.Key=$entry.Token;$job.Phase=$entry.Phase;$job.Entry=$entry
+                }elseif($job){
+                    $receipt=ConvertFrom-Json ([IO.File]::ReadAllText($file.FullName))
+                    if($receipt.ManualBatchToken -ceq $batch.Token){$job.Row.Phase='Completed';$jobs.Remove($id)}
+                }
+            }catch{$jobs[$id]=@{Phase='Blocked';Error=$_.Exception.Message}}
+        }
+    }
+    return @{Jobs=$jobs;Batch=$batch;Path=$state}
+}
+function Complete-LauncherPendingOfflineWork {
+    param($Settings,[int[]]$Ids,$Expected)
+    $work=Get-LauncherPendingOfflineWork $Settings
+    $count=0;$failed=[Collections.Generic.List[int]]::new()
+    foreach($id in $Ids){
+        if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped. Unfinished restorations remain pending.')}
+        $job=$work.Jobs[$id]
+        if(-not $job -or -not $job.Key -or $job.Key -cne $Expected[$id]){
+            Write-Host "LDPlayer $id - skipped because its pending request changed."
+            $failed.Add($id);continue
+        }
+        $InstanceIndex=$id;$PoolWorkerControl=@{Id=$id;BusyRole='Setup';ActiveRestoration=$false};$script:BootRequestRecord=$null
+        try{
+            Assert-LauncherManualTargetClosed $Settings @($id)
+            $request=Read-PendingInstanceRestoration $Settings $id -IncludeDeferred
+            if($job.Entry -and (!$request -or $request.Token -cne $job.Key)){throw 'Pending request changed.'}
+            if(!$job.Entry -and $request){throw 'A new restoration request has appeared.'}
+            $backup=Get-LauncherPinnedNativeBackup $Settings $id $request
+            if(-not (Test-LauncherNativeBackup $backup)){throw 'No saved native backup.'}
+            $null=Assert-LauncherNativeArchive $Settings $backup.ArchivePath $backup.Directory $Settings.StopFilePath
+            if(-not $request.CacheToken -and -not $Settings.LauncherIdentityCacheToken){Initialize-LauncherIdentityCache $Settings}
+            if($job.Row){
+                if(!$request){
+                    Write-LauncherInstanceRestorationRequest $Settings $id 'Resuming the pending manual batch.'
+                    $request=Read-PendingInstanceRestoration $Settings $id -IncludeDeferred
+                }
+                $request|Add-Member NoteProperty ManualBatchToken $work.Batch.Token -Force
+                Write-TemplateStageManifest (Get-InstanceRestorationPath $Settings $id) $request
+            }
+            Write-Host "LDPlayer $id - continuing pending restoration."
+            $Settings.PendingOnlyToken=$request.Token
+            Invoke-InstanceRestoration
+            Assert-LauncherManualTargetClosed $Settings @($id)
+            $receipt=ConvertFrom-Json ([IO.File]::ReadAllText((Get-InstanceRestorationPath $Settings $id)))
+            if($receipt.Phase -cne 'Completed' -or $receipt.Token -cne $request.Token -or $receipt.Id -ne $id){throw 'Restoration completion could not be verified.'}
+            if($job.Row){
+                $job.Row.Phase='Completed';$job.Row.Error=''
+                $work.Batch.Phase=if(@($work.Batch.Rows|Where-Object Phase -CNE 'Completed').Count){'Paused'}else{'Completed'}
+                Write-TemplateStageManifest $work.Path $work.Batch
+            }
+            $count++
+            Write-Host "LDPlayer $id - restoration finished and verified offline."
+        }catch{
+            if(Test-FlowStopRequested){throw}
+            $failed.Add($id)
+            Write-Host ("LDPlayer $id - could not finish. "+$_.Exception.GetBaseException().Message)
+        }
+    }
+    return @{Count=$count;Failed=$failed.ToArray()}
+}
 function Get-LauncherManualRestoreCandidates {
     param($Settings)
     $inventory=Get-BootInventory $Settings;$ids=[Collections.Generic.HashSet[int]]::new()
     foreach($id in $inventory.Keys){if([int]$id -gt 0 -and $Settings.ExcludedLdPlayerIds -notcontains [int]$id){$null=$ids.Add([int]$id)}}
     $root=Get-DiskBackupRoot $Settings
     if([IO.Directory]::Exists($root)){foreach($folder in Get-ChildItem -LiteralPath $root -Directory){$id=0;if($folder.Name -match '^[1-9][0-9]{0,8}$' -and [int]::TryParse($folder.Name,[ref]$id) -and $Settings.ExcludedLdPlayerIds -notcontains $id){$null=$ids.Add($id)}}}
-    foreach($id in @($ids|Sort-Object)){
+    $pending=(Get-LauncherPendingOfflineWork $Settings).Jobs
+    foreach($id in $pending.Keys){$null=$ids.Add([int]$id)}
+    foreach($id in @($ids|Sort-Object @{Expression={if($pending.ContainsKey([int]$_)){0}else{1}}},@{Expression={[int]$_}})){
+        $job=$pending[$id]
         $row=$inventory[$id];$offline=(-not $row -or ($row.ProcessId -le 0 -and -not $row.AndroidStarted -and $row.UiProcessId -le 0 -and $row.VmProcessId -le 0));$ready=$false;$detail='No saved native backup'
-        try{$backup=Get-DiskBackupEntry $Settings $id;if(Test-LauncherNativeBackup $backup){$ready=$true;$detail='Backup ready'}}catch{$detail=$_.Exception.GetBaseException().Message}
+        try{
+            if($job.Error){throw $job.Error}
+            $backup=Get-LauncherPinnedNativeBackup $Settings $id $job.Entry
+            if(Test-LauncherNativeBackup $backup){$ready=$true;$detail='Backup ready'}
+        }catch{$detail=$_.Exception.GetBaseException().Message}
         $state=if($offline){'Offline'}else{'Running'}
-        [pscustomobject]@{Id=[int]$id;Offline=[bool]$offline;Ready=$ready;Label="LDPlayer $id | $state | $detail"}
+        $prefix=if($job){"Pending ($($job.Phase)) | "}else{''}
+        [pscustomobject]@{Id=[int]$id;Offline=[bool]$offline;Ready=$ready;Pending=[bool]$job;PendingKey=$job.Key;Label="LDPlayer $id | $prefix$state | $detail"}
     }
 }
 function Initialize-LauncherManualRestorationTab {
@@ -72,16 +179,17 @@ function Initialize-LauncherManualRestorationTab {
     $tab=[Windows.Forms.TabPage]::new();$tab.Text='Instance restoration';$Ui.ManualRestoreTab=$tab;$Ui.Tabs.TabPages.Add($tab)
     $layout=[Windows.Forms.TableLayoutPanel]::new();$layout.Dock='Fill';$layout.ColumnCount=1;$layout.RowCount=4;$tab.Controls.Add($layout)
     $null=$layout.RowStyles.Add([Windows.Forms.RowStyle]::new('AutoSize'));$null=$layout.RowStyles.Add([Windows.Forms.RowStyle]::new('AutoSize'));$null=$layout.RowStyles.Add([Windows.Forms.RowStyle]::new('Percent',100));$null=$layout.RowStyles.Add([Windows.Forms.RowStyle]::new('AutoSize'))
-    $hint=[Windows.Forms.Label]::new();$hint.Text='Restore saved backups one at a time. Stop the tool; keep LDPlayer 0 and selected instances offline. Restored instances stay closed. Uses saved exclusions.';$hint.AutoSize=$true;$hint.MaximumSize=[Drawing.Size]::new(1000,0);$hint.Margin=[Windows.Forms.Padding]::new(8);$layout.Controls.Add($hint,0,0)
+    $hint=[Windows.Forms.Label]::new();$hint.Text='Stop the tool and close LDPlayer 0 and the target emulators. Finish all pending restorations uses the pending list regardless of checkboxes. Running and excluded instances are skipped.';$hint.AutoSize=$true;$hint.MaximumSize=[Drawing.Size]::new(1000,0);$hint.Margin=[Windows.Forms.Padding]::new(8);$layout.Controls.Add($hint,0,0)
     $tools=[Windows.Forms.FlowLayoutPanel]::new();$tools.AutoSize=$true;$tools.Dock='Top';$layout.Controls.Add($tools,0,1)
-    foreach($entry in @(@('ManualRefresh','Refresh'),@('ManualSelectAll','Select offline'),@('ManualRestore','Restore selected'),@('ManualCancel','Cancel'))){$button=[LauncherDarkButton]::new();$button.Text=$entry[1];$button.AutoSize=$true;$button.Height=30;$Ui[$entry[0]]=$button;$tools.Controls.Add($button)}
+    foreach($entry in @(@('ManualRefresh','Refresh'),@('ManualSelectAll','Select offline'),@('ManualRestore','Restore selected'),@('ManualFinishAll','Finish all pending restorations'),@('ManualCancel','Cancel'))){$button=[LauncherDarkButton]::new();$button.Text=$entry[1];$button.AutoSize=$true;$button.Height=30;$Ui[$entry[0]]=$button;$tools.Controls.Add($button)}
     $list=[Windows.Forms.CheckedListBox]::new();$list.Dock='Fill';$list.CheckOnClick=$true;$list.DisplayMember='Label';$Ui.ManualRestoreList=$list;$layout.Controls.Add($list,0,2)
     $status=[Windows.Forms.Label]::new();$status.Text='Refresh to list emulators and saved backups.';$status.AutoSize=$true;$status.Margin=[Windows.Forms.Padding]::new(8);$Ui.ManualRestoreStatus=$status;$layout.Controls.Add($status,0,3)
     $Ui.ManualRefresh.Add_Click({try{Start-LauncherManualRestoreRefresh}catch{Show-LauncherAppDataNotice $_.Exception.GetBaseException().Message 'Instance restoration' -Failure}})
     $Ui.ManualSelectAll.Add_Click({for($i=0;$i -lt $Ui.ManualRestoreList.Items.Count;$i++){$item=$Ui.ManualRestoreList.Items[$i];$Ui.ManualRestoreList.SetItemChecked($i,([bool]$item.Offline -and [bool]$item.Ready))}})
     $Ui.ManualRestore.Add_Click({try{Start-LauncherUiManualRestoration}catch{Add-LauncherUiLog ($_.Exception.GetBaseException().Message+"`r`n");Show-LauncherAppDataNotice $_.Exception.GetBaseException().Message 'Instance restoration' -Failure}})
+    $Ui.ManualFinishAll.Add_Click({try{Start-LauncherManualRestoreRefresh -FinishAll}catch{Show-LauncherAppDataNotice $_.Exception.GetBaseException().Message 'Pending restorations' -Failure}})
     $Ui.ManualCancel.Add_Click({Stop-LauncherUiManualRestoration})
-    $Ui.Tabs.Add_SelectedIndexChanged({if($Ui.Tabs.SelectedTab -eq $Ui.ManualRestoreTab -and -not $Ui.ManualRestoreLoaded -and -not $Ui.ManualRestoreRefreshTask -and -not $Ui.ManualRestoreTask){try{Start-LauncherManualRestoreRefresh}catch{Set-LauncherUiProperty $Ui.ManualRestoreStatus Text $_.Exception.GetBaseException().Message}}})
+    $Ui.Tabs.Add_SelectedIndexChanged({if($Ui.Tabs.SelectedTab -eq $Ui.ManualRestoreTab -and -not (Test-LauncherRunning $Ui.Directory) -and -not $Ui.ManualRestoreRefreshTask -and -not $Ui.ManualRestoreTask){try{Start-LauncherManualRestoreRefresh}catch{Set-LauncherUiProperty $Ui.ManualRestoreStatus Text $_.Exception.GetBaseException().Message}}})
     Update-LauncherManualRestorationControls
 }
 function Get-LauncherManualRestorationDefinitions {
@@ -92,7 +200,7 @@ function Get-LauncherManualRestorationDefinitions {
 function Update-LauncherManualRestorationControls {
     if(-not $Ui.ManualRestoreTab){return}
     $busy=[bool]$Ui.ManualRestoreTask;$refresh=[bool]$Ui.ManualRestoreRefreshTask;$allowed=(-not $busy -and -not $refresh -and -not (Test-LauncherRunning $Ui.Directory) -and -not $Ui.RenewTask -and -not $Ui.ImportTask -and -not $Ui.ExportTask -and -not $Ui.AccountFormTask -and -not $Ui.ForceCloseTask -and -not $Ui.ForceClosePending)
-    foreach($key in @('ManualRefresh','ManualSelectAll','ManualRestore','ManualRestoreList')){Set-LauncherUiProperty $Ui[$key] Enabled $allowed}
+    foreach($key in @('ManualRefresh','ManualSelectAll','ManualFinishAll','ManualRestore','ManualRestoreList')){Set-LauncherUiProperty $Ui[$key] Enabled $allowed}
     Set-LauncherUiProperty $Ui.ManualCancel Enabled $busy
 }
 function Get-LauncherManualRestorePath {
@@ -100,7 +208,7 @@ function Get-LauncherManualRestorePath {
     return (Join-Path (Get-LauncherRecoveryPaths $Settings).State 'manual-restoration.json')
 }
 function Invoke-LauncherManualRestoration {
-    param($Settings,[int[]]$Ids,[string]$StopPath)
+    param($Settings,[int[]]$Ids,[string]$StopPath,$PendingKeys=$null)
     $Config=$Settings.Clone();$Config.StopFilePath=$StopPath;$Config.ManualOfflineRestoration=$true;$Config.LauncherServerGroup=0;$Config.LauncherVpnOnly=$false;$Config.MaxRestoringInstances=1
     $Ids=[int[]]@($Ids|Sort-Object -Unique);if(-not $Ids.Count){throw 'Select at least one offline emulator with a saved backup.'}
     $Config.LdPlayerIds=@($Ids);$script:PoolRole='Setup';$LaunchStateFile=$null;$mutexes=@();$held=@()
@@ -111,7 +219,12 @@ function Invoke-LauncherManualRestoration {
             $mutex=[Threading.Mutex]::new($false,$name);$mutexes+=,$mutex;$acquired=$false;try{$acquired=$mutex.WaitOne(0)}catch [Threading.AbandonedMutexException]{$acquired=$true};$held+=,$acquired
             if(-not $acquired){throw 'Stop the tool and other emulator operations before manual restoration.'}
         }
-        Assert-LauncherRenewalFinished $Config;Assert-LauncherManualTargetClosed $Config $Ids
+        Assert-LauncherRenewalFinished $Config
+        if($null -ne $PendingKeys){
+            Assert-LauncherResetNotPending (Get-LauncherConfigRoot $Config.ConfigFilePath)
+            return Complete-LauncherPendingOfflineWork $Config $Ids $PendingKeys
+        }
+        Assert-LauncherManualTargetClosed $Config $Ids
         foreach($id in $Ids){$backup=Get-DiskBackupEntry $Config $id -Verify;if(-not (Test-LauncherNativeBackup $backup)){throw "LDPlayer $id has no complete native backup."}}
         if([IO.File]::Exists($state)){$journal=ConvertFrom-Json ([IO.File]::ReadAllText($state));if($journal.Kind -cne 'ManualInstanceRestoration' -or $journal.Version -ne 1){throw 'The manual restoration progress record is invalid.'}}
         if(-not $journal -or $journal.Phase -ceq 'Completed' -or ((@($journal.Rows|ForEach-Object{[int]$_.Id}|Sort-Object) -join ',') -cne ($Ids -join ','))){$journal=ConvertFrom-Json (@{Version=1;Kind='ManualInstanceRestoration';Token=[guid]::NewGuid().ToString('N');Phase='Working';Rows=@($Ids|ForEach-Object{@{Id=$_;Phase='Pending';Error=''}})}|ConvertTo-Json -Depth 8)}
@@ -139,18 +252,36 @@ function Invoke-LauncherManualRestoration {
     finally{for($i=$mutexes.Count-1;$i -ge 0;$i--){if($held[$i]){$mutexes[$i].ReleaseMutex()};$mutexes[$i].Dispose()}}
 }
 function Start-LauncherUiManualRestoration {
+    param([switch]$FinishAll)
     if($Ui.ManualRestoreTask){return}
     if((Test-LauncherRunning $Ui.Directory) -or ($Ui.Process -and -not $Ui.Process.HasExited) -or $Ui.ManualRestoreRefreshTask -or $Ui.RenewTask -or $Ui.ImportTask -or $Ui.ExportTask -or $Ui.AccountFormTask -or $Ui.ArrangeTask -or $Ui.ForceClosePending -or $Ui.ForceCloseTask){throw 'Stop the tool and wait for other operations before manual restoration.'}
-    $items=@($Ui.ManualRestoreList.CheckedItems);if(-not $items.Count){throw 'Select one or more offline emulators with a saved native backup.'}
+    $keys=$null;$skipped=@()
+    if($FinishAll){
+        $pending=@($Ui.ManualRestoreList.Items|Where-Object Pending)
+        if(!$pending.Count){Set-LauncherUiProperty $Ui.ManualRestoreStatus Text 'No pending restorations for included emulators.';return}
+        $keys=@{}
+        $items=@($pending|Where-Object {$_.Offline -and $_.Ready -and $_.PendingKey})
+        foreach($item in $items){$keys[[int]$item.Id]=$item.PendingKey}
+        $skipped=@($pending|Where-Object {-not $keys.ContainsKey([int]$_.Id)}|ForEach-Object {[int]$_.Id})
+        if(!$items.Count){throw 'No pending restorations are ready. Close running instances and check the backup status shown in the list.'}
+    }else{
+        $items=@($Ui.ManualRestoreList.CheckedItems);if(-not $items.Count){throw 'Select one or more offline emulators with a saved native backup.'}
+    }
     if(@($items|Where-Object{-not $_.Offline -or -not $_.Ready}).Count){throw 'Only offline emulators with a complete saved backup can be restored.'}
     $settings=Read-FlowConfig $Ui.ConfigPath;$reset=Get-LauncherResetSettings $Ui.ConfigPath;foreach($key in $reset.Keys){$settings[$key]=$reset[$key]}
-    $ids=[int[]]@($items.Id|Sort-Object -Unique);Assert-LauncherManualTargetClosed $settings $ids
+    $ids=[int[]]@($items.Id|Sort-Object -Unique);if(-not $FinishAll){Assert-LauncherManualTargetClosed $settings $ids}
     $message='Restore LDPlayer '+($ids -join ', ')+' from their saved backups?'+"`r`n`r`nGame app data will be replaced. Each current SD card is kept; only a missing Delta folder or license files are inserted from template 0. Android identifiers come from template 0, with unique VM/disk UUIDs. Instances remain offline.`r`n`r`nKeep LDPlayer 0 and all selected instances closed. Restorations run one at a time. Cancelled or failed work can be resumed."
-    if([Windows.Forms.MessageBox]::Show($Ui.Form,$message,'Restore selected instances',[Windows.Forms.MessageBoxButtons]::YesNo,[Windows.Forms.MessageBoxIcon]::Warning) -ne [Windows.Forms.DialogResult]::Yes){return}
+    if($FinishAll){
+        $message="Finish pending restorations for LDPlayer $($ids -join ', ')?`r`n`r`nGame app data will be restored from the saved backups. Preserved SD cards will be kept. Keep LDPlayer 0 and these instances closed. Completed restorations stay offline."
+        if($skipped.Count){$message+="`r`n`r`nNot ready and skipped: "+($skipped -join ', ')}
+        if([Windows.Forms.MessageBox]::Show($Ui.Form,$message,'Finish all pending restorations','YesNo','Warning','Button2') -ne [Windows.Forms.DialogResult]::Yes){return}
+    }else{
+        if([Windows.Forms.MessageBox]::Show($Ui.Form,$message,'Restore selected instances',[Windows.Forms.MessageBoxButtons]::YesNo,[Windows.Forms.MessageBoxIcon]::Warning) -ne [Windows.Forms.DialogResult]::Yes){return}
+    }
     $definitions=Get-LauncherManualRestorationDefinitions;$worker=[Management.Automation.PowerShell]::Create();$stop=Join-Path ([IO.Path]::GetTempPath()) ('launcher-manual-restore-'+[guid]::NewGuid().ToString('N')+'.stop')
     try{
-        $null=$worker.AddScript('param($Definitions,$Settings,$Ids,$StopPath);$ErrorActionPreference="Stop";. ([scriptblock]::Create($Definitions));Invoke-LauncherManualRestoration $Settings $Ids $StopPath').AddArgument($definitions).AddArgument($settings).AddArgument($ids).AddArgument($stop)
-        $Ui.ManualRestoreTask=@{Worker=$worker;Handle=$worker.BeginInvoke();StopPath=$stop;InfoRead=0;StatePath=(Get-LauncherManualRestorePath $settings)}
+        $null=$worker.AddScript('param($Definitions,$Settings,$Ids,$StopPath,$PendingKeys);$ErrorActionPreference="Stop";. ([scriptblock]::Create($Definitions));Invoke-LauncherManualRestoration $Settings $Ids $StopPath $PendingKeys').AddArgument($definitions).AddArgument($settings).AddArgument($ids).AddArgument($stop).AddArgument($keys)
+        $Ui.ManualRestoreTask=@{FinishAll=[bool]$FinishAll;Skipped=$skipped;Worker=$worker;Handle=$worker.BeginInvoke();StopPath=$stop;InfoRead=0;StatePath=(Get-LauncherManualRestorePath $settings)}
         foreach($key in @('Start','Stop','Save','Reload','Reset','Renew','UpdateLicense','UpdateAutoexec','SkipRepair','ExportData','ImportData','AccountForm','Arrange','InstancesPerRow','ServerGroup','PiaGroup','PiaRefresh','PiaCaptureCurrent','LaunchMode','ForceClose','StopClose','CloseEmulators','JoinMode','PlaceId')){Set-LauncherUiProperty $Ui[$key] Enabled $false}
         foreach($key in @('Settings','ServerLinks','GroupServerLink','EndpointProxy')){Set-LauncherUiProperty $Ui[$key] ReadOnly $true}
         Set-LauncherUiProperty $Ui.Status Text 'Restoring selected instances offline, one at a time'
@@ -5791,7 +5922,7 @@ function Invoke-InstanceRestoration {
     $mutex=[Threading.Mutex]::new($false,($Config.RestoreMutexName+'-Restoration-'+$id));$held=$false;$journal=$null;$stage='';$locks=[Collections.Generic.List[object]]::new();$stageLocks=@{}
     try{
         while(-not $held){if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped before instance restoration.')};try{$held=$mutex.WaitOne(500)}catch [Threading.AbandonedMutexException]{$held=$true}}
-        Enter-EmulatorRestoreSlot;if($PoolWorkerControl){$PoolWorkerControl.ActiveRestoration=$true};$script:ReplacementFileTransaction=$true;if(-not (Read-PendingInstanceRestoration)){Write-LauncherInstanceRestorationRequest $Config $id ([string]$script:PendingRecoveryReason)};$journal=Read-PendingInstanceRestoration;if(-not $journal){Reset-InstanceRestorationRuntime;return}
+        Enter-EmulatorRestoreSlot;if($PoolWorkerControl){$PoolWorkerControl.ActiveRestoration=$true};$script:ReplacementFileTransaction=$true;if($Config.PendingOnlyToken){$currentRequest=Read-PendingInstanceRestoration;if(!$currentRequest -or $currentRequest.Token -cne $Config.PendingOnlyToken){throw 'Pending request changed before restoration.'}}elseif(-not (Read-PendingInstanceRestoration)){Write-LauncherInstanceRestorationRequest $Config $id ([string]$script:PendingRecoveryReason)};$journal=Read-PendingInstanceRestoration;if(-not $journal){Reset-InstanceRestorationRuntime;return}
         $cache=Get-LauncherIdentityCache $Config ([string]$journal.CacheToken) -Verify
         $journal|Add-Member NoteProperty CacheToken $cache.Token -Force;$journal.Phase='Closing';Write-TemplateStageManifest $path $journal;Set-EmulatorLiveObservation -EmulatorState InstanceRestoring -ResetApps
         if($Config.ManualOfflineRestoration){Assert-LauncherManualTargetClosed $Config @($id)}else{Close-InstanceForRestoration -OldId $id -Settings $Config -Journal $journal -JournalPath $path};Assert-InstanceRestorationClosed $Config $id $journal
@@ -5800,7 +5931,7 @@ function Invoke-InstanceRestoration {
         $backup=Get-LauncherPinnedNativeBackup $Config $id $journal;if(-not $backup){throw 'This instance has no complete saved backup.'};$native=Test-LauncherNativeBackup $backup
         if(-not $native){throw 'Create a native instance backup before using instance restoration.'}
         if($native -and -not $journal.BackupManifest){$journal|Add-Member NoteProperty BackupManifest $backup.Manifest -Force}
-        foreach($file in @($cache.Manifest.Files)){$locks.Add([IO.File]::Open((Join-Path $cache.Directory $file.Name),'Open','Read','Read'))}
+        foreach($file in @($cache.Manifest.Files)){if($file.Name -match '^(?:delta-[0-9]+[.]bin|sdcard[.]vmdk)$'){continue};$locks.Add([IO.File]::Open((Join-Path $cache.Directory $file.Name),'Open','Read','Read'))}
         $attempt=[guid]::NewGuid().ToString('N');$stage=Join-Path $root ('.session-recovery-'+$attempt);[IO.Directory]::CreateDirectory($stage)|Out-Null;Protect-DiskBackupDirectory $stage
         $journal|Add-Member NoteProperty AttemptToken $attempt -Force;$journal|Add-Member NoteProperty StagePath $stage -Force;$journal|Add-Member NoteProperty NativeRestoration $native -Force;$journal|Add-Member NoteProperty Step 'Preparing' -Force
         $targetConfig=Join-Path $vms "config/leidian$id.config";$targetVm=Join-Path $root 'leidian.vbox'
@@ -12729,7 +12860,7 @@ function Show-LauncherUi {
     ;
     
     $hint=New-Object Windows.Forms.Label;$Ui.AppDataHint=$hint;$hint.Dock='Fill';$hint.Padding=[Windows.Forms.Padding]::new(2,7,2,0);$hint.ForeColor=[Drawing.Color]::FromArgb(153,169,190);$accountLayout.Controls.Add($hint,0,2)
-    $logTab=New-Object Windows.Forms.TabPage;$logTab.Text='Live log';$Ui.LogTab=$logTab;$tabs.TabPages.Add($logTab)
+    $logTab=New-Object Windows.Forms.TabPage;$logTab.Text='Live log';$Ui.LogTab=$logTab
     $logPanel=New-Object Windows.Forms.GroupBox;$logPanel.Text='Live log';$logPanel.Dock='Fill';$logPanel.Padding=[Windows.Forms.Padding]::new(7);$logTab.Controls.Add($logPanel)
     $logLayout=New-Object Windows.Forms.TableLayoutPanel;$logLayout.Dock='Fill';$logLayout.ColumnCount=1;$logLayout.RowCount=2
     $null=$logLayout.RowStyles.Add([Windows.Forms.RowStyle]::new([Windows.Forms.SizeType]::Absolute,38));$null=$logLayout.RowStyles.Add([Windows.Forms.RowStyle]::new([Windows.Forms.SizeType]::Percent,100));$logPanel.Controls.Add($logLayout)
@@ -12774,6 +12905,7 @@ function Show-LauncherUi {
         }
     })
     Initialize-LauncherManualRestorationTab
+    $tabs.TabPages.Add($logTab)
     $timer=New-Object Windows.Forms.Timer;$Ui.Timer=$timer;$timer.Interval=1000
     $timer.Add_Tick({try{Update-LauncherUi}catch{Add-LauncherUiLog ('UI refresh: '+$_.Exception.Message+"`r`n")}})
     try {
