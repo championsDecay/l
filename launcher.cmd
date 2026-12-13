@@ -151,7 +151,7 @@ function Start-LauncherUiManualRestoration {
     try{
         $null=$worker.AddScript('param($Definitions,$Settings,$Ids,$StopPath);$ErrorActionPreference="Stop";. ([scriptblock]::Create($Definitions));Invoke-LauncherManualRestoration $Settings $Ids $StopPath').AddArgument($definitions).AddArgument($settings).AddArgument($ids).AddArgument($stop)
         $Ui.ManualRestoreTask=@{Worker=$worker;Handle=$worker.BeginInvoke();StopPath=$stop;InfoRead=0;StatePath=(Get-LauncherManualRestorePath $settings)}
-        foreach($key in @('Start','Stop','Save','Reload','Reset','Renew','UpdateLicense','SkipRepair','ExportData','ImportData','AccountForm','Arrange','InstancesPerRow','ServerGroup','PiaGroup','PiaRefresh','PiaCaptureCurrent','LaunchMode','ForceClose','StopClose','CloseEmulators','UsePlaceId','PlaceId')){Set-LauncherUiProperty $Ui[$key] Enabled $false}
+        foreach($key in @('Start','Stop','Save','Reload','Reset','Renew','UpdateLicense','SkipRepair','ExportData','ImportData','AccountForm','Arrange','InstancesPerRow','ServerGroup','PiaGroup','PiaRefresh','PiaCaptureCurrent','LaunchMode','ForceClose','StopClose','CloseEmulators','JoinMode','PlaceId')){Set-LauncherUiProperty $Ui[$key] Enabled $false}
         foreach($key in @('Settings','ServerLinks','GroupServerLink','EndpointProxy')){Set-LauncherUiProperty $Ui[$key] ReadOnly $true}
         Set-LauncherUiProperty $Ui.Status Text 'Restoring selected instances offline, one at a time'
         Add-LauncherUiLog ('Manual instance restoration requested: '+($ids -join ', ')+".`r`n")
@@ -184,22 +184,28 @@ public static class LauncherDisplayKeepAlive {
     [LauncherDisplayKeepAlive]::Start([string]$Config.StopFilePath)
 }
 function Stop-LauncherDisplayKeepAlive {if('LauncherDisplayKeepAlive' -as [type]){[LauncherDisplayKeepAlive]::Stop()}}
-function Update-LauncherPlaceIdControls {
-    if(-not $Ui.UsePlaceId -or -not $Ui.PlaceId){return}
-    $allowed=(-not (Test-LauncherRunning $Ui.Directory) -and -not $Ui.ForceClosePending -and -not $Ui.ForceCloseTask -and -not $Ui.ExportTask -and -not $Ui.ImportTask -and -not $Ui.RenewTask -and -not (Test-LauncherUiVpnOnly) -and (-not $Ui.ServerGroup -or $Ui.ServerGroup.SelectedIndex -le 0))
-    Set-LauncherUiProperty $Ui.UsePlaceId Enabled $allowed
-    Set-LauncherUiProperty $Ui.PlaceId Enabled ([bool]($allowed -and $Ui.UsePlaceId.Checked))
+function Update-LauncherJoinControls {
+    if(-not $Ui.JoinMode -or -not $Ui.PlaceId){return}
+    $games=-not (Test-LauncherUiNoGames)
+    foreach($key in 'EndpointProxy','ProxyLabel'){Set-LauncherUiProperty $Ui[$key] Visible (-not (Test-LauncherUiEmulatorOnly))}
+    $allowed=($games -and -not (Test-LauncherRunning $Ui.Directory) -and -not $Ui.ForceClosePending -and -not $Ui.ForceCloseTask -and -not $Ui.ExportTask -and -not $Ui.ImportTask -and -not $Ui.RenewTask -and -not $Ui.ManualRestoreTask -and -not $Ui.AccountFormTask)
+    $byId=$Ui.JoinMode.SelectedIndex -eq 1
+    $group=$Ui.ServerGroup -and $Ui.ServerGroup.SelectedIndex -gt 0
+    Set-LauncherUiProperty $Ui.JoinMode Enabled $allowed
+    Set-LauncherUiProperty $Ui.PlaceId Enabled ($allowed -and $byId)
+    foreach($key in 'PlaceId','PlaceHint'){Set-LauncherUiProperty $Ui[$key] Visible ($games -and $byId)}
+    foreach($key in 'LinkLabel','ServerLinks','LinkCount'){Set-LauncherUiProperty $Ui[$key] Visible ($games -and -not $byId -and -not $group)}
+    foreach($key in 'GroupLinkLabel','GroupServerLink'){Set-LauncherUiProperty $Ui[$key] Visible ($games -and -not $byId -and $group)}
 }
 function Get-LauncherPlaceIdLink {
     param($Settings)
     $value=([string]$Settings.AllEmulatorsPlaceId).Trim();$id=0L
-    if($value -notmatch '^[1-9][0-9]{0,18}$' -or -not [long]::TryParse($value,[ref]$id) -or $id -le 0){throw 'Enter a valid numeric Place ID for All emulators + Games + VPN.'}
+    if($value -notmatch '^[1-9][0-9]{0,18}$' -or -not [long]::TryParse($value,[ref]$id) -or $id -le 0){throw 'Enter a positive numeric Game ID (Roblox Place ID) before starting.'}
     return ('https://www.roblox.com/games/start?placeId='+$value)
 }
 function Test-LauncherPlaceIdJoin {
-    param($Settings,[int]$Group=-1)
-    if($Group -lt 0){$Group=[int]$Settings.LauncherServerGroup}
-    return (-not $Settings.LauncherVpnOnly -and $Group -eq 0 -and [string]$Settings.AllEmulatorsUsePlaceId -eq '1')
+    param($Settings)
+    return (-not $Settings.LauncherVpnOnly -and [string]$Settings.AllEmulatorsUsePlaceId -eq '1')
 }
 function Update-LauncherSettingsScrollLayout {
     if(-not $Ui.SettingsScroll -or -not $Ui.Settings -or $Ui.SettingsScrollSizing){return}
@@ -2649,19 +2655,24 @@ function Get-OfflineBackupPackageIssues {
     finally{if($reader){$reader.Dispose()};if($stream){$stream.Dispose()}}
 }
 
+function Assert-LauncherJoinSelection {
+    param($Settings,[int]$Group=0)
+    if($Settings.LauncherVpnOnly){return}
+    if(Test-LauncherPlaceIdJoin $Settings){$null=Get-LauncherPlaceIdLink $Settings;return}
+    if($Group -gt 0){Assert-LauncherGroupServerLink ([string]$Settings.GroupServerLink) -Required;return}
+    $links=@($Settings.ServerLinks|Where-Object{-not [string]::IsNullOrWhiteSpace([string]$_)})
+    if(-not $links.Count){throw 'Enter at least one server link before starting.'}
+    $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach($link in $links){
+        $uri=$null
+        if(-not [Uri]::TryCreate($link,[UriKind]::Absolute,[ref]$uri) -or $uri.Scheme -ne 'https' -or $link -match '[\r\n]'){throw 'Enter one complete HTTPS server link per line.'}
+        if(-not $seen.Add($link)){throw 'Duplicate server link. Add a different server link for each group of emulators.'}
+    }
+}
 function Assert-LauncherStartupConnections {
     param($Settings,[int]$Group=0)
-    $missing=[Collections.Generic.List[string]]::new()
-    if($Group -gt 0 -and -not $Settings.LauncherVpnOnly){
-        if([string]::IsNullOrWhiteSpace([string]$Settings.GroupServerLink)){$missing.Add('Group server link')}
-    }elseif(Test-LauncherPlaceIdJoin $Settings $Group){
-        $null=Get-LauncherPlaceIdLink $Settings
-    }else{
-        $links=@($Settings.ServerLinks|Where-Object{-not [string]::IsNullOrWhiteSpace([string]$_)})
-        if(-not $links.Count -and [string]::IsNullOrWhiteSpace([string]$Settings.ServerLink)){$missing.Add('Server links')}
-    }
-    if([string]::IsNullOrWhiteSpace([string]$Settings.RobloxEndpointProxy)){$missing.Add('Roblox endpoint proxy')}
-    if($missing.Count){throw ('Cannot start. Fill in: '+($missing -join ', ')+'.')}
+    Assert-LauncherJoinSelection $Settings $Group
+    if([string]::IsNullOrWhiteSpace([string]$Settings.RobloxEndpointProxy)){throw 'Enter the Roblox endpoint proxy before starting.'}
 }
 
 function Get-LauncherSupportedConfigValues {
@@ -2839,10 +2850,11 @@ function New-LauncherLaunchModeControl {
     param($Panel)
     $control=[Windows.Forms.ComboBox]::new();$control.DropDownStyle='DropDownList';$control.Size=[Drawing.Size]::new(150,30)
     $control.Margin=[Windows.Forms.Padding]::new(0,4,6,4);$control.AccessibleName='Launch mode'
-    $control.Items.AddRange([object[]]@('Games + VPN','VPN only (all)'));$control.SelectedIndex=0;$Panel.Controls.Add($control)
+    $control.Items.AddRange([object[]]@('Games + VPN','VPN only (all)','Emulator only'));$control.SelectedIndex=0;$Panel.Controls.Add($control)
     $control.Add_SelectedIndexChanged({
-        if(Test-LauncherUiVpnOnly){$Ui.ServerGroup.SelectedIndex=0}
-        if($Ui.ServerGroup){$Ui.ServerGroup.Enabled=(-not (Test-LauncherUiVpnOnly) -and -not (Test-LauncherRunning $Ui.Directory))}
+        if(Test-LauncherUiNoGames){$Ui.ServerGroup.SelectedIndex=0}
+        if($Ui.ServerGroup){$Ui.ServerGroup.Enabled=(-not (Test-LauncherUiNoGames) -and -not (Test-LauncherRunning $Ui.Directory))}
+        Update-LauncherJoinControls
         Save-LauncherLaunchChoices
     })
     return $control
@@ -2875,7 +2887,7 @@ function Invoke-LauncherVpnOnlyFlow {
     return 'Monitoring'
 }
 function Restore-LauncherEmulatorGroupChoice {
-    if($null -eq $Ui.PendingEmulatorGroup -or -not $Ui.ServerGroup -or (Test-LauncherUiVpnOnly)){return}
+    if($null -eq $Ui.PendingEmulatorGroup -or -not $Ui.ServerGroup -or (Test-LauncherUiNoGames)){return}
     if([int]$Ui.PendingEmulatorGroup -ge $Ui.ServerGroup.Items.Count){return}
     $Ui.RestoringLaunchChoices=$true
     try{$Ui.ServerGroup.SelectedIndex=[int]$Ui.PendingEmulatorGroup;$Ui.PendingEmulatorGroup=$null}finally{$Ui.RestoringLaunchChoices=$false}
@@ -2898,8 +2910,8 @@ function Restore-LauncherLaunchChoices {
     try{
         $group=0;$null=[int]::TryParse([string]$values.SelectedEmulatorGroup,[ref]$group)
         $Ui.PendingEmulatorGroup=[math]::Max(0,$group)
-        $Ui.LaunchMode.SelectedIndex=if($values.LaunchMode -ieq 'VpnOnly'){1}else{0}
-        if(Test-LauncherUiVpnOnly){$Ui.ServerGroup.SelectedIndex=0;$Ui.PendingEmulatorGroup=0}
+        $Ui.LaunchMode.SelectedIndex=if($values.LaunchMode -eq 'EmulatorOnly'){2}elseif($values.LaunchMode -eq 'VpnOnly'){1}else{0}
+        if(Test-LauncherUiNoGames){$Ui.ServerGroup.SelectedIndex=0;$Ui.PendingEmulatorGroup=0}
         elseif($Ui.PendingEmulatorGroup -lt $Ui.ServerGroup.Items.Count){$Ui.ServerGroup.SelectedIndex=$Ui.PendingEmulatorGroup;$Ui.PendingEmulatorGroup=$null}
     }finally{$Ui.RestoringLaunchChoices=$false}
 }
@@ -2912,6 +2924,13 @@ function Assert-LauncherVpnOnlyInstanceRestorationSafe {
     $root=Join-Path $Settings.LdPlayerInstallPath "vms/leidian$Id"
     foreach($path in @((Join-Path $root 'data.vmdk'),(Join-Path $root 'sdcard.vmdk'),(Join-Path $root 'leidian.vbox'),(Join-Path $Settings.LdPlayerInstallPath "vms/config/leidian$Id.config"))){if(-not [IO.File]::Exists($path)){throw "Finish recovery for LDPlayer $Id in Games + VPN before using VPN-only mode; live emulator files are missing."}}
 }
+function Test-LauncherUiEmulatorOnly {return ($Ui.LaunchMode -and $Ui.LaunchMode.SelectedIndex -eq 2)}
+function Test-LauncherUiNoGames {return ($Ui.LaunchMode -and $Ui.LaunchMode.SelectedIndex -gt 0)}
+function Get-LauncherSelectedLaunchMode {
+    if(Test-LauncherUiEmulatorOnly){return 'EmulatorOnly'}
+    if(Test-LauncherUiVpnOnly){return 'VpnOnly'}
+    return 'GamesAndVpn'
+}
 function Test-LauncherUiVpnOnly {
     return ($Ui.LaunchMode -and $Ui.LaunchMode.SelectedIndex -eq 1)
 }
@@ -2919,7 +2938,7 @@ function Save-LauncherLaunchChoices {
     if($Ui.RestoringLaunchChoices -or -not $Ui.ConfigPath -or (Test-LauncherRunning $Ui.Directory)){return}
     $values=@{}
     if($Ui.ServerGroup){$values.SelectedEmulatorGroup=[string][math]::Max(0,$Ui.ServerGroup.SelectedIndex)}
-    if($Ui.LaunchMode){$values.LaunchMode=if(Test-LauncherUiVpnOnly){'VpnOnly'}else{'GamesAndVpn'}}
+    if($Ui.LaunchMode){$values.LaunchMode=Get-LauncherSelectedLaunchMode}
     if($Ui.PiaGroup -and -not $Ui.PiaGroupsUnavailable){$values.PiaServerGroup=[string]$Ui.PiaSelectedCountry}
     try{Set-LauncherConfigValues $Ui.ConfigPath $values}catch{Add-LauncherUiLog ('Launch choices could not be saved: '+$_.Exception.Message+"`r`n")}
 }
@@ -4098,6 +4117,7 @@ function New-LauncherServerGroupControl {
     $selector=New-Object Windows.Forms.ComboBox
     $selector.DropDownStyle='DropDownList';$selector.Size=[Drawing.Size]::new(150,30);$selector.Margin=[Windows.Forms.Padding]::new(0,9,8,4)
     $selector.AccessibleName='Emulator batch';$selector.Items.Add('All emulators')|Out-Null;$selector.SelectedIndex=0
+    $selector.Add_SelectedIndexChanged({Update-LauncherJoinControls})
     $selector.Add_SelectionChangeCommitted({$Ui.PendingEmulatorGroup=$null;Save-LauncherLaunchChoices})
     return $selector
 }
@@ -4125,7 +4145,7 @@ function Initialize-LauncherServerGroup {
     param($Settings,[string]$Selection=$env:LAUNCHER_SERVER_LINK_GROUP)
     if([string]::IsNullOrWhiteSpace($Selection) -or $Selection -eq '0'){return}
     $number=0;if(-not [int]::TryParse($Selection,[ref]$number) -or $number -lt 1){throw 'Choose an emulator group or All emulators.'}
-    Assert-LauncherGroupServerLink ([string]$Settings.GroupServerLink) -Required
+    Assert-LauncherJoinSelection $Settings $number
     $rows=@(Get-LauncherBatchAssignments $Settings|Where-Object GroupNumber -eq $number);if(-not $rows.Count){throw "Group $number has no included emulators."}
     $Settings.LauncherGroupIds=@($rows|ForEach-Object{[int]$_.InstanceId});$Settings.LauncherGroupOrigins=$Settings.LauncherGroupIds;$Settings.LauncherServerGroup=$number;$Settings.LdPlayerIds=$Settings.LauncherGroupIds
     Write-Host ("Group $number : "+($Settings.LauncherGroupIds -join ', ')+'.')
@@ -6489,6 +6509,7 @@ function Register-AppAttemptFailure {
 }
 function Get-LauncherEndpointUiModel {
     param($Endpoint,[bool]$Running,[switch]$Resetting,[switch]$Unavailable,[datetime]$Now=[datetime]::UtcNow)
+    if($Running -and $Ui.EmulatorOnlyRun){return @{Text='Roblox endpoint: off (emulator only)';Color='Neutral';Detail='Only LDPlayer status is monitored.'}}
     if($Running -and $Ui.VpnOnlyRun){return @{Text='Roblox endpoint: off (VPN only)';Color='Neutral';Detail='VPN-only mode does not query game accounts.'}}
     $last=''
     if($Endpoint -and [long]$Endpoint.LastSuccessTicks -gt 0){
@@ -8073,9 +8094,7 @@ function Read-FlowConfig {
     if ($numberedLinks.Count -eq 0) { $entries=@($values.ServerLink) }
     foreach ($link in $entries) {
         if (-not $link) { continue }
-        $uri=$null
-        if (-not [Uri]::TryCreate($link,[UriKind]::Absolute,[ref]$uri) -or $uri.Scheme -ne 'https') { throw 'Each ServerLink entry must be a complete https link.' }
-        if ($links.Contains($link)) { throw 'Duplicate server link. Add a different server link for each group of emulators.' }
+        # Validate the active join method at Start, after the group is known.
         $links.Add($link)
     }
     
@@ -8160,9 +8179,10 @@ function Get-EmulatorServerAssignments {
     param($Settings)
     if($Settings.LauncherVpnOnly){foreach($id in @($Settings.LdPlayerIds|Sort-Object -Unique)){[pscustomobject]@{InstanceId=[int]$id;ServerLink='';LinkNumber=0}};return}
     if(-not $Settings.LauncherServerGroup){return @(Get-AllLauncherServerAssignments $Settings)}
-    Assert-LauncherGroupServerLink ([string]$Settings.GroupServerLink) -Required
+    if(Test-LauncherPlaceIdJoin $Settings){$destination=Get-LauncherPlaceIdLink $Settings}
+    else{Assert-LauncherGroupServerLink ([string]$Settings.GroupServerLink) -Required;$destination=$Settings.GroupServerLink}
     foreach($id in @($Settings.LdPlayerIds|Sort-Object -Unique)){
-        if(Test-LauncherServerGroupId $Settings ([int]$id)){[pscustomobject]@{InstanceId=[int]$id;ServerLink=$Settings.GroupServerLink;LinkNumber=[int]$Settings.LauncherServerGroup}}
+        if(Test-LauncherServerGroupId $Settings ([int]$id)){[pscustomobject]@{InstanceId=[int]$id;ServerLink=$destination;LinkNumber=[int]$Settings.LauncherServerGroup}}
     }
 }
 
@@ -8474,6 +8494,65 @@ function Wait-LoadingActionPermission {
     if($reported){Write-FlowStatus 'Loading slot available. Continuing setup.'}
 }
 
+function Get-LauncherEmulatorOnlySettings {
+    param([string]$Path)
+    $settings=Get-LauncherWindowLayoutSettings $Path
+    Assert-LauncherRenewalFinished $settings
+    $sha=[Security.Cryptography.SHA256]::Create()
+    try{$key=[BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($settings.LdPlayerInstallPath.ToLowerInvariant()))).Replace('-','').Substring(0,24)}finally{$sha.Dispose()}
+    $settings.RestoreStateDirectory=Join-Path (Get-LauncherConfigRoot $Path) ('restore/'+$key)
+    $settings.MaxLoadingInstances=[math]::Max(1,[int](Read-LauncherUiConfig $Path).MaxLoadingInstances)
+    return $settings
+}
+function Invoke-LauncherEmulatorOnly {
+    param($Settings,[string]$Directory)
+    $Config=$Settings
+    $retry=@{};$lastStatus='';$lastError=''
+    Write-Host 'Emulator only. Monitoring installed, non-excluded LDPlayer instances.'
+    while(-not (Test-FlowStopRequested)){
+        try{
+            $inventory=Get-BootInventory $Settings
+            $lastError=''
+        }catch{
+            $detail=$_.Exception.Message
+            if($detail -ne $lastError){Write-Host ("Cannot read emulator status. Retrying. "+$detail);$lastError=$detail}
+            Start-Sleep -Seconds 2
+            continue
+        }
+        $ids=@($inventory.Keys|Where-Object{$_ -gt 0 -and $Settings.ExcludedLdPlayerIds -notcontains $_}|Sort-Object)
+        if(-not $ids.Count){throw 'No installed non-excluded emulators are available.'}
+        $now=[datetime]::UtcNow;$loading=0;$next=0
+        $rows=@(foreach($id in $ids){
+            $row=$inventory[$id]
+            if($row.AndroidStarted){$state='Running';$retry.Remove($id)}
+            elseif($row.UiProcessId -gt 0 -or $row.VmProcessId -gt 0){$state='Opening';$loading++}
+            elseif($retry[$id] -gt $now){$state='Waiting to retry'}
+            else{
+                $state='Closed'
+                if(-not $next){
+                    $pending=Read-PendingInstanceRestoration $Settings $id -IncludeDeferred
+                    if($pending -and ($pending.Phase -eq 'Installing' -or $pending.StagePath -or $pending.AttemptToken)){$state='Skipped (unfinished disk operation)'}
+                    else{$next=$id}
+                }
+            }
+            [pscustomobject]@{Id=$id;Status=$state}
+        })
+        $summary=($rows|ForEach-Object{"$($_.Id)=$($_.Status)"}) -join ','
+        if($summary -cne $lastStatus){
+            Write-TemplateStageManifest (Join-Path $Directory 'worker-status.json') @{EmulatorOnly=$true;Emulators=$rows}
+            $lastStatus=$summary
+        }
+        if($next -and $loading -lt $Settings.MaxLoadingInstances -and -not (Test-FlowStopRequested)){
+            $retry[$next]=$now.AddSeconds(30)
+            try{
+                Write-Host "LDPlayer $next is closed. Opening emulator..."
+                $null=Invoke-Ld -Arguments @('launch','--index',[string]$next)
+            }catch{Write-Host ("LDPlayer $next failed to open. Will retry. "+$_.Exception.Message)}
+        }
+        for($tick=0;$tick -lt 8 -and -not (Test-FlowStopRequested);$tick++){Start-Sleep -Milliseconds 250}
+    }
+    Write-Host 'Emulator monitor stopped. Running instances were left open.'
+}
 function Get-BootInventory {
     param($Settings,[switch]$AllowUnavailable)
     $Config=$Settings
@@ -11434,7 +11513,8 @@ function Read-LauncherUiSettings {
     if($Ui.ManualRestoreTask){throw 'Wait for manual restoration to finish, or cancel it in the Instance restoration tab.'}
 
     $values=Read-LauncherUiConfig $Ui.ConfigPath
-    if($Ui.UsePlaceId){$Ui.UsePlaceId.Checked=([string]$values.AllEmulatorsUsePlaceId -eq '1')};if($Ui.PlaceId){$Ui.PlaceId.Text=[string]$values.AllEmulatorsPlaceId}
+    if($Ui.JoinMode){$Ui.JoinMode.SelectedIndex=if([string]$values.AllEmulatorsUsePlaceId -eq '1'){1}else{0}}
+    if($Ui.PlaceId){$Ui.PlaceId.Text=[string]$values.AllEmulatorsPlaceId}
     if($Ui.InstancesPerRow){$columns=10;if(-not [int]::TryParse([string]$values.InstancesPerRow,[ref]$columns) -or $columns -lt 1 -or $columns -gt 50){throw 'Instances per row must be a whole number from 1 to 50.'};$Ui.LoadingWindowColumns=$true;try{$Ui.InstancesPerRow.Value=$columns}finally{$Ui.LoadingWindowColumns=$false}}
     Update-LauncherPiaGroupChoices -ReloadSelection
     Restore-LauncherLaunchChoices
@@ -11555,15 +11635,13 @@ function Read-LauncherUiSettings {
     $count=20
     if(-not [int]::TryParse([string]$values.ResetInstanceCount,[ref]$count) -or $count -lt 0 -or $count -gt 1000){throw 'The reset count must be a whole number from 0 to 1000, plus template 0.'}
     $Ui.ResetCount.Value=$count
+    Update-LauncherJoinControls
     Update-LauncherUiInputSizes
 }
 
 function Get-LauncherUiServerLinks {
     $links=@($Ui.ServerLinks.Text -split '\r?\n'|ForEach-Object{$_.Trim()}|Where-Object{$_})
-    foreach($link in $links){
-        $uri=$null
-        if(-not [Uri]::TryCreate($link,[UriKind]::Absolute,[ref]$uri) -or $uri.Scheme -ne 'https'){throw 'Enter one complete https server link per line.'}
-    }
+
     return $links
 }
 
@@ -11603,19 +11681,22 @@ function Save-LauncherUiSettings {
         $values[[string]$row.Tag]=[string]$row.Cells[1].Value
     }
     if($Ui.EndpointProxy){$values.RobloxEndpointProxy=$Ui.EndpointProxy.Text.Trim()}
-    Assert-LauncherEndpointProxy ([string]$values.RobloxEndpointProxy)
-    if($Ui.GroupServerLink){$values.GroupServerLink=$Ui.GroupServerLink.Text.Trim();Assert-LauncherGroupServerLink ([string]$values.GroupServerLink)}
+    if(-not (Test-LauncherUiEmulatorOnly)){Assert-LauncherEndpointProxy ([string]$values.RobloxEndpointProxy)}
+    if($Ui.GroupServerLink){$values.GroupServerLink=$Ui.GroupServerLink.Text.Trim()}
 
     if($Ui.PiaGroup -and -not $Ui.PiaGroupsUnavailable){$values.PiaServerGroup=[string]$Ui.PiaSelectedCountry}
     if($Ui.ServerGroup){$values.SelectedEmulatorGroup=[string][math]::Max(0,$Ui.ServerGroup.SelectedIndex)}
-    if($Ui.LaunchMode){$values.LaunchMode=if(Test-LauncherUiVpnOnly){'VpnOnly'}else{'GamesAndVpn'}}
+    if($Ui.LaunchMode){$values.LaunchMode=Get-LauncherSelectedLaunchMode}
     if($Ui.InstancesPerRow){$values.InstancesPerRow=[string][int]$Ui.InstancesPerRow.Value}
-    if($Ui.UsePlaceId){$values.AllEmulatorsUsePlaceId=if($Ui.UsePlaceId.Checked){'1'}else{'0'}};if($Ui.PlaceId){$values.AllEmulatorsPlaceId=$Ui.PlaceId.Text.Trim()}
+    if($Ui.JoinMode){$values.AllEmulatorsUsePlaceId=if($Ui.JoinMode.SelectedIndex -eq 1){'1'}else{'0'}}
+    if($Ui.PlaceId){$values.AllEmulatorsPlaceId=$Ui.PlaceId.Text.Trim()}
     $links=@(Get-LauncherUiServerLinks)
     
     for($i=0;$i -lt $links.Count;$i++){$values['ServerLink.'+($i+1)]=$links[$i]}
-    $values.UniversalAdbInterval=Get-UniversalAdbInterval $values
-    $values.PollInterval=$values.UniversalAdbInterval;$values.MinCheckDelay=$values.UniversalAdbInterval
+    if(-not (Test-LauncherUiEmulatorOnly)){
+        $values.UniversalAdbInterval=Get-UniversalAdbInterval $values
+        $values.PollInterval=$values.UniversalAdbInterval;$values.MinCheckDelay=$values.UniversalAdbInterval
+    }
     Set-LauncherConfigValues -Path $Ui.ConfigPath -Values $values -ReplaceServerLinks
 }
 
@@ -12154,13 +12235,20 @@ function Start-LauncherUiRun {
     if($Ui.ArrangeTask){throw 'Wait for window arrangement to finish.'}
     if($Operation -ceq 'Run'){Clear-LauncherUiLiveLog}
     if($Operation -eq 'Reset'){$settings=Get-LauncherResetSettings $Ui.ConfigPath}
+    elseif(Test-LauncherUiEmulatorOnly){
+        Assert-LauncherResetNotPending $Ui.Directory
+        Save-LauncherUiSettings
+        $settings=Get-LauncherEmulatorOnlySettings $Ui.ConfigPath
+    }
     else{
         Assert-LauncherResetNotPending $Ui.Directory
+        $group=if($Ui.ServerGroup){[math]::Max(0,$Ui.ServerGroup.SelectedIndex)}else{0}
+        $join=@{LauncherVpnOnly=[bool](Test-LauncherUiVpnOnly);AllEmulatorsUsePlaceId=[int]$Ui.JoinMode.SelectedIndex;AllEmulatorsPlaceId=$Ui.PlaceId.Text;GroupServerLink=$Ui.GroupServerLink.Text.Trim();ServerLinks=@(Get-LauncherUiServerLinks)}
+        Assert-LauncherJoinSelection $join $group
         Save-LauncherUiSettings
         $settings=Read-FlowConfig -Path $Ui.ConfigPath
     Assert-LauncherRenewalFinished $settings
         $settings.LauncherVpnOnly=[bool](Test-LauncherUiVpnOnly)
-        $group=if($Ui.ServerGroup){[math]::Max(0,$Ui.ServerGroup.SelectedIndex)}else{0}
         Assert-LauncherStartupConnections $settings $group
         if($Ui.PiaGroup -and -not $Ui.PiaGroupsUnavailable){$settings.PiaServerGroup=[string]$Ui.PiaSelectedCountry}
         $null=Initialize-LauncherPiaGroups $settings -RequireSelection -CachedOnly
@@ -12170,10 +12258,11 @@ function Start-LauncherUiRun {
     $null=New-Item -ItemType Directory -Path $directory
     $mode=if($Operation -eq 'Reset'){'reset'}else{'worker'}
     $info=New-LauncherWorkerStartInfo -LauncherPath $Ui.LauncherPath -Directory $Ui.Directory -RunDirectory $directory -Mode $mode
-    if($Operation -eq 'Run' -and -not (Test-LauncherUiVpnOnly) -and $Ui.ServerGroup -and $Ui.ServerGroup.SelectedIndex -gt 0){Assert-LauncherGroupServerLink ([string]$settings.GroupServerLink) -Required}
-    $info.EnvironmentVariables['LAUNCHER_SERVER_LINK_GROUP']=if($Operation -eq 'Run' -and -not (Test-LauncherUiVpnOnly) -and $Ui.ServerGroup){[string][math]::Max(0,$Ui.ServerGroup.SelectedIndex)}else{'0'}
+    $info.EnvironmentVariables['LAUNCHER_SERVER_LINK_GROUP']=if($Operation -eq 'Run' -and -not (Test-LauncherUiNoGames) -and $Ui.ServerGroup){[string][math]::Max(0,$Ui.ServerGroup.SelectedIndex)}else{'0'}
     $info.EnvironmentVariables['LAUNCHER_VPN_ONLY']=if($Operation -eq 'Run' -and (Test-LauncherUiVpnOnly)){'1'}else{'0'}
     $Ui.VpnOnlyRun=($Operation -eq 'Run' -and (Test-LauncherUiVpnOnly))
+    $Ui.EmulatorOnlyRun=($Operation -eq 'Run' -and (Test-LauncherUiEmulatorOnly))
+    $info.EnvironmentVariables['LAUNCHER_EMULATOR_ONLY']=if($Ui.EmulatorOnlyRun){'1'}else{'0'}
     if($Operation -eq 'Run'){Set-LauncherWorkerLaunchChoices $info $settings}
     $process=New-Object Diagnostics.Process;$process.StartInfo=$info
     Initialize-LauncherOutputReader
@@ -12223,6 +12312,7 @@ function Update-LauncherUiWorkerStatus {
             $statusText=if($entries.Count){$entries -join '  |  '}else{'Waiting for the first checks...'}
             Set-LauncherUiProperty $Ui.EmulatorStatuses Text $statusText
         }
+        if($status.EmulatorOnly){Set-LauncherUiProperty $Ui.Workers Text 'Emulator monitor running';return}
         $items=@(foreach($worker in $status.Workers){
             $name=if($worker.Role -eq 'Monitor'){'Monitor'}elseif($worker.Role -ceq 'Cleanup'){'Cleanup'}else{'Setup '+[int]$worker.Number}
             $value=if($null -eq $worker.InstanceId){'idle'}else{'LDPlayer '+[int]$worker.InstanceId}
@@ -12279,7 +12369,7 @@ function Update-LauncherUi {
             foreach($row in $Ui.Settings.Rows){if($row.Tag -ceq 'ExcludedLdPlayerIds' -and [string]$row.Cells[1].Value -cne [string]$savedSettings.ExcludedLdPlayerIds){$row.Cells[1].Value=[string]$savedSettings.ExcludedLdPlayerIds}}
         }
         if($busy){Set-LauncherUiProperty $Ui.SkipRepair Checked ([bool]($savedSettings.SkipRepairNextStart -eq '1'))}
-        $backup=Resolve-LauncherRecoverySource -Settings $savedSettings -Directory $Ui.Directory
+        if(-not (Test-LauncherUiEmulatorOnly)){$backup=Resolve-LauncherRecoverySource -Settings $savedSettings -Directory $Ui.Directory}
         $backupText=''
         Set-LauncherUiProperty $Ui.Backup Text $backupText
         Set-LauncherUiProperty $Ui.Backup ForeColor ([Drawing.Color]::FromArgb(135,211,159))
@@ -12297,14 +12387,14 @@ function Update-LauncherUi {
     if($Ui.InstancesPerRow){Set-LauncherUiProperty $Ui.InstancesPerRow Enabled (-not $resetBusy -and -not $Ui.ArrangeTask -and -not $forceBusy)}
     if($Ui.ArrangeTask){Set-LauncherUiProperty $Ui.Reset Enabled $false;$canStart=$false}
     $canChooseGroup=$canStart
-    Update-LauncherPlaceIdControls
-    if($canStart){$canStart=Test-LauncherPiaUiReady}
+    Update-LauncherJoinControls
+    if($canStart -and -not (Test-LauncherUiEmulatorOnly)){$canStart=Test-LauncherPiaUiReady}
     Set-LauncherUiProperty $Ui.Start Enabled ([bool]$canStart)
-    if($Ui.PiaGroup){Set-LauncherUiProperty $Ui.PiaGroup Enabled ([bool]($canChooseGroup -and -not $Ui.PiaGroupsUnavailable))}
-    if($Ui.PiaRefresh){Set-LauncherUiProperty $Ui.PiaRefresh Enabled ([bool]$canChooseGroup)}
-    if($Ui.LaunchMode){Set-LauncherUiProperty $Ui.LaunchMode Enabled ([bool]$canChooseGroup)}
+    if($Ui.PiaGroup){Set-LauncherUiProperty $Ui.PiaGroup Enabled ([bool]($canChooseGroup -and -not (Test-LauncherUiEmulatorOnly) -and -not $Ui.PiaGroupsUnavailable))}
+    if($Ui.PiaRefresh){Set-LauncherUiProperty $Ui.PiaRefresh Enabled ([bool]($canChooseGroup -and -not (Test-LauncherUiEmulatorOnly)))}
+    if($Ui.LaunchMode){Set-LauncherUiProperty $Ui.LaunchMode Enabled ([bool](-not $busy -and -not $forceBusy -and -not $Ui.ExportTask -and -not $Ui.ImportTask))}
     if($Ui.GroupServerLink){Set-LauncherUiProperty $Ui.GroupServerLink ReadOnly ([bool]($busy -or $forceBusy -or $Ui.ExportTask -or $Ui.ImportTask))}
-    if($Ui.ServerGroup){Set-LauncherUiProperty $Ui.ServerGroup Enabled ([bool]($canChooseGroup -and -not (Test-LauncherUiVpnOnly)));if($canChooseGroup){Update-LauncherServerGroupChoices}}
+    if($Ui.ServerGroup){Set-LauncherUiProperty $Ui.ServerGroup Enabled ([bool]($canChooseGroup -and -not (Test-LauncherUiNoGames)));if($canChooseGroup){Update-LauncherServerGroupChoices}}
     $status=if($forceBusy){$(if($Ui.CloseCancelRequested){'Cancelling instance shutdown - waiting for the current safe step...'}elseif($Ui.ForceCloseTask){if($Ui.CloseInstances){'Closing apps and running LDPlayer instances...'}else{'Force closing LDPlayer processes...'}}else{'Waiting for current operations to stop before closing LDPlayer...'})}elseif($Ui.StopPending -and $busy){'Stopping - waiting for the current operation to finish...'}elseif($resetBusy){'Resetting emulators - settings are locked'}elseif($busy){'Running - settings are locked'}else{'Stopped - settings can be changed'}
     Set-LauncherUiProperty $Ui.Status Text $status
     Set-LauncherUiProperty $Ui.Status ForeColor $(if($busy){[Drawing.Color]::FromArgb(135,211,159)}else{[Drawing.Color]::FromArgb(153,169,190)})
@@ -12312,7 +12402,7 @@ function Update-LauncherUi {
     Update-LauncherUiWorkerStatus -Running $busy -Record $record
     if($resetBusy){Set-LauncherUiProperty $Ui.Progress Text 'Reset in progress. Stop waits for the current disk operation to finish.'}
     elseif($busy -and $record){
-        Set-LauncherUiProperty $Ui.Progress Text $(if($Ui.VpnOnlyRun){'VPN only: connect PIA, then reopen closed emulators; root OFF.'}else{'Session backups; Roblox endpoint and local readiness marker; root OFF.'}) 
+        Set-LauncherUiProperty $Ui.Progress Text $(if($Ui.EmulatorOnlyRun){'Emulator only: reopening closed emulators. No games, VPN, backups or restoration.'}elseif($Ui.VpnOnlyRun){'VPN only: connect PIA, then reopen closed emulators; root OFF.'}else{'Session backups; Roblox endpoint and local readiness marker; root OFF.'}) 
     }elseif(-not $busy){Set-LauncherUiProperty $Ui.Progress Text ''}
     if($Ui.LastWasBusy -and -not $busy){
         if($Ui.Tabs){$Ui.Tabs.SelectedTab=$Ui.SettingsTab}
@@ -12494,19 +12584,21 @@ function Show-LauncherUi {
     $null=$settingsLayout.RowStyles.Add([Windows.Forms.RowStyle]::new([Windows.Forms.SizeType]::AutoSize));$null=$settingsLayout.RowStyles.Add([Windows.Forms.RowStyle]::new([Windows.Forms.SizeType]::Percent,100));$settingsTab.Controls.Add($settingsLayout)
     $linkPanel=New-Object Windows.Forms.TableLayoutPanel;$linkPanel.Dock='Top';$linkPanel.AutoSize=$true;$linkPanel.ColumnCount=1;$linkPanel.RowCount=8
     $null=$linkPanel.ColumnStyles.Add([Windows.Forms.ColumnStyle]::new([Windows.Forms.SizeType]::Percent,100))
-    $linkLabel=New-Object Windows.Forms.Label;$linkLabel.Text='Server links';$linkLabel.AutoSize=$true;$linkPanel.Controls.Add($linkLabel,0,0)
-    $linksInput=New-Object Windows.Forms.TextBox;$Ui.ServerLinks=$linksInput;$linksInput.Multiline=$true;$linksInput.AcceptsReturn=$true;$linksInput.WordWrap=$true;$linksInput.ScrollBars='Vertical';$linksInput.Dock='Top';$linksInput.Height=48;$linksInput.MaxLength=1048576;$linkPanel.Controls.Add($linksInput,0,1)
-    $linkCount=New-Object Windows.Forms.Label;$Ui.LinkCount=$linkCount;$linkCount.AutoSize=$true;$linkCount.Margin=[Windows.Forms.Padding]::new(3,3,3,10);$linkCount.ForeColor=[Drawing.Color]::FromArgb(153,169,190);$linkPanel.Controls.Add($linkCount,0,7)
-    $proxyInput=New-Object Windows.Forms.TextBox;$Ui.EndpointProxy=$proxyInput;$proxyInput.Dock='Top';$proxyInput.MaxLength=8192;$proxyInput.Margin=[Windows.Forms.Padding]::new(3,5,3,0);$linkPanel.Controls.Add($proxyInput,0,2)
-    $proxyLabel=New-Object Windows.Forms.Label;$proxyLabel.Text='Roblox endpoint proxy (optional): login:password@hostname:port';$proxyLabel.AutoSize=$true;$proxyLabel.Margin=[Windows.Forms.Padding]::new(3,3,3,5);$linkPanel.Controls.Add($proxyLabel,0,3)
-    $groupLinkLabel=New-Object Windows.Forms.Label;$groupLinkLabel.Text='Server link for selected group';$groupLinkLabel.AutoSize=$true;$groupLinkLabel.Margin=[Windows.Forms.Padding]::new(3,8,3,3);$linkPanel.Controls.Add($groupLinkLabel,0,5)
-    $groupLinkInput=New-Object Windows.Forms.TextBox;$Ui.GroupServerLink=$groupLinkInput;$groupLinkInput.Dock='Top';$groupLinkInput.MaxLength=8192;$groupLinkInput.Margin=[Windows.Forms.Padding]::new(3,3,3,8);$linkPanel.Controls.Add($groupLinkInput,0,6)
+    $linkLabel=New-Object Windows.Forms.Label;$Ui.LinkLabel=$linkLabel;$linkLabel.Text='Server links';$linkLabel.AutoSize=$true;$linkPanel.Controls.Add($linkLabel,0,1)
+    $linksInput=New-Object Windows.Forms.TextBox;$Ui.ServerLinks=$linksInput;$linksInput.Multiline=$true;$linksInput.AcceptsReturn=$true;$linksInput.WordWrap=$true;$linksInput.ScrollBars='Vertical';$linksInput.Dock='Top';$linksInput.Height=48;$linksInput.MaxLength=1048576;$linkPanel.Controls.Add($linksInput,0,2)
+    $linkCount=New-Object Windows.Forms.Label;$Ui.LinkCount=$linkCount;$linkCount.AutoSize=$true;$linkCount.Margin=[Windows.Forms.Padding]::new(3,3,3,10);$linkCount.ForeColor=[Drawing.Color]::FromArgb(153,169,190);$linkPanel.Controls.Add($linkCount,0,3)
+    $proxyInput=New-Object Windows.Forms.TextBox;$Ui.EndpointProxy=$proxyInput;$proxyInput.Dock='Top';$proxyInput.MaxLength=8192;$proxyInput.Margin=[Windows.Forms.Padding]::new(3,5,3,0);$linkPanel.Controls.Add($proxyInput,0,7)
+    $proxyLabel=New-Object Windows.Forms.Label;$Ui.ProxyLabel=$proxyLabel;$proxyLabel.Text='Roblox endpoint proxy (required): login:password@hostname:port';$proxyLabel.AutoSize=$true;$proxyLabel.Margin=[Windows.Forms.Padding]::new(3,3,3,5);$linkPanel.Controls.Add($proxyLabel,0,6)
+    $groupLinkLabel=New-Object Windows.Forms.Label;$Ui.GroupLinkLabel=$groupLinkLabel;$groupLinkLabel.Text='Server link for selected group';$groupLinkLabel.AutoSize=$true;$groupLinkLabel.Margin=[Windows.Forms.Padding]::new(3,8,3,3);$linkPanel.Controls.Add($groupLinkLabel,0,4)
+    $groupLinkInput=New-Object Windows.Forms.TextBox;$Ui.GroupServerLink=$groupLinkInput;$groupLinkInput.Dock='Top';$groupLinkInput.MaxLength=8192;$groupLinkInput.Margin=[Windows.Forms.Padding]::new(3,3,3,8);$linkPanel.Controls.Add($groupLinkInput,0,5)
 
     $placePanel=[Windows.Forms.FlowLayoutPanel]::new();$placePanel.Dock='Top';$placePanel.AutoSize=$true;$placePanel.WrapContents=$true;$placePanel.Margin=[Windows.Forms.Padding]::new(3,6,3,3)
-    $usePlace=[Windows.Forms.CheckBox]::new();$usePlace.Text='All emulators: join by Place ID';$usePlace.AutoSize=$true;$usePlace.Margin=[Windows.Forms.Padding]::new(0,5,8,3);$Ui.UsePlaceId=$usePlace;$placePanel.Controls.Add($usePlace)
-    $placeInput=[Windows.Forms.TextBox]::new();$placeInput.Width=180;$placeInput.MaxLength=19;$placeInput.AccessibleName='Place ID for All emulators and Games plus VPN';$Ui.PlaceId=$placeInput;$placePanel.Controls.Add($placeInput)
-    $placeHint=[Windows.Forms.Label]::new();$placeHint.Text='Public server; Games + VPN only';$placeHint.AutoSize=$true;$placeHint.Margin=[Windows.Forms.Padding]::new(6,5,0,3);$placePanel.Controls.Add($placeHint)
-    $usePlace.Add_CheckedChanged({Update-LauncherPlaceIdControls});$linkPanel.Controls.Add($placePanel,0,4)
+    $joinLabel=[Windows.Forms.Label]::new();$joinLabel.Text='Join using';$joinLabel.AutoSize=$true;$joinLabel.Margin=[Windows.Forms.Padding]::new(0,5,8,3);$placePanel.Controls.Add($joinLabel)
+    $joinMode=[Windows.Forms.ComboBox]::new();$Ui.JoinMode=$joinMode;$joinMode.DropDownStyle='DropDownList';$joinMode.Width=146;$joinMode.AccessibleName='Join using'
+    $joinMode.Items.AddRange([object[]]@('Server link','Game ID'));$joinMode.SelectedIndex=0;$placePanel.Controls.Add($joinMode)
+    $placeInput=[Windows.Forms.TextBox]::new();$placeInput.Width=180;$placeInput.MaxLength=19;$placeInput.AccessibleName='Game ID (Roblox Place ID)';$Ui.PlaceId=$placeInput;$placePanel.Controls.Add($placeInput)
+    $placeHint=[Windows.Forms.Label]::new();$Ui.PlaceHint=$placeHint;$placeHint.Text='Roblox Place ID for a public server';$placeHint.AutoSize=$true;$placeHint.Margin=[Windows.Forms.Padding]::new(6,5,0,3);$placePanel.Controls.Add($placeHint)
+    $joinMode.Add_SelectedIndexChanged({Update-LauncherJoinControls});$linkPanel.Controls.Add($placePanel,0,0)
     $settingsLayout.Controls.Add($linkPanel,0,0);$settingsLayout.Controls.Add($grid,0,1)
     Initialize-LauncherSettingsScroll $settingsLayout $linkPanel $grid $settingsTab
     $linksInput.Add_TextChanged({Update-LauncherUiInputSizes -Part Links});$linksInput.Add_SizeChanged({Update-LauncherUiInputSizes -Part Links})
@@ -12634,6 +12726,12 @@ try {
         exit 0
     }
     Assert-LauncherResetNotPending ((Get-LauncherConfigRoot $configPath))
+    if(($env:LAUNCHER_FLOW_MODE -eq 'worker' -and $env:LAUNCHER_EMULATOR_ONLY -eq '1') -or ($env:LAUNCHER_FLOW_MODE -eq 'console' -and (Read-LauncherUiConfig $configPath).LaunchMode -eq 'EmulatorOnly')){
+        $Config=Get-LauncherEmulatorOnlySettings $configPath
+        $Config.StopFilePath=Join-Path $runDirectory 'stop.request'
+        Invoke-LauncherEmulatorOnly $Config $runDirectory
+        exit 0
+    }
     $Config = Read-FlowConfig -Path $configPath
     Apply-LauncherWorkerLaunchChoices $Config
     $startupGroup=0;if($env:LAUNCHER_SERVER_LINK_GROUP){$null=[int]::TryParse($env:LAUNCHER_SERVER_LINK_GROUP,[ref]$startupGroup)}
