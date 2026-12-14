@@ -174,20 +174,253 @@ function Get-LauncherManualRestoreCandidates {
         [pscustomobject]@{Id=[int]$id;Offline=[bool]$offline;Ready=$ready;Pending=[bool]$job;PendingKey=$job.Key;Label="LDPlayer $id | $prefix$state | $detail"}
     }
 }
+function Remove-LauncherPendingRequest {
+    param($Settings,[int]$Id,[string]$Expected)
+    if($Id -le 0 -or $Settings.ExcludedLdPlayerIds -contains $Id -or !$Expected){throw 'Select a pending, included emulator.'}
+    $batchMutex=[Threading.Mutex]::new($false,($Settings.RestoreMutexName+'-PendingList'));$batchHeld=$false
+    $mutex=[Threading.Mutex]::new($false,($Settings.RestoreMutexName+'-Restoration-'+$Id));$held=$false
+    try{
+        try{$held=$mutex.WaitOne(0)}catch [Threading.AbandonedMutexException]{$held=$true}
+        if(!$held){throw 'Restoration is active. Wait for it to finish.'}
+        try{$batchHeld=$batchMutex.WaitOne(2000)}catch [Threading.AbandonedMutexException]{$batchHeld=$true}
+        if(!$batchHeld){throw 'Pending list is busy. Retry shortly.'}
+        $work=Get-LauncherPendingOfflineWork $Settings
+        $job=$work.Jobs[$Id]
+        if(!$job -or $job.Error -or $job.Key -cne $Expected){throw 'The pending request changed. Refresh and try again.'}
+        $entry=$job.Entry
+        if($entry -and ($entry.Phase -notin @('Queued','Closing','Preparing') -or $entry.AttemptToken -or $entry.StagePath -or $entry.Step -or $entry.NativeRestoration)){
+            throw 'Disk restoration has already started. Finish the pending restoration to protect the emulator.'
+        }
+        $path=Get-InstanceRestorationPath $Settings $Id
+        Assert-LauncherManagedPath $path (Get-LauncherRecoveryPaths $Settings).State
+        if($job.Row){
+            $work.Batch.Rows=@($work.Batch.Rows|Where-Object{[int]$_.Id -ne $Id})
+            $work.Batch.Phase=if(@($work.Batch.Rows|Where-Object Phase -CNE 'Completed').Count){'Paused'}else{'Completed'}
+            Write-TemplateStageManifest $work.Path $work.Batch
+        }
+        if($entry){[IO.File]::Delete($path)}
+    }finally{if($batchHeld){$batchMutex.ReleaseMutex()};$batchMutex.Dispose();if($held){$mutex.ReleaseMutex()};$mutex.Dispose()}
+}
+function Invoke-LauncherLiveVpnChange {
+    if(Read-LauncherPiaCaptureRequest){throw 'Finish or cancel Save current VPN location first.'}
+    $owner=(Get-BootInventory $Config)[$InstanceIndex]
+    if(!$owner.AndroidStarted -or $owner.ProcessId -le 0){throw 'Wait for Android to finish starting before changing VPN.'}
+    $script:AppDataBootIdentity=[long]$owner.ProcessId
+    $old=Read-LauncherPiaAssignment
+    $script:PiaReservedNext=$null;$script:PiaRejected=@{}
+    if($old){$script:PiaRejected[[string]$old.LocationId]=$true}
+    try{$location=Get-LauncherUnassignedPiaCandidate}
+    finally{$script:PiaRejected=@{};$script:PiaWaitingForLocation=$false}
+    if(!$location.Id -or $location.Id -ceq $old.LocationId){throw 'No different VPN location is available.'}
+    if(Test-LauncherRunningGameApp){
+        foreach($package in $Config.GamePackages){$null=Invoke-Ld -Arguments @('killapp','--index',"$InstanceIndex",'--packagename',$package)}
+        if(Test-LauncherRunningGameApp){throw 'Game apps are still running. VPN change cancelled.'}
+    }
+    $script:VpnVerifiedBoot=0;$script:PiaSelectedLocationId=[string]$location.Id
+    $script:LiveVpnDeadline=[datetime]::UtcNow.AddSeconds([math]::Max(120,4*[int]$Config.CommandTimeout+2*[int]$Config.PiaProtectedTimeout))
+    try{$name=Invoke-LauncherPiaAssignedConnection -Assignment @{LocationId=$location.Id} -ReservedLocation $location}finally{$script:LiveVpnDeadline=$null}
+    if($name -cne $location.Name -or !(Test-LauncherPiaInternet)){throw 'The new VPN connection did not pass verification.'}
+    $screen=Get-LauncherPiaUi ((Get-LauncherVpnTime).AddSeconds([int]$Config.CommandTimeout))
+    if(!(Test-LauncherPiaLocation $screen $name)){throw 'PIA did not confirm the selected location.'}
+    $ip=Get-LauncherPiaPublicIp
+    if(!(Save-LauncherPiaSuccessfulAssignment $name $ip -ChangeFrom ([string]$old.LocationId))){throw 'That location or IP is already assigned. The previous assignment was kept.'}
+    $script:VpnVerifiedBoot=$script:AppDataBootIdentity;$script:PiaVerifiedGroup=$Config.PiaServerGroup
+    $script:PiaPendingProtected=$null;$script:PiaRecoveryPending=$false;$script:VpnConnectionFailureCount=0
+    try{Hide-LauncherPia}catch{}
+    return "VPN assignment saved - $name"
+}
+function Invoke-LauncherLiveAction {
+    param($Record,$Request,[switch]$EmulatorOnly)
+    $id=[int]$Record.Id;$InstanceIndex=$id
+    if($id -le 0 -or $Config.ExcludedLdPlayerIds -contains $id -or $Request.Id -ne $id -or $Request.Token -cnotmatch '^[a-f0-9]{32}$'){throw 'Invalid live action target.'}
+    if(Test-FlowStopRequested){throw 'The tool is stopping.'}
+    if($EmulatorOnly -and $Request.Action -notin @('License','Remove')){throw 'This action needs Games + VPN or VPN only.'}
+    if($Request.Action -ceq 'Remove'){
+        Remove-LauncherPendingRequest $Config $id $Request.Key
+        $Record.RestorationBlocked=$false;$Record.StartupReplacementPriority=$false
+        if(!$EmulatorOnly){Reset-InstanceRestorationRuntime;$script:AppAttemptFailureCounts=@{}}
+        return 'Pending restoration removed. Backup and disks kept.'
+    }
+    $pending=Read-PendingInstanceRestoration $Config $id -IncludeDeferred
+    if($pending -and $Request.Action -cne 'Restore'){throw 'Finish or remove the pending restoration first.'}
+    switch -CaseSensitive ($Request.Action){
+        'Restore' {
+            if($Config.LauncherVpnOnly){throw 'Use Games + VPN for instance restoration.'}
+            $backup=Get-LauncherPinnedNativeBackup $Config $id $pending
+            if(!(Test-LauncherNativeBackup $backup)){throw 'A complete native backup is required.'}
+            if($pending -and $pending.Token -cne $Request.Key){throw 'A different restoration is already pending. Review it first.'}
+            if($Request.Key -and !$pending){throw 'This restoration is no longer pending.'}
+            $Record.RestorationBlocked=$false
+            $script:PendingRecoveryReason='Manual live instance restoration.'
+            Invoke-InstanceRestoration
+            $Record.StartupReplacementPriority=$false
+            return 'Instance restoration verified.'
+        }
+        'License' {
+            $null=Invoke-LauncherDeltaBatch $Config @($id) $Config.StopFilePath License -LiveTarget
+            if(!$EmulatorOnly){Reset-InstanceRestorationRuntime}
+            return 'Both license files verified and installed.'
+        }
+        'Vpn' {return Invoke-LauncherLiveVpnChange}
+        default {throw 'Unknown live action.'}
+    }
+}
+function Complete-LauncherLiveAction {
+    param($Record,[switch]$EmulatorOnly)
+    $request=$Record.LiveRequest
+    $path=$Record.LivePath
+    $message=$null
+    $Record.LiveExecuting=$true
+    try{
+        if($EmulatorOnly -and $request.Action -ceq 'License'){
+            $full=Read-FlowConfig $Config.ConfigFilePath
+            if($full.LdPlayerInstallPath -ine $Config.LdPlayerInstallPath){throw 'Installation path changed. Restart the tool.'}
+            $full.StopFilePath=$Config.StopFilePath;$Config=$full
+        }
+        Write-Host "LDPlayer $($Record.Id) - starting $($request.Action)."
+        $detail=@(Invoke-LauncherLiveAction $Record $request -EmulatorOnly:$EmulatorOnly)[-1]
+        $message="LDPlayer $($Record.Id) - $detail"
+    }catch [Management.Automation.PipelineStoppedException]{throw}
+    catch{$message="LDPlayer $($Record.Id) - $($request.Action) failed. "+$_.Exception.GetBaseException().Message}
+    finally{
+        try{if($message){
+            Write-Host $message
+            try{Write-TemplateStageManifest ($path+'.result') @{Token=$request.Token;Message=$message}}
+            finally{[IO.File]::Delete($path)}
+        }}finally{$Record.LiveRequest=$null;$Record.LiveExecuting=$false}
+    }
+}
+function Sync-LauncherLiveActions {
+    param($Records,[string]$Directory)
+    if(![IO.Directory]::Exists($Directory)){return}
+    foreach($file in [IO.Directory]::GetFiles($Directory,'*.request')){
+        if([IO.Path]::GetFileName($file) -cnotmatch '^([1-9][0-9]{0,8})\.request$'){continue}
+        $id=[int]$Matches[1];$record=$Records|Where-Object{[int]$_.Id -eq $id}|Select-Object -First 1
+        if(!$record){continue}
+        if(!$record.LiveExecuting -and !$record.LiveRequest){
+            try{$request=ConvertFrom-Json ([IO.File]::ReadAllText($file))}catch{continue}
+            $record.LivePath=$file;$record.LiveRequest=$request
+        }
+        if(!$record.BusyRole -and !$record.CleanupRequest -and $record.LiveRequest){
+            $record.Status='NeedsSetup';$record.NextCheckAt=[datetime]::MinValue
+        }
+    }
+}
+function Initialize-LauncherLiveTab {
+    $tab=[Windows.Forms.TabPage]::new();$tab.Text='Live controls';$Ui.LiveTab=$tab;$Ui.Tabs.TabPages.Add($tab)
+    $panel=[Windows.Forms.FlowLayoutPanel]::new();$panel.Dock='Fill';$panel.FlowDirection='TopDown';$panel.WrapContents=$false;$panel.AutoScroll=$true;$panel.Padding=[Windows.Forms.Padding]::new(12);$tab.Controls.Add($panel)
+    $head=[Windows.Forms.Label]::new();$head.AutoSize=$true;$head.Text='Choose an emulator in the current run';$panel.Controls.Add($head)
+    $combo=[Windows.Forms.ComboBox]::new();$combo.DropDownStyle='DropDownList';$combo.Width=300;$Ui.LiveId=$combo;$panel.Controls.Add($combo)
+    foreach($item in @(
+        @('Restore','Force instance restoration','Restore private app data from the saved backup. Current SD card is preserved when available.'),
+        @('Vpn','Change VPN assignment','Close game apps and connect to a different unused location in the selected VPN pool.'),
+        @('License','Update license','Close this emulator, copy both licenses from offline LDPlayer 0, then resume automation.'),
+        @('Remove','Remove pending restoration','Cancel a queued request before disk replacement begins. Keep the backup and emulator files.')
+    )){
+        $row=[Windows.Forms.FlowLayoutPanel]::new();$row.AutoSize=$true;$row.Margin=[Windows.Forms.Padding]::new(0,9,0,0);$panel.Controls.Add($row)
+        $button=[LauncherDarkButton]::new();$button.Text=$item[1];$button.Tag=$item[0];$button.Width=245;$button.Height=34;$button.Enabled=$false
+        $Ui['Live'+$item[0]]=$button;$row.Controls.Add($button)
+        $label=[Windows.Forms.Label]::new();$label.Text=$item[2];$label.AutoSize=$true;$label.MaximumSize=[Drawing.Size]::new(405,0);$row.Controls.Add($label)
+        $button.Add_Click({param($sender,$event) try{Send-LauncherLiveAction ([string]$sender.Tag) ([int]$Ui.LiveId.SelectedItem)}catch{Show-LauncherAppDataNotice $_.Exception.GetBaseException().Message 'Live controls' -Failure}})
+    }
+    $info=[Windows.Forms.Label]::new();$info.Text='Start the tool to use live controls.';$info.AutoSize=$true;$info.MaximumSize=[Drawing.Size]::new(650,0);$info.Margin=[Windows.Forms.Padding]::new(4,14,4,4);$panel.Controls.Add($info);$Ui.LiveInfo=$info
+}
+function Send-LauncherLiveAction {
+    param([string]$Action,[int]$Id,[string]$Key)
+    $run=Read-LauncherRunRecord $Ui.Directory
+    if(!$run -or $run.RunDirectory -ine $Ui.LiveRun -or $Id -le 0 -or !$Ui.LiveId.Items.Contains($Id) -or [IO.File]::Exists($run.StopFile)){throw 'Select an emulator in the current run.'}
+    if($Action -ceq 'Remove' -and !$Key){$Key=(Get-LauncherPendingOfflineWork $Ui.LiveConfig).Jobs[$Id].Key;if(!$Key){throw 'No pending restoration for this emulator.'}}
+    if($Action -ceq 'Restore'){$Key=(Read-PendingInstanceRestoration $Ui.LiveConfig $Id -IncludeDeferred).Token}
+    $question=switch($Action){
+        'Restore' {'Restore this emulator from backup? Newer private app data can be lost.'}
+        'Vpn' {'Close game apps and assign a different available VPN location?'}
+        'License' {'Close this emulator and update both licenses from offline LDPlayer 0?'}
+        'Remove' {'Remove this pending restoration? The emulator and its backup will be kept.'}
+    }
+    if([Windows.Forms.MessageBox]::Show($question,"LDPlayer $Id",'YesNo','Warning','Button2') -ne 'Yes'){return}
+    $dir=Join-Path $run.RunDirectory 'live-actions'
+    if((Read-LauncherRunRecord $Ui.Directory).RunDirectory -ine $run.RunDirectory -or ![IO.Directory]::Exists($dir) -or [IO.File]::Exists($run.StopFile)){throw 'The run ended.'}
+    $path=Join-Path $dir "$Id.request";$token=[guid]::NewGuid().ToString('N')
+    if([IO.File]::Exists($path)){throw 'There is already a live action queued for this emulator.'}
+    $tmp=Join-Path $dir "$token.tmp"
+    Write-TemplateStageManifest $tmp @{Id=$Id;Token=$token;Action=$Action;Key=$Key}
+    [IO.File]::Move($tmp,$path)
+    $Ui.LiveInfo.Text="LDPlayer $Id - $Action queued. Waiting for the current operation to finish."
+    Add-LauncherUiLog ($Ui.LiveInfo.Text+[Environment]::NewLine)
+}
+function Update-LauncherLiveTab {
+    param($Run,$Status)
+    if(!$Ui.LiveTab){return}
+    $active=$Run -and $Status -and $Status.LiveControls -and ![IO.File]::Exists($Run.StopFile)
+    $ids=@(if($active){foreach($row in $Status.Emulators){if([int]$row.Id -gt 0){[int]$row.Id}}})
+    $runPath=if($active){$Run.RunDirectory}else{''}
+    if($Ui.LiveRun -ine $runPath -or ($Ui.LiveId.Items -join ',') -cne ($ids -join ',')){
+        $previous=$Ui.LiveId.SelectedItem;$Ui.LiveRun=$runPath;$Ui.LiveId.Items.Clear()
+        foreach($id in $ids){$null=$Ui.LiveId.Items.Add($id)}
+        if($ids.Count){$Ui.LiveId.SelectedIndex=0;if($ids -contains $previous){$Ui.LiveId.SelectedItem=$previous}}
+        $Ui.LiveConfig=$null
+    }
+    if(!$active -or !$ids.Count){
+        foreach($key in 'Restore','Vpn','License','Remove'){$Ui['Live'+$key].Enabled=$false}
+        $Ui.LiveInfo.Text='Start the tool to use live controls.'
+        if($Ui.LiveList){$Ui.ManualRestoreList.Items.Clear();$Ui.LiveList=$null;$Ui.ManualRestoreStatus.Text='Refresh to list offline emulators.'}
+        return
+    }
+    if($Ui.Tabs.SelectedTab -notin @($Ui.LiveTab,$Ui.ManualRestoreTab)){return}
+    if(!$Ui.LiveConfig){$Ui.LiveConfig=Get-LauncherEmulatorOnlySettings $Ui.ConfigPath}
+    $jobs=(Get-LauncherPendingOfflineWork $Ui.LiveConfig).Jobs
+    $id=[int]$Ui.LiveId.SelectedItem;$path=Join-Path $runPath "live-actions/$id.request"
+    $restoring=@($Status.Workers|Where-Object{$_.Restoring -and $_.InstanceId -eq $id}).Count -gt 0
+    $ready=$id -gt 0 -and !$restoring -and ![IO.File]::Exists($path)
+    $Ui.LiveRestore.Enabled=$ready -and !$Status.EmulatorOnly -and !$Status.VpnOnly
+    $Ui.LiveVpn.Enabled=$ready -and !$Status.EmulatorOnly -and !$jobs[$id]
+    $Ui.LiveLicense.Enabled=$ready -and !$jobs[$id]
+    $Ui.LiveRemove.Enabled=$ready -and [bool]$jobs[$id].Key
+    $row=$Status.Emulators|Where-Object Id -EQ $id|Select-Object -First 1
+    $text="LDPlayer $id - "+$row.Status
+    if($jobs[$id]){$text+=' | Pending restoration - '+$jobs[$id].Phase}
+    if($restoring){$text+=' | Restoration in progress'}
+    elseif(!$ready){$text+=' | Action queued or in progress'}
+    elseif([IO.File]::Exists($path+'.result')){try{$text+=[Environment]::NewLine+(ConvertFrom-Json ([IO.File]::ReadAllText($path+'.result'))).Message}catch{}}
+    Set-LauncherUiProperty $Ui.LiveInfo Text $text
+    if($Ui.Tabs.SelectedTab -eq $Ui.ManualRestoreTab){
+        $items=@(foreach($n in $ids){if($jobs[$n]){[pscustomobject]@{Id=$n;Pending=$true;PendingKey=$jobs[$n].Key;Label="LDPlayer $n | Pending - "+$jobs[$n].Phase}}})
+        $fingerprint=$runPath+($items.Label -join ',')+($items.PendingKey -join ',')
+        if($Ui.LiveList -cne $fingerprint){
+            $Ui.ManualRestoreList.Items.Clear();foreach($item in $items){$null=$Ui.ManualRestoreList.Items.Add($item)}
+            $Ui.LiveList=$fingerprint
+        }
+        $Ui.ManualRestoreList.Enabled=$true;$Ui.ManualRemove.Enabled=[bool]$items.Count
+        $Ui.ManualRestoreStatus.Text="Current run - $($items.Count) pending. Check one request to remove it."
+    }
+}
+function Remove-LauncherUiPending {
+    $items=@($Ui.ManualRestoreList.CheckedItems)
+    if($items.Count -ne 1 -or !$items[0].PendingKey){throw 'Check one pending restoration to remove.'}
+    $id=[int]$items[0].Id;$key=[string]$items[0].PendingKey
+    if(Test-LauncherRunning $Ui.Directory){Send-LauncherLiveAction Remove $id $key;return}
+    if([Windows.Forms.MessageBox]::Show("Remove the pending restoration for LDPlayer $id and keep its backup and disks?",'Instance restoration','YesNo','Warning','Button2') -ne 'Yes'){return}
+    $settings=Read-FlowConfig $Ui.ConfigPath
+    $settings.ResetMutexName=(Get-LauncherResetSettings $Ui.ConfigPath).ResetMutexName
+    Invoke-LauncherManualRestoration $settings @($id) '' -RemoveKey $key
+    Add-LauncherUiLog ("LDPlayer $id - pending restoration removed."+[Environment]::NewLine)
+    Start-LauncherManualRestoreRefresh
+}
 function Initialize-LauncherManualRestorationTab {
     if($Ui.ManualRestoreTab -or -not $Ui.Tabs){return}
     $tab=[Windows.Forms.TabPage]::new();$tab.Text='Instance restoration';$Ui.ManualRestoreTab=$tab;$Ui.Tabs.TabPages.Add($tab)
     $layout=[Windows.Forms.TableLayoutPanel]::new();$layout.Dock='Fill';$layout.ColumnCount=1;$layout.RowCount=4;$tab.Controls.Add($layout)
     $null=$layout.RowStyles.Add([Windows.Forms.RowStyle]::new('AutoSize'));$null=$layout.RowStyles.Add([Windows.Forms.RowStyle]::new('AutoSize'));$null=$layout.RowStyles.Add([Windows.Forms.RowStyle]::new('Percent',100));$null=$layout.RowStyles.Add([Windows.Forms.RowStyle]::new('AutoSize'))
-    $hint=[Windows.Forms.Label]::new();$hint.Text='Stop the tool and close LDPlayer 0 and the target emulators. Finish all pending restorations uses the pending list regardless of checkboxes. Running and excluded instances are skipped.';$hint.AutoSize=$true;$hint.MaximumSize=[Drawing.Size]::new(1000,0);$hint.Margin=[Windows.Forms.Padding]::new(8);$layout.Controls.Add($hint,0,0)
+    $hint=[Windows.Forms.Label]::new();$hint.Text='During a run, check one pending request to remove it before disk replacement starts. To restore offline, stop the tool and close LDPlayer 0 and the targets. Finish all uses the entire pending list.';$hint.AutoSize=$true;$hint.MaximumSize=[Drawing.Size]::new(1000,0);$hint.Margin=[Windows.Forms.Padding]::new(8);$layout.Controls.Add($hint,0,0)
     $tools=[Windows.Forms.FlowLayoutPanel]::new();$tools.AutoSize=$true;$tools.Dock='Top';$layout.Controls.Add($tools,0,1)
-    foreach($entry in @(@('ManualRefresh','Refresh'),@('ManualSelectAll','Select offline'),@('ManualRestore','Restore selected'),@('ManualFinishAll','Finish all pending restorations'),@('ManualCancel','Cancel'))){$button=[LauncherDarkButton]::new();$button.Text=$entry[1];$button.AutoSize=$true;$button.Height=30;$Ui[$entry[0]]=$button;$tools.Controls.Add($button)}
+    foreach($entry in @(@('ManualRefresh','Refresh'),@('ManualSelectAll','Select offline'),@('ManualRestore','Restore selected'),@('ManualFinishAll','Finish all pending restorations'),@('ManualRemove','Remove pending restoration'),@('ManualCancel','Cancel'))){$button=[LauncherDarkButton]::new();$button.Text=$entry[1];$button.AutoSize=$true;$button.Height=30;$Ui[$entry[0]]=$button;$tools.Controls.Add($button)}
     $list=[Windows.Forms.CheckedListBox]::new();$list.Dock='Fill';$list.CheckOnClick=$true;$list.DisplayMember='Label';$Ui.ManualRestoreList=$list;$layout.Controls.Add($list,0,2)
     $status=[Windows.Forms.Label]::new();$status.Text='Refresh to list emulators and saved backups.';$status.AutoSize=$true;$status.Margin=[Windows.Forms.Padding]::new(8);$Ui.ManualRestoreStatus=$status;$layout.Controls.Add($status,0,3)
     $Ui.ManualRefresh.Add_Click({try{Start-LauncherManualRestoreRefresh}catch{Show-LauncherAppDataNotice $_.Exception.GetBaseException().Message 'Instance restoration' -Failure}})
     $Ui.ManualSelectAll.Add_Click({for($i=0;$i -lt $Ui.ManualRestoreList.Items.Count;$i++){$item=$Ui.ManualRestoreList.Items[$i];$Ui.ManualRestoreList.SetItemChecked($i,([bool]$item.Offline -and [bool]$item.Ready))}})
     $Ui.ManualRestore.Add_Click({try{Start-LauncherUiManualRestoration}catch{Add-LauncherUiLog ($_.Exception.GetBaseException().Message+"`r`n");Show-LauncherAppDataNotice $_.Exception.GetBaseException().Message 'Instance restoration' -Failure}})
     $Ui.ManualFinishAll.Add_Click({try{Start-LauncherManualRestoreRefresh -FinishAll}catch{Show-LauncherAppDataNotice $_.Exception.GetBaseException().Message 'Pending restorations' -Failure}})
+    $Ui.ManualRemove.Add_Click({try{Remove-LauncherUiPending}catch{Show-LauncherAppDataNotice $_.Exception.GetBaseException().Message 'Pending restoration' -Failure}})
     $Ui.ManualCancel.Add_Click({Stop-LauncherUiManualRestoration})
     $Ui.Tabs.Add_SelectedIndexChanged({if($Ui.Tabs.SelectedTab -eq $Ui.ManualRestoreTab -and -not (Test-LauncherRunning $Ui.Directory) -and -not $Ui.ManualRestoreRefreshTask -and -not $Ui.ManualRestoreTask){try{Start-LauncherManualRestoreRefresh}catch{Set-LauncherUiProperty $Ui.ManualRestoreStatus Text $_.Exception.GetBaseException().Message}}})
     Update-LauncherManualRestorationControls
@@ -200,7 +433,7 @@ function Get-LauncherManualRestorationDefinitions {
 function Update-LauncherManualRestorationControls {
     if(-not $Ui.ManualRestoreTab){return}
     $busy=[bool]$Ui.ManualRestoreTask;$refresh=[bool]$Ui.ManualRestoreRefreshTask;$allowed=(-not $busy -and -not $refresh -and -not (Test-LauncherRunning $Ui.Directory) -and -not $Ui.RenewTask -and -not $Ui.ImportTask -and -not $Ui.ExportTask -and -not $Ui.AccountFormTask -and -not $Ui.ForceCloseTask -and -not $Ui.ForceClosePending)
-    foreach($key in @('ManualRefresh','ManualSelectAll','ManualFinishAll','ManualRestore','ManualRestoreList')){Set-LauncherUiProperty $Ui[$key] Enabled $allowed}
+    foreach($key in @('ManualRefresh','ManualRemove','ManualSelectAll','ManualFinishAll','ManualRestore','ManualRestoreList')){Set-LauncherUiProperty $Ui[$key] Enabled $allowed}
     Set-LauncherUiProperty $Ui.ManualCancel Enabled $busy
 }
 function Get-LauncherManualRestorePath {
@@ -208,7 +441,7 @@ function Get-LauncherManualRestorePath {
     return (Join-Path (Get-LauncherRecoveryPaths $Settings).State 'manual-restoration.json')
 }
 function Invoke-LauncherManualRestoration {
-    param($Settings,[int[]]$Ids,[string]$StopPath,$PendingKeys=$null)
+    param($Settings,[int[]]$Ids,[string]$StopPath,$PendingKeys=$null,[string]$RemoveKey)
     $Config=$Settings.Clone();$Config.StopFilePath=$StopPath;$Config.ManualOfflineRestoration=$true;$Config.LauncherServerGroup=0;$Config.LauncherVpnOnly=$false;$Config.MaxRestoringInstances=1
     $Ids=[int[]]@($Ids|Sort-Object -Unique);if(-not $Ids.Count){throw 'Select at least one offline emulator with a saved backup.'}
     $Config.LdPlayerIds=@($Ids);$script:PoolRole='Setup';$LaunchStateFile=$null;$mutexes=@();$held=@()
@@ -219,6 +452,7 @@ function Invoke-LauncherManualRestoration {
             $mutex=[Threading.Mutex]::new($false,$name);$mutexes+=,$mutex;$acquired=$false;try{$acquired=$mutex.WaitOne(0)}catch [Threading.AbandonedMutexException]{$acquired=$true};$held+=,$acquired
             if(-not $acquired){throw 'Stop the tool and other emulator operations before manual restoration.'}
         }
+        if($RemoveKey){if($Ids.Count -ne 1){throw 'Select one pending request.'};Remove-LauncherPendingRequest $Config $Ids[0] $RemoveKey;return}
         Assert-LauncherRenewalFinished $Config
         if($null -ne $PendingKeys){
             Assert-LauncherResetNotPending (Get-LauncherConfigRoot $Config.ConfigFilePath)
@@ -880,13 +1114,19 @@ function New-LauncherAutoexecArchive {
     Write-TemplateStageManifest (Join-Path $Work 'manifest.json') $Backup.Manifest
 }
 function Invoke-LauncherDeltaBatch {
-    param($Settings,[int[]]$Ids,[string]$StopPath,[string]$Mode)
+    param($Settings,[int[]]$Ids,[string]$StopPath,[string]$Mode,[switch]$LiveTarget)
     Assert-LauncherResetNotPending (Get-LauncherConfigRoot $Settings.ConfigFilePath)
     Assert-LauncherRenewalFinished $Settings
+    if($LiveTarget){
+        if($Mode -cne 'License' -or $Ids.Count -ne 1 -or $Ids[0] -le 0 -or $Settings.ExcludedLdPlayerIds -contains $Ids[0] -or $Ids[0] -ne $InstanceIndex){throw 'Invalid live license target.'}
+        if(Read-PendingInstanceRestoration $Settings $Ids[0] -IncludeDeferred){throw 'Finish pending restoration first.'}
+    }else{
     if(@(Get-AllLauncherPendingInstanceRestorations $Settings).Count){throw 'Finish pending instance restorations first.'}
     if(-not $Ids.Count -or ($Ids -join ',') -cne ((Get-LauncherDeltaTargets $Settings) -join ',')){throw 'The emulator list changed. Review the targets again.'}
     Assert-AllBackupEmulatorsClosed $Settings
+    }
     $source=Open-LauncherLiveDelta $Settings
+    if($LiveTarget){try{Close-LauncherBackupInstance $Settings $Ids[0]}catch{$source.Dispose();throw}}
     $updated=0
     try{
         if($Mode -eq 'Autoexec'){$null=$source.DeltaTree('Autoexecute')}
@@ -900,7 +1140,7 @@ function Invoke-LauncherDeltaBatch {
             $backup=$null;$stage='';$keep=$false;$lock=$null;$archiveLock=$null;$manifestLock=$null
             try{
                 if([IO.File]::Exists($StopPath)){throw 'Cancelled.'}
-                Assert-AllBackupEmulatorsClosed $Settings
+                if($LiveTarget){Assert-LauncherBackupInstanceClosed $Settings $id}else{Assert-AllBackupEmulatorsClosed $Settings}
                 Write-Host "LDPlayer $id - preparing $Mode from offline LDPlayer 0."
                 $lock=Lock-LauncherBackupSource $sd
                 [IO.Directory]::CreateDirectory($work)|Out-Null
@@ -923,7 +1163,7 @@ function Invoke-LauncherDeltaBatch {
                         New-LauncherAutoexecArchive $Settings $backup $stage $source $StopPath
                     }else{Write-Host "LDPlayer $id - no managed native backup found. Updating the emulator only."}
                 }
-                Assert-AllBackupEmulatorsClosed $Settings
+                if($LiveTarget){Assert-LauncherBackupInstanceClosed $Settings $id}else{Assert-AllBackupEmulatorsClosed $Settings}
                 if([IO.File]::Exists($StopPath)){throw 'Cancelled.'}
                 $lock.Dispose();$lock=$null
                 if($backup){
@@ -2406,7 +2646,7 @@ function Read-LauncherPiaReconnect {
     }catch{throw "Pending VPN reconnect for LDPlayer $Id is invalid. The file was kept."}
 }
 function Save-LauncherPiaSuccessfulAssignment {
-    param([string]$LocationName,[string]$PublicIp,[string]$CaptureToken)
+    param([string]$LocationName,[string]$PublicIp,[string]$CaptureToken,[string]$ChangeFrom)
     $PublicIp=ConvertTo-LauncherPiaPublicIp $PublicIp
     $catalog=if($Config.PiaAllLocations){$Config.PiaAllLocations}else{$Config.PiaLocations}
     $location=@($catalog|Where-Object{$_.Name -ceq $LocationName -and (-not $script:PiaSelectedLocationId -or $_.Id -ceq $script:PiaSelectedLocationId)})
@@ -2421,7 +2661,9 @@ function Save-LauncherPiaSuccessfulAssignment {
         $capture=if($CaptureToken){Read-LauncherPiaCaptureRequest}else{$null}
         if($CaptureToken -and (-not $capture -or $capture.Token -cne $CaptureToken)){throw 'The save-current-VPN flag changed. The assignment was kept.'}
         $saved=Read-LauncherPiaAssignment
-        if($saved -and $saved.LocationId -cne $location[0].Id -and -not $capture){throw 'The current PIA connection does not match the saved assignment. The assignment was kept.'}
+        $changing=$PSBoundParameters.ContainsKey('ChangeFrom')
+        if($changing -and ([string]$saved.LocationId -cne $ChangeFrom -or $ChangeFrom -ceq $location[0].Id -or (Read-LauncherPiaCaptureRequest))){throw 'VPN assignment changed while connecting. Refresh and try again.'}
+        if($saved -and $saved.LocationId -cne $location[0].Id -and -not $capture -and -not $changing){throw 'The current PIA connection does not match the saved assignment. The assignment was kept.'}
         $all=@(Get-LauncherPiaSavedAssignments)
         if(@($all|Where-Object{$_.EmulatorId -ne $InstanceIndex -and $_.PublicIp -ceq $PublicIp}).Count){return $false}
         if(@($all|Where-Object{$_.EmulatorId -ne $InstanceIndex -and $_.LocationId -ceq $location[0].Id}).Count){return $false}
@@ -3433,8 +3675,8 @@ function Get-LauncherPiaNodes {
     return @($Screen.SelectNodes('//node')|Where-Object{$_.GetAttribute('package') -ceq 'com.privateinternetaccess.android' -and $_.GetAttribute('visible') -cne 'false'})
 }
 function Invoke-LauncherPiaAssignedConnection {
-    param($Assignment,[switch]$ReuseVisibleScreen)
-    $location=Get-LauncherPiaCandidate
+    param($Assignment,[switch]$ReuseVisibleScreen,$ReservedLocation)
+    $location=if($ReservedLocation){$ReservedLocation}else{Get-LauncherPiaCandidate}
     if($location.Id -cne $Assignment.LocationId){throw 'The saved PIA location changed before reconnecting. Its assignment was kept.'}
     $script:PiaSelectedLocation=[string]$location.Name
     $deadline=(Get-LauncherVpnTime).AddSeconds([int]$Config.CommandTimeout);$screen=$null
@@ -3486,6 +3728,7 @@ function Invoke-LauncherPiaAssignedConnection {
             }elseif($color -ceq 'Yellow'){
                 if(-not $connecting){$connecting=$true;$deadline=(Get-LauncherVpnTime).AddSeconds([int]$Config.PiaProtectedTimeout)}
                 if((Get-LauncherVpnTime) -ge $deadline){
+                    if($ReservedLocation){throw 'The new VPN location timed out. Previous assignment kept.'}
                     Write-FlowStatus 'PIA stayed yellow past the connection timeout. Disconnecting and retrying the same saved location.' -Key PiaYellowRetry -Emulator
                     break
                 }
@@ -6023,7 +6266,7 @@ function Invoke-InstanceRestoration {
 
 function Test-EmulatorPoolReplacementQueued {
     param($Record)
-    return ($Record.StartupReplacementPriority -or ($Record.State -and ($Record.State.PendingInstanceRestoration -or $Record.State.PendingEmulatorRestore)))
+    return ($Record.LiveRequest -or $Record.StartupReplacementPriority -or ($Record.State -and ($Record.State.PendingInstanceRestoration -or $Record.State.PendingEmulatorRestore)))
 }
 
 function Clear-LauncherRecoveryQueues {
@@ -6069,10 +6312,10 @@ function Clear-LauncherRecoveryQueues {
 }
 function Get-EmulatorPoolSetupCandidates {
     param($Records,$Scheduler,$LaunchGate,[datetime]$Now=[datetime]::UtcNow)
-    $eligible=@($Records|Where-Object{-not $_.BusyRole -and -not $_.CleanupRequest -and -not $_.RestorationBlocked -and $_.Status -eq 'NeedsSetup' -and $_.NextCheckAt -le $Now})
+    $eligible=@($Records|Where-Object{-not $_.BusyRole -and -not $_.CleanupRequest -and ($_.LiveRequest -or -not $_.RestorationBlocked) -and $_.Status -eq 'NeedsSetup' -and $_.NextCheckAt -le $Now})
     $occupied=@(@($Scheduler.Active.Keys)+@($Records|Where-Object{$_.BusyRole -eq 'Setup'}|ForEach-Object{[int]$_.Id})|ForEach-Object{[int]$_}|Sort-Object -Unique)
     $slotsFull=$Scheduler.ContainsKey('CurrentLimit') -and $null -ne $Scheduler.CurrentLimit -and $occupied.Count -ge [int]$Scheduler.CurrentLimit
-    foreach($record in @($eligible|Sort-Object @{Expression={if(Test-EmulatorPoolReplacementQueued $_){0}else{1}}},@{Expression={[int]$_.Id}})){
+    foreach($record in @($eligible|Sort-Object @{Expression={if($_.LiveRequest){-1}elseif(Test-EmulatorPoolReplacementQueued $_){0}else{1}}},@{Expression={[int]$_.Id}})){
         $reserved=$Scheduler.Active.ContainsKey([int]$record.Id)
         if($slotsFull -and -not $reserved){continue}
         $row=if($Scheduler.Inventory){$Scheduler.Inventory[[int]$record.Id]}else{$null}
@@ -8748,6 +8991,7 @@ function Invoke-LauncherEmulatorOnly {
     param($Settings,[string]$Directory)
     $Config=$Settings
     $retry=@{};$lastStatus='';$lastError=''
+    $actions=Join-Path $Directory 'live-actions';$null=[IO.Directory]::CreateDirectory($actions)
     Write-Host 'Emulator only. Monitoring installed, non-excluded LDPlayer instances.'
     while(-not (Test-FlowStopRequested)){
         try{
@@ -8761,6 +9005,20 @@ function Invoke-LauncherEmulatorOnly {
         }
         $ids=@($inventory.Keys|Where-Object{$_ -gt 0 -and $Settings.ExcludedLdPlayerIds -notcontains $_}|Sort-Object)
         if(-not $ids.Count){throw 'No installed non-excluded emulators are available.'}
+        if([IO.Directory]::GetFiles($actions,'*.request').Length){
+            $targets=@(foreach($id in $ids){@{Id=[int]$id}})
+            Sync-LauncherLiveActions $targets $actions
+            $target=$targets|Where-Object LiveRequest|Select-Object -First 1
+            if($target){
+                try{
+                    $Config=$Settings.Clone();$Config.RestoreMutexName="Local\CodexJoinerRestore-"+[IO.Path]::GetFileName($Settings.RestoreStateDirectory)
+                    $InstanceIndex=[int]$target.Id
+                    Complete-LauncherLiveAction $target -EmulatorOnly
+                }catch{Write-Host ('Live action failed. '+$_.Exception.Message)}
+                finally{$Config=$Settings}
+                continue
+            }
+        }
         $now=[datetime]::UtcNow;$loading=0;$next=0
         $rows=@(foreach($id in $ids){
             $row=$inventory[$id]
@@ -8779,7 +9037,7 @@ function Invoke-LauncherEmulatorOnly {
         })
         $summary=($rows|ForEach-Object{"$($_.Id)=$($_.Status)"}) -join ','
         if($summary -cne $lastStatus){
-            Write-TemplateStageManifest (Join-Path $Directory 'worker-status.json') @{EmulatorOnly=$true;Emulators=$rows}
+            Write-TemplateStageManifest (Join-Path $Directory 'worker-status.json') @{LiveControls=$true;EmulatorOnly=$true;Emulators=$rows}
             $lastStatus=$summary
         }
         if($next -and $loading -lt $Settings.MaxLoadingInstances -and -not (Test-FlowStopRequested)){
@@ -10854,7 +11112,12 @@ function Invoke-StartupRepairPolicy {if($Config.LauncherVpnOnly){Write-Host 'VPN
 
 function Assert-PoolSetupTurn {
     if($script:PoolRole -and (Test-FlowStopRequested)){throw [OperationCanceledException]::new('Tool stopped before the next setup operation.')}
-    if($script:PoolRole -eq 'Setup' -and $PoolWorkerControl -and $PoolWorkerControl.RetireRequested){
+    if($PoolWorkerControl -and $PoolWorkerControl.LiveRequest -and !$PoolWorkerControl.LiveExecuting -and !$PoolWorkerControl.ActiveRestoration -and !$script:ReplacementFileTransaction){
+        $yield=[OperationCanceledException]::new('Live action queued. Returning this emulator to setup.')
+        $yield.Data['PoolNeedsSetup']=$true;throw $yield
+    }
+    if($script:LiveVpnDeadline -and [datetime]::UtcNow -gt $script:LiveVpnDeadline){throw 'VPN change timed out. The previous assignment was kept.'}
+    if($script:PoolRole -eq 'Setup' -and $PoolWorkerControl -and !$PoolWorkerControl.LiveExecuting -and $PoolWorkerControl.RetireRequested){
         $signal=[OperationCanceledException]::new('Setup worker stopped for the running-count limit. This emulator remains queued for its next turn.')
         $signal.Data['PoolNeedsSetup']=$true;$signal.Data['PoolWorkerRetired']=$true
         throw $signal
@@ -10886,6 +11149,10 @@ function Invoke-PoolInstanceTurn {
     $InstanceIndex=[int]$Record.Id;$UiDumpPath='/sdcard/launcher-flow.xml'
     $LaunchStateFile=$Settings.PoolLaunchStateFile;$LaunchMutexName=$Settings.PoolLaunchMutexName
     try{
+        if($Role -eq 'Setup' -and $Record.LiveRequest){
+            Complete-LauncherLiveAction $Record
+            return 'NeedsSetup'
+        }
         if($Role -eq 'Monitor' -and (Read-LauncherPiaCaptureRequest)){Request-HybridMonitorSetup 'Saving the current connected VPN location is pending.'}
         if($Role -eq 'Setup'){
             if(Complete-HybridHealthySetup $Record){return 'Monitoring'}
@@ -11076,6 +11343,7 @@ function Publish-GameAppObservation {
 function Get-EmulatorLiveStatusModel {
     param($Record,[switch]$Stopped)
     if($Stopped){return @{Id=[int]$Record.Id;Status='Monitoring stopped'}}
+    if($Record.LiveRequest){return @{Id=[int]$Record.Id;Status=$(if($Record.LiveExecuting){'Working - '}else{'Queued - '})+$Record.LiveRequest.Action}}
     if($Record.RestorationBlocked){return @{Id=[int]$Record.Id;Status='Restoration needs attention'}}
     if($Record.BusyRole -ceq 'Cleanup'){return @{Id=[int]$Record.Id;Status='Closing for recovery'}}
     $snapshot=$Record.LiveStatus
@@ -11119,7 +11387,7 @@ function Publish-EmulatorWorkerStatus {
     $emulators=@()
     try{$emulators=@(foreach($record in @($Records|Sort-Object {[int]$_.Id})){Get-EmulatorLiveStatusModel $record -Stopped:$Stopped})}
     catch{} 
-    $document=@{Version=1;Workers=$models;Emulators=$emulators;Endpoint=(Get-LauncherEndpointSnapshot)}
+    $document=@{Version=1;LiveControls=(!$Stopped);VpnOnly=[bool]$Settings.LauncherVpnOnly;Workers=$models;Emulators=$emulators;Endpoint=(Get-LauncherEndpointSnapshot)}
     $fingerprint=ConvertTo-Json -InputObject $document -Depth 5 -Compress
     if($State.Fingerprint -ceq $fingerprint){return}
     try{
@@ -11149,6 +11417,8 @@ function Invoke-FixedEmulatorWorkerPool {
     $layoutState=@{NextAttempt=[datetime]::MinValue}
     $workers=New-Object 'System.Collections.Generic.List[object]'
     $workerStatus=@{Path=$(if($StateFile){Join-Path ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($StateFile))) 'worker-status.json'}else{''});Fingerprint='';NextPublish=[datetime]::MinValue;ErrorReported=$false}
+    $actionDirectory=Join-Path ([IO.Path]::GetDirectoryName($StateFile)) 'live-actions'
+    $null=[IO.Directory]::CreateDirectory($actionDirectory);$nextActions=[datetime]::MinValue
     $cleanupDefinitions=foreach($name in (Get-LauncherMonitorCleanupFunctionNames)){'function '+$name+" {`n"+(Get-Command $name -CommandType Function).Definition+"`n}"}
     $cleanupDefinitions=$cleanupDefinitions -join "`n"
     $lastMonitorId=-1
@@ -11173,6 +11443,10 @@ function Invoke-FixedEmulatorWorkerPool {
                 Start-Sleep -Milliseconds 200;continue
             }
             
+            if([datetime]::UtcNow -ge $nextActions){
+                $nextActions=[datetime]::UtcNow.AddMilliseconds(350)
+                try{Sync-LauncherLiveActions $records $actionDirectory}catch{Write-Host ('Live controls will retry. '+$_.Exception.Message)}
+            }
             try{Update-EmulatorWindowLayout -Settings $Settings -State $layoutState}catch{Write-Host ('Automatic arrangement did not finish. Use Arrange windows to retry. '+$_.Exception.Message)}
             Sync-EmulatorPoolReplacementPriority $records $scheduler
             try{Update-BootScheduler -Scheduler $scheduler -AliveIds @($records|ForEach-Object{[int]$_.Id})}
@@ -11745,7 +12019,7 @@ function Clear-LauncherRunState {
     $full=[IO.Path]::GetFullPath($Directory);$tempRoot=[IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')+'\'
     if(-not $full.StartsWith($tempRoot,[StringComparison]::OrdinalIgnoreCase) -or [IO.Path]::GetFileName($full) -notmatch '^launcher-[a-f0-9]{32}$'){return}
     foreach($item in @(Get-ChildItem -LiteralPath $full -Force)){
-        if($item.Name -match '^boot-.*[.]json$|^(?:loading-policy[.]json|worker-status[.]json|last-launch[.]txt|replacement-handoffs|window-layout)$'){Remove-LauncherQueueItem $item.FullName $full}
+        if($item.Name -match '^boot-.*[.]json$|^(?:loading-policy[.]json|worker-status[.]json|last-launch[.]txt|replacement-handoffs|window-layout|live-actions)$'){Remove-LauncherQueueItem $item.FullName $full}
     }
 }
 
@@ -12539,6 +12813,7 @@ function Stop-LauncherUiRun {
 
 function Update-LauncherUiWorkerStatus {
     param([bool]$Running,$Record)
+    if(!$Running -or !$Record -or $Ui.Operation -eq 'Reset'){Update-LauncherLiveTab $null $null}
     if(-not $Ui.Workers){return}
     if(-not $Running){Update-LauncherEndpointUi -Running:$false;Set-LauncherUiProperty $Ui.Workers Text 'Workers: stopped';if($Ui.EmulatorStatuses){Set-LauncherUiProperty $Ui.EmulatorStatuses Text 'Monitoring stopped'};return}
     if($Ui.Operation -eq 'Reset'){Update-LauncherEndpointUi -Running:$true -Resetting;Set-LauncherUiProperty $Ui.Workers Text 'Workers: waiting for Reset to finish';if($Ui.EmulatorStatuses){Set-LauncherUiProperty $Ui.EmulatorStatuses Text 'Resetting emulators...'};return}
@@ -12546,6 +12821,7 @@ function Update-LauncherUiWorkerStatus {
     $path=Join-Path $Record.RunDirectory 'worker-status.json'
     try{
         $status=ConvertFrom-Json ([IO.File]::ReadAllText($path))
+        try{Update-LauncherLiveTab $Record $status}catch{if($Ui.LiveInfo){$Ui.LiveInfo.Text=$_.Exception.Message}}
         Update-LauncherEndpointUi -Endpoint $status.Endpoint -Running:$true
         if($Ui.EmulatorStatuses){
             $entries=@($status.Emulators|Sort-Object {[int]$_.Id}|ForEach-Object{"$($_.Id): $($_.Status)"})
@@ -12910,6 +13186,7 @@ function Show-LauncherUi {
         }
     })
     Initialize-LauncherManualRestorationTab
+    Initialize-LauncherLiveTab
     $tabs.TabPages.Add($logTab)
     $timer=New-Object Windows.Forms.Timer;$Ui.Timer=$timer;$timer.Interval=1000
     $timer.Add_Tick({try{Update-LauncherUi}catch{Add-LauncherUiLog ('UI refresh: '+$_.Exception.Message+"`r`n")}})
