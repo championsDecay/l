@@ -3890,10 +3890,8 @@ function Invoke-LauncherPiaAssignedConnection {
     $selected=Get-LauncherPiaUi $deadline
     if(-not (Test-LauncherPiaLocation $selected ([string]$location.Name))){
         Write-FlowStatus ('Selecting saved PIA location: '+$location.Name+'.') -Key PiaLocation -Emulator
-        Invoke-LauncherPiaAction locations -Deadline $deadline
-        Wait-FlowPause ([math]::Max(1,[int]$Config.VpnPollInterval))
+        Invoke-LauncherPiaLocationSearch $location.Name $deadline $selected
         $deadline=(Get-LauncherVpnTime).AddSeconds([int]$Config.CommandTimeout)
-        Invoke-LauncherPiaAction search $location.Name $deadline
         $found=$false
         while((Get-LauncherVpnTime) -lt $deadline){
             if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped while selecting the saved PIA location.')}
@@ -3964,10 +3962,8 @@ function Invoke-LauncherPiaConnection {
         $script:PiaSelectedLocation=[string]$location.Name
         Write-FlowStatus ('PIA location: '+$location.Name+'.') -Key PiaLocation -Emulator
         $deadline=(Get-LauncherVpnTime).AddSeconds([int]$Config.CommandTimeout)
-        Invoke-LauncherPiaAction locations -Deadline $deadline
-        Wait-FlowPause ([math]::Max(1,[int]$Config.VpnPollInterval))
+        Invoke-LauncherPiaLocationSearch $location.Name $deadline
         $deadline=(Get-LauncherVpnTime).AddSeconds([int]$Config.CommandTimeout)
-        Invoke-LauncherPiaAction search $location.Name $deadline
         $searchSeen=$false;$found=$false;$unmatched=0
         $script:PiaPendingProtected=@{Boot=$script:AppDataBootIdentity;Group=$Config.PiaServerGroup;Location=[string]$location.Name}
         while((Get-LauncherVpnTime) -lt $deadline){
@@ -4137,7 +4133,7 @@ function Update-LauncherPiaGroupChoices {
 }
 function Invoke-LauncherPiaAction {
     param([ValidateSet('locations','back','cancel','confirm','connect','disconnect','search','select')][string]$Action,[string]$Value,[datetime]$Deadline=[datetime]::MaxValue)
-    if($Action -in @('connect','disconnect','locations','back')){
+    if($Action -in @('connect','disconnect','back')){
         $color=$null
         if($Action -ne 'back'){
             $color=Get-LauncherPiaScreenshotColor $Deadline
@@ -4149,12 +4145,11 @@ function Invoke-LauncherPiaAction {
         if($script:PiaScreenshotSize -and $script:PiaScreenshotSize.Boot -eq $script:AppDataBootIdentity){$width=[int]$script:PiaScreenshotSize.Width;$height=[int]$script:PiaScreenshotSize.Height}
         elseif($script:CurrentEmulatorInstance -and $script:CurrentEmulatorInstance.ResolutionWidth -gt 0){$width=[int]$script:CurrentEmulatorInstance.ResolutionWidth;$height=[int]$script:CurrentEmulatorInstance.ResolutionHeight}
         $x=[int][math]::Round($width/2.0)
-        $y=[int][math]::Round($(if($Action -eq 'locations'){156}else{84})*$height/270.0)
+        $y=[int][math]::Round(84*$height/270.0)
         $input='input tap '+$x+' '+$y
         if($Action -eq 'back'){$input='input keyevent 4'}
         $power=$Action -in @('connect','disconnect')
         $command='shell '+$input+$(if($power){''}else{' && echo PIA_CONTROL_OK'})
-        if($Action -eq 'locations'){Invoke-LauncherPiaLocationTap $command $Deadline;return}
         $output=Invoke-LauncherPiaNative $command $Deadline -AllowUnacknowledged:$power
         if(-not $power -and $output -notmatch '(?m)^PIA_CONTROL_OK\s*$'){throw [TimeoutException]::new('PIA control did not respond.')}
         return
@@ -4322,32 +4317,47 @@ function Read-LauncherPiaPreferences {
         return [Text.Encoding]::UTF8.GetString($bytes)
     }finally{$disk.Dispose()}
 }
-function Invoke-LauncherPiaLocationTap {
-    param([string]$Command,[datetime]$Deadline)
-    if($Deadline -eq [datetime]::MaxValue){$Deadline=(Get-LauncherVpnTime).AddSeconds([int]$Config.CommandTimeout)}
+function Invoke-LauncherPiaLocationSearch {
+    param([string]$Name,[datetime]$Deadline,$Screen=$null)
+    $attempt=0;$stage='waiting for the location picker'
     while((Get-LauncherVpnTime) -lt $Deadline){
-        if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped while opening PIA locations.')}
-        $output=''
-        try{$output=Invoke-LauncherPiaNative $Command $Deadline -AllowUnacknowledged}
-        catch [TimeoutException]{}
-        if($output -match '(?m)^PIA_CONTROL_OK\s*$'){return}
-        if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped while opening PIA locations.')}
-        if((Get-LauncherVpnTime) -ge $Deadline){break}
+        Assert-PoolSetupTurn
+        if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped while opening PIA search.')}
         try{
-            $screen=Get-LauncherPiaUi $Deadline
-            if(Test-LauncherPiaId $screen ':VpnRegionSelectionScreen:searchBar'){return}
-        }catch [TimeoutException]{}
-        if((Get-LauncherVpnTime) -ge $Deadline){break}
-        $color=Get-LauncherPiaScreenshotColor $Deadline
-        if(-not $color.Visible -or $color.Color -notin @('Green','Yellow','Red')){
-            throw [TimeoutException]::new('PIA location search and top-bar colors are unavailable.')
+            if(!$Screen){$Screen=Get-LauncherPiaUi $Deadline}
+            $nodes=@(Get-LauncherPiaNodes $Screen)
+            $bar=@($nodes|Where-Object{$_.GetAttribute('resource-id').EndsWith(':VpnRegionSelectionScreen:searchBar')})
+            $picker=@($nodes|Where-Object{$_.GetAttribute('resource-id').EndsWith(':ConnectionScreen:VpnLocationPicker')})
+            if($bar.Count){
+                $stage='waiting for an editable search field'
+                if($bar.Count -eq 1 -and $bar[0].GetAttribute('enabled') -ne 'false'){
+                    $stage='entering the location in the search field'
+                    Invoke-LauncherPiaAction search $Name $Deadline
+                    return
+                }
+            }elseif($picker.Count -eq 1 -and $picker[0].GetAttribute('enabled') -ne 'false'){
+                $stage='opening the location picker'
+                $attempt++
+                # Prefer PIA's accessible control. If it stays on screen, use its current Android bounds.
+                $bounds=$picker[0].GetAttribute('bounds')
+                if($attempt%2 -eq 0 -and $bounds -match '^\[(\d+),(\d+)\]\[(\d+),(\d+)\]$' -and [int]$Matches[3] -gt [int]$Matches[1] -and [int]$Matches[4] -gt [int]$Matches[2]){
+                    $x=[math]::Floor(([int]$Matches[1]+[int]$Matches[3])/2)
+                    $y=[math]::Floor(([int]$Matches[2]+[int]$Matches[4])/2)
+                    $null=Invoke-LauncherPiaNative "shell input tap $x $y" $Deadline -AllowUnacknowledged
+                }else{
+                    Invoke-LauncherPiaAction locations -Deadline $Deadline
+                }
+                $stage='waiting for the search field to appear'
+            }
+        }catch [TimeoutException]{
+            if($_.Exception.Data['PiaReaderUnavailable'] -or $_.Exception.Data['LdCommandTimedOut']){throw}
+            # A view can be replaced between reading the hierarchy and acting on it.
         }
-        Write-FlowStatus 'PIA is still on its main screen. Retrying the location selector.' -Key PiaSelectorRetry -Emulator
-        $remaining=($Deadline-(Get-LauncherVpnTime)).TotalSeconds
-        if($remaining -le 0){break}
-        Wait-FlowPause ([math]::Min([math]::Max(1,[int]$Config.UniversalAdbInterval),$remaining))
+        $Screen=$null
+        $left=($Deadline-(Get-LauncherVpnTime)).TotalSeconds
+        if($left -gt 0){Wait-FlowPause ([math]::Min(1.0,$left))}
     }
-    throw [TimeoutException]::new('PIA location selector did not open before the action timeout.')
+    throw [TimeoutException]::new("PIA timed out while $stage. The saved assignment was kept.")
 }
 function Update-LauncherPiaPoolLabel {
     if(-not $Ui.PiaGroup){return}
@@ -4420,7 +4430,7 @@ function Test-LauncherPiaProtected {
     return (Get-LauncherPiaColor $Screen) -ceq 'Green'
 }
 function Invoke-LauncherPiaNative {
-    param([string]$Command,[datetime]$Deadline=[datetime]::MaxValue,[switch]$AllowUnacknowledged)
+    param([string]$Command,[datetime]$Deadline=[datetime]::MaxValue,[switch]$AllowUnacknowledged,[switch]$WindowRetry)
     Assert-PoolSetupTurn
     if(Test-FlowStopRequested){throw [OperationCanceledException]::new('Stopped during PIA setup.')}
     $seconds=[int]$Config.CommandTimeout
@@ -4429,6 +4439,11 @@ function Invoke-LauncherPiaNative {
     $result=Invoke-NoRootNative @('adb','--index',"$InstanceIndex",'--command',$Command) $seconds
     $readerCommand=$Command -match 'app_process /system/bin PiaUi(?:\s|$)'
     $complete=$readerCommand -and ($result.Output -match '(?s)PIA_UI_BEGIN\s*<\?xml.*</hierarchy>\s*PIA_UI_END' -or $result.Output -match '(?m)^PIA_ACTION_OK\s*$' -or ($Command -match 'PiaUi confirm(?:\s|$)' -and $result.Output -match '(?m)^PIA_CONNECT_ABSENT\s*$') -or ($Command -match 'PiaUi public-ip(?:\s|$)' -and $result.Output -match '(?m)^PIA_PUBLIC_IP:[0-9.]+\s*$'))
+    # The reader can briefly lose the PIA root during navigation, before it runs an action.
+    if($readerCommand -and !$WindowRetry -and !$complete -and $result.Output -match '(?m)^PIA_UI_UNAVAILABLE: reading PIA windows \(IllegalStateException\)\s*$' -and ($Deadline-(Get-LauncherVpnTime)).TotalSeconds -gt 1){
+        Wait-FlowPause 1
+        return Invoke-LauncherPiaNative $Command $Deadline -AllowUnacknowledged:$AllowUnacknowledged -WindowRetry
+    }
     if($readerCommand -and $result.Output -match '(?m)^PIA_UI_UNAVAILABLE: ([^\r\n]{1,160})'){throw [TimeoutException]::new(('PIA element reader failed while '+$Matches[1]+'.'))}
     if(-not $result.Success -and -not $complete -and -not $AllowUnacknowledged){
         throw [TimeoutException]::new('PIA control or Android response was unavailable.')
